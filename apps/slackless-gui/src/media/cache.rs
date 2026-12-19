@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui_kit::gpui::{
     App, AppContext as _, Entity, EntityId, Global, ImageCache, ImageCacheError, ImageCacheItem,
@@ -21,6 +22,10 @@ pub const DEFAULT_MEDIA_IMAGE_CACHE_BYTES: usize = 128 * 1024 * 1024;
 pub const TRANSIENT_IMAGE_CACHE_BYTES: usize = 48 * 1024 * 1024;
 /// Maximum tracked entries even if images are tiny (avatars/custom emoji) or still loading.
 const MAX_ENTRIES: usize = 1024;
+/// Entries touched within this window of the current `load()` belong to the active viewport
+/// paint burst and are protected from byte-budget eviction so an oversized decoded image
+/// (> `max_bytes`) cannot infinitely thrash sibling entries on every frame.
+const ACTIVE_BURST_WINDOW: Duration = Duration::from_millis(50);
 
 fn hash_resource(resource: &Resource) -> u64 {
     let mut hasher = DefaultHasher::new();
@@ -40,6 +45,7 @@ struct CacheEntry {
     item: ImageCacheItem,
     bytes: usize,
     last_used: u64,
+    last_used_at: Instant,
 }
 
 /// Byte-budgeted LRU implementation of [`ImageCache`] that releases evicted Metal textures.
@@ -53,10 +59,19 @@ pub struct BoundedImageCache {
 
 impl BoundedImageCache {
     pub fn new(max_bytes: usize, cx: &mut App) -> Entity<Self> {
+        Self::new_with_limits(max_bytes, MAX_ENTRIES, cx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(max_bytes: usize, max_entries: usize, cx: &mut App) -> Entity<Self> {
+        Self::new_with_limits(max_bytes, max_entries, cx)
+    }
+
+    fn new_with_limits(max_bytes: usize, max_entries: usize, cx: &mut App) -> Entity<Self> {
         let entity = cx.new(|_| Self {
             entries: HashMap::new(),
             max_bytes,
-            max_entries: MAX_ENTRIES,
+            max_entries,
             total_bytes: 0,
             clock: 0,
         });
@@ -90,6 +105,16 @@ impl BoundedImageCache {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
+        self.load_at(resource, Instant::now(), window, cx)
+    }
+
+    fn load_at(
+        &mut self,
+        resource: &Resource,
+        now: Instant,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
         let key = hash_resource(resource);
         self.clock = self.clock.wrapping_add(1);
         let tick = self.clock;
@@ -98,8 +123,10 @@ impl BoundedImageCache {
             item: ImageCacheItem::new(resource, cx),
             bytes: 0,
             last_used: tick,
+            last_used_at: now,
         });
         entry.last_used = tick;
+        entry.last_used_at = now;
         let result = entry.item.use_image(window);
         if entry.bytes == 0
             && let Some(Ok(ref image)) = result
@@ -108,7 +135,7 @@ impl BoundedImageCache {
             entry.bytes = bytes;
             self.total_bytes = self.total_bytes.saturating_add(bytes);
         }
-        self.evict_if_needed(key, window, cx);
+        self.evict_if_needed(key, now, window, cx);
         result
     }
 
@@ -122,6 +149,16 @@ impl BoundedImageCache {
     pub(crate) fn contains(&self, resource: &Resource) -> bool {
         let key = hash_resource(resource);
         self.entries.contains_key(&key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total_bytes(&self) -> usize {
+        self.total_bytes
     }
 
     /// Remove a single resource from this cache (whether loaded, loading, or failed) without
@@ -159,26 +196,97 @@ impl BoundedImageCache {
         }
     }
 
-    fn evict_if_needed(&mut self, keep_key: u64, window: &mut Window, cx: &mut App) {
-        while (self.total_bytes > self.max_bytes || self.entries.len() > self.max_entries)
-            && self.entries.len() > 1
-        {
-            // Find the least recently used entry other than the one currently being painted.
+    fn evict_entry(&mut self, key: u64, window: &mut Window, cx: &mut App) {
+        if let Some(entry) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
+            if let Some(Ok(image)) = entry.item.get() {
+                cx.drop_image(image, Some(window));
+            }
+        }
+    }
+
+    fn evict_if_needed(&mut self, keep_key: u64, now: Instant, window: &mut Window, cx: &mut App) {
+        // 1. Byte-budget eviction: only consider decoded entries with `bytes > 0` so 0-byte
+        //    negative-cached errors (e.g. 404) and in-flight `Loading` tasks are never wiped out
+        //    for zero byte savings.
+        while self.total_bytes > self.max_bytes && self.entries.len() > 1 {
+            // Prefer least-recently-used decoded entries outside the current viewport paint burst.
+            let stale_victim = self
+                .entries
+                .iter()
+                .filter(|&(&k, entry)| {
+                    k != keep_key
+                        && entry.bytes > 0
+                        && now.saturating_duration_since(entry.last_used_at) >= ACTIVE_BURST_WINDOW
+                })
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(&k, _)| k);
+
+            let victim_key = if let Some(k) = stale_victim {
+                k
+            } else {
+                // Every remaining byte-bearing candidate was touched in the same active viewport
+                // burst. Avoid infinite thrashing when a single oversized entry (> max_bytes)
+                // shares the viewport with sibling icons/avatars; only evict active-burst entries
+                // as a hard-cap last resort when total bytes excluding the single largest entry
+                // still exceed 2x `max_bytes`.
+                let largest_bytes = self
+                    .entries
+                    .values()
+                    .map(|entry| entry.bytes)
+                    .max()
+                    .unwrap_or(0);
+                let hard_cap = self.max_bytes.saturating_mul(2);
+                if self.total_bytes.saturating_sub(largest_bytes) <= hard_cap {
+                    break;
+                }
+                let Some(k) = self
+                    .entries
+                    .iter()
+                    .filter(|&(&k, entry)| k != keep_key && entry.bytes > 0)
+                    .min_by_key(|(_, entry)| entry.last_used)
+                    .map(|(&k, _)| k)
+                else {
+                    break;
+                };
+                k
+            };
+            self.evict_entry(victim_key, window, cx);
+        }
+
+        // 2. Count-budget eviction: prefer evicting settled decoded images (stale first, then
+        //    recent), then settled `Err` entries, and cancel in-flight `Loading` tasks only if
+        //    no settled entries remain.
+        while self.entries.len() > self.max_entries && self.entries.len() > 1 {
             let victim = self
                 .entries
                 .iter()
                 .filter(|&(&k, _)| k != keep_key)
-                .min_by_key(|(_, entry)| entry.last_used)
+                .min_by_key(|(_, entry)| {
+                    let is_stale =
+                        now.saturating_duration_since(entry.last_used_at) >= ACTIVE_BURST_WINDOW;
+                    let tier: u8 = if entry.bytes > 0 {
+                        if is_stale { 0 } else { 1 }
+                    } else {
+                        match entry.item.get() {
+                            Some(Ok(_)) => {
+                                if is_stale {
+                                    0
+                                } else {
+                                    1
+                                }
+                            }
+                            Some(Err(_)) => 2,
+                            None => 3,
+                        }
+                    };
+                    (tier, entry.last_used)
+                })
                 .map(|(&k, _)| k);
             let Some(victim_key) = victim else {
                 break;
             };
-            if let Some(entry) = self.entries.remove(&victim_key) {
-                self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
-                if let Some(Ok(image)) = entry.item.get() {
-                    cx.drop_image(image, Some(window));
-                }
-            }
+            self.evict_entry(victim_key, window, cx);
         }
     }
 }
@@ -267,8 +375,130 @@ pub(crate) fn peek_any_image_cache(resource: &Resource, cx: &App) -> Option<Arc<
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::rc::Rc;
+
     use super::*;
-    use gpui_kit::gpui::SharedUri;
+    use gpui::http_client::http::HeaderValue;
+    use gpui::http_client::{AsyncBody, HttpClient, Request, Response, Url};
+    use gpui::{Context, IntoElement, Render, SharedUri, Styled as _, canvas};
+
+    #[derive(Clone)]
+    enum MockOutcome {
+        Png(Vec<u8>),
+        NotFound,
+        Pending(async_channel::Receiver<()>),
+    }
+
+    struct MockImageHttp {
+        routes: HashMap<String, MockOutcome>,
+    }
+
+    impl HttpClient for MockImageHttp {
+        fn user_agent(&self) -> Option<&HeaderValue> {
+            None
+        }
+
+        fn proxy(&self) -> Option<&Url> {
+            None
+        }
+
+        fn send(
+            &self,
+            request: Request<AsyncBody>,
+        ) -> Pin<Box<dyn Future<Output = anyhow::Result<Response<AsyncBody>>> + Send>> {
+            let url = request.uri().to_string();
+            let outcome = self.routes.get(&url).cloned();
+            Box::pin(async move {
+                match outcome {
+                    Some(MockOutcome::Png(bytes)) => Ok(Response::builder()
+                        .status(200)
+                        .body(AsyncBody::from(bytes))?),
+                    Some(MockOutcome::NotFound) | None => {
+                        Err(anyhow::anyhow!("http status 404: not found"))
+                    }
+                    Some(MockOutcome::Pending(rx)) => {
+                        let _ = rx.recv().await;
+                        Err(anyhow::anyhow!("pending test load cancelled"))
+                    }
+                }
+            })
+        }
+    }
+
+    type CacheOp = Box<dyn FnOnce(&mut BoundedImageCache, &mut Window, &mut App)>;
+
+    /// Test view that runs cache operations during GPUI's real `prepaint` phase so
+    /// `BoundedImageCache::load_at` exercises `window.current_view()` under real draw invariants.
+    struct CacheHarness {
+        cache: Entity<BoundedImageCache>,
+        pending_op: Rc<RefCell<Option<CacheOp>>>,
+    }
+
+    impl Render for CacheHarness {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let cache = self.cache.clone();
+            let pending_op = self.pending_op.clone();
+            canvas(
+                move |_, window, cx| {
+                    if let Some(op) = pending_op.borrow_mut().take() {
+                        cache.update(cx, |c, cx| op(c, window, cx));
+                    }
+                },
+                |_, (), _, _| {},
+            )
+            .size_full()
+        }
+    }
+
+    struct TestCacheDriver<'a> {
+        view: Entity<CacheHarness>,
+        pending_op: Rc<RefCell<Option<CacheOp>>>,
+        vcx: &'a mut gpui::VisualTestContext,
+    }
+
+    impl<'a> TestCacheDriver<'a> {
+        fn new(cache: Entity<BoundedImageCache>, cx: &'a mut gpui::TestAppContext) -> Self {
+            let pending_op: Rc<RefCell<Option<CacheOp>>> = Rc::new(RefCell::new(None));
+            let op_slot = pending_op.clone();
+            let (view, vcx) = cx.add_window_view(move |_, _| CacheHarness {
+                cache,
+                pending_op: op_slot,
+            });
+            Self {
+                view,
+                pending_op,
+                vcx,
+            }
+        }
+
+        fn in_draw(
+            &mut self,
+            op: impl FnOnce(&mut BoundedImageCache, &mut Window, &mut App) + 'static,
+        ) {
+            *self.pending_op.borrow_mut() = Some(Box::new(op));
+            let view = self.view.clone();
+            self.vcx.update(|window, cx| {
+                view.update(cx, |_, cx| cx.notify());
+                let _ = window.draw(cx);
+            });
+            assert!(
+                self.pending_op.borrow().is_none(),
+                "CacheHarness prepaint op must execute during window.draw"
+            );
+        }
+
+        fn run_until_parked(&self) {
+            self.vcx.run_until_parked();
+        }
+    }
+
+    fn png_bytes(width: u32, height: u32) -> Vec<u8> {
+        let bgra = vec![255u8; (width as usize) * (height as usize) * 4];
+        super::super::clipboard::encode_bgra_to_png(width, height, &bgra).expect("encode test png")
+    }
 
     #[test]
     fn hash_resource_is_deterministic() {
@@ -285,5 +515,312 @@ mod tests {
         let frames = vec![image::Frame::new(buf.clone()), image::Frame::new(buf)];
         let img = RenderImage::new(frames);
         assert_eq!(render_image_bytes(&img), 10 * 20 * 4 * 2);
+    }
+
+    #[gpui::test]
+    fn byte_eviction_preserves_zero_byte_errors_and_in_flight_loads(cx: &mut gpui::TestAppContext) {
+        let (pending_tx, pending_rx) = async_channel::bounded::<()>(1);
+        let url_404 = "https://example.invalid/missing-404.png";
+        let url_loading = "https://example.invalid/in-flight.png";
+        let url_a = "https://example.invalid/decoded-a.png";
+        let url_b = "https://example.invalid/decoded-b.png";
+
+        let mut routes = HashMap::new();
+        routes.insert(url_404.to_owned(), MockOutcome::NotFound);
+        routes.insert(url_loading.to_owned(), MockOutcome::Pending(pending_rx));
+        routes.insert(url_a.to_owned(), MockOutcome::Png(png_bytes(10, 10)));
+        routes.insert(url_b.to_owned(), MockOutcome::Png(png_bytes(10, 10)));
+
+        // Budget fits one 10x10 BGRA image (400 bytes), not two (800 bytes).
+        let cache = cx.update(|cx| {
+            cx.set_http_client(Arc::new(MockImageHttp { routes }));
+            BoundedImageCache::new_for_test(500, 16, cx)
+        });
+        let mut driver = TestCacheDriver::new(cache, cx);
+
+        let res_404 = Resource::Uri(SharedUri::from(url_404));
+        let res_loading = Resource::Uri(SharedUri::from(url_loading));
+        let res_a = Resource::Uri(SharedUri::from(url_a));
+        let res_b = Resource::Uri(SharedUri::from(url_b));
+
+        let t0 = Instant::now();
+        {
+            let res_404 = res_404.clone();
+            let res_loading = res_loading.clone();
+            let res_a = res_a.clone();
+            driver.in_draw(move |c, window, cx| {
+                // Load 404 and pending first so their `last_used` ticks are strictly older than `a`.
+                let _ = c.load_at(&res_404, t0, window, cx);
+                let _ = c.load_at(&res_loading, t0, window, cx);
+                let _ = c.load_at(&res_a, t0, window, cx);
+            });
+        }
+        driver.run_until_parked();
+
+        {
+            let res_a = res_a.clone();
+            driver.in_draw(move |c, window, cx| {
+                assert!(matches!(c.load_at(&res_a, t0, window, cx), Some(Ok(_))));
+                assert_eq!(c.total_bytes(), 400);
+            });
+        }
+
+        let t1 = t0 + ACTIVE_BURST_WINDOW + Duration::from_millis(20);
+        {
+            let res_b = res_b.clone();
+            driver.in_draw(move |c, window, cx| {
+                let _ = c.load_at(&res_b, t1, window, cx);
+            });
+        }
+        driver.run_until_parked();
+
+        driver.in_draw(move |c, window, cx| {
+            assert!(matches!(c.load_at(&res_b, t1, window, cx), Some(Ok(_))));
+            assert!(
+                !c.contains(&res_a),
+                "stale decoded image must be evicted to satisfy byte budget"
+            );
+            assert!(c.contains(&res_b), "newly loaded image must stay cached");
+            assert!(
+                c.contains(&res_404) && matches!(c.peek(&res_404), Some(Err(_))),
+                "0-byte 404 error entry must not be wiped by byte-budget eviction"
+            );
+            assert!(
+                c.contains(&res_loading) && c.peek(&res_loading).is_none(),
+                "in-flight Loading entry must not be cancelled by byte-budget eviction"
+            );
+            assert_eq!(c.total_bytes(), 400);
+        });
+
+        drop(pending_tx);
+    }
+
+    #[gpui::test]
+    fn oversized_image_does_not_thrash_same_burst_siblings_and_evicts_when_stale(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let url_old = "https://example.invalid/offscreen-old.png";
+        let url_sib_a = "https://example.invalid/sibling-a.png";
+        let url_sib_b = "https://example.invalid/sibling-b.png";
+        let url_huge = "https://example.invalid/oversized.png";
+        let url_after = "https://example.invalid/after-scroll.png";
+
+        let mut routes = HashMap::new();
+        routes.insert(url_old.to_owned(), MockOutcome::Png(png_bytes(10, 10))); // 400 B
+        routes.insert(url_sib_a.to_owned(), MockOutcome::Png(png_bytes(5, 5))); // 100 B
+        routes.insert(url_sib_b.to_owned(), MockOutcome::Png(png_bytes(5, 5))); // 100 B
+        routes.insert(url_huge.to_owned(), MockOutcome::Png(png_bytes(20, 20))); // 1600 B (> 2x 500 B)
+        routes.insert(url_after.to_owned(), MockOutcome::Png(png_bytes(5, 5))); // 100 B
+
+        let cache = cx.update(|cx| {
+            cx.set_http_client(Arc::new(MockImageHttp { routes }));
+            BoundedImageCache::new_for_test(500, 16, cx)
+        });
+        let mut driver = TestCacheDriver::new(cache, cx);
+
+        let res_old = Resource::Uri(SharedUri::from(url_old));
+        let res_sib_a = Resource::Uri(SharedUri::from(url_sib_a));
+        let res_sib_b = Resource::Uri(SharedUri::from(url_sib_b));
+        let res_huge = Resource::Uri(SharedUri::from(url_huge));
+        let res_after = Resource::Uri(SharedUri::from(url_after));
+
+        let t0 = Instant::now();
+        {
+            let res_old = res_old.clone();
+            driver.in_draw(move |c, window, cx| {
+                let _ = c.load_at(&res_old, t0, window, cx);
+            });
+        }
+        driver.run_until_parked();
+        {
+            let res_old = res_old.clone();
+            driver.in_draw(move |c, window, cx| {
+                assert!(matches!(c.load_at(&res_old, t0, window, cx), Some(Ok(_))));
+            });
+        }
+
+        // Next viewport burst: two sibling avatars + one oversized image (> max_bytes).
+        let t1 = t0 + ACTIVE_BURST_WINDOW + Duration::from_millis(20);
+        {
+            let res_sib_a = res_sib_a.clone();
+            let res_sib_b = res_sib_b.clone();
+            let res_huge = res_huge.clone();
+            driver.in_draw(move |c, window, cx| {
+                let _ = c.load_at(&res_sib_a, t1, window, cx);
+                let _ = c.load_at(&res_sib_b, t1 + Duration::from_millis(1), window, cx);
+                let _ = c.load_at(&res_huge, t1 + Duration::from_millis(2), window, cx);
+            });
+        }
+        driver.run_until_parked();
+
+        {
+            let res_old = res_old.clone();
+            let res_sib_a = res_sib_a.clone();
+            let res_sib_b = res_sib_b.clone();
+            let res_huge = res_huge.clone();
+            driver.in_draw(move |c, window, cx| {
+                assert!(matches!(c.load_at(&res_sib_a, t1, window, cx), Some(Ok(_))));
+                assert!(matches!(
+                    c.load_at(&res_sib_b, t1 + Duration::from_millis(1), window, cx),
+                    Some(Ok(_))
+                ));
+                assert!(matches!(
+                    c.load_at(&res_huge, t1 + Duration::from_millis(2), window, cx),
+                    Some(Ok(_))
+                ));
+                assert!(
+                    !c.contains(&res_old),
+                    "stale offscreen image should still be evicted when oversized image loads"
+                );
+                assert!(
+                    c.contains(&res_sib_a) && c.contains(&res_sib_b) && c.contains(&res_huge),
+                    "same-burst siblings must not be evicted by an oversized image"
+                );
+
+                // Re-touching a sibling in the same frame burst must not evict the oversized entry either.
+                assert!(matches!(
+                    c.load_at(&res_sib_a, t1 + Duration::from_millis(3), window, cx),
+                    Some(Ok(_))
+                ));
+                assert!(
+                    c.contains(&res_sib_a) && c.contains(&res_sib_b) && c.contains(&res_huge),
+                    "touching a sibling within the same burst must not thrash the oversized image"
+                );
+            });
+        }
+
+        // Once the user scrolls away (> ACTIVE_BURST_WINDOW later), the oversized entry ages out
+        // and is reclaimed cleanly on the next load.
+        let t2 = t1 + ACTIVE_BURST_WINDOW + Duration::from_millis(20);
+        {
+            let res_after = res_after.clone();
+            driver.in_draw(move |c, window, cx| {
+                let _ = c.load_at(&res_after, t2, window, cx);
+            });
+        }
+        driver.run_until_parked();
+        driver.in_draw(move |c, window, cx| {
+            assert!(matches!(c.load_at(&res_after, t2, window, cx), Some(Ok(_))));
+            assert!(
+                !c.contains(&res_huge),
+                "oversized image must be evicted once it ages out of the active burst window"
+            );
+            assert!(c.contains(&res_after));
+            assert!(c.total_bytes() <= 500);
+        });
+    }
+
+    #[gpui::test]
+    fn byte_and_count_budgets_evict_settled_images_before_errors_and_loading(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (pending_tx, pending_rx) = async_channel::bounded::<()>(1);
+        let url_err1 = "https://example.invalid/count-err1.png";
+        let url_err2 = "https://example.invalid/count-err2.png";
+        let url_err3 = "https://example.invalid/count-err3.png";
+        let url_loading = "https://example.invalid/count-loading.png";
+        let url_ok1 = "https://example.invalid/count-ok1.png";
+        let url_ok2 = "https://example.invalid/count-ok2.png";
+
+        let mut routes = HashMap::new();
+        routes.insert(url_err1.to_owned(), MockOutcome::NotFound);
+        routes.insert(url_err2.to_owned(), MockOutcome::NotFound);
+        routes.insert(url_err3.to_owned(), MockOutcome::NotFound);
+        routes.insert(url_loading.to_owned(), MockOutcome::Pending(pending_rx));
+        routes.insert(url_ok1.to_owned(), MockOutcome::Png(png_bytes(4, 4))); // 64 B
+        routes.insert(url_ok2.to_owned(), MockOutcome::Png(png_bytes(4, 4))); // 64 B
+
+        // Generous byte budget, strict count cap of 3 entries.
+        let cache = cx.update(|cx| {
+            cx.set_http_client(Arc::new(MockImageHttp { routes }));
+            BoundedImageCache::new_for_test(100_000, 3, cx)
+        });
+        let mut driver = TestCacheDriver::new(cache, cx);
+
+        let res_err1 = Resource::Uri(SharedUri::from(url_err1));
+        let res_err2 = Resource::Uri(SharedUri::from(url_err2));
+        let res_err3 = Resource::Uri(SharedUri::from(url_err3));
+        let res_loading = Resource::Uri(SharedUri::from(url_loading));
+        let res_ok1 = Resource::Uri(SharedUri::from(url_ok1));
+        let res_ok2 = Resource::Uri(SharedUri::from(url_ok2));
+
+        let t0 = Instant::now();
+        {
+            let res_err1 = res_err1.clone();
+            let res_loading = res_loading.clone();
+            let res_ok1 = res_ok1.clone();
+            driver.in_draw(move |c, window, cx| {
+                let _ = c.load_at(&res_err1, t0, window, cx);
+                let _ = c.load_at(&res_loading, t0, window, cx);
+                let _ = c.load_at(&res_ok1, t0, window, cx);
+            });
+        }
+        driver.run_until_parked();
+        {
+            let res_ok1 = res_ok1.clone();
+            driver.in_draw(move |c, window, cx| {
+                assert!(matches!(c.load_at(&res_ok1, t0, window, cx), Some(Ok(_))));
+                assert_eq!(c.len(), 3);
+            });
+        }
+
+        // 4th entry exceeds max_entries = 3: count eviction must prefer settled `Ok` (`ok1`)
+        // over older `Err` (`err1`) and in-flight `Loading` (`loading`).
+        let t1 = t0 + ACTIVE_BURST_WINDOW + Duration::from_millis(20);
+        {
+            let res_ok2 = res_ok2.clone();
+            driver.in_draw(move |c, window, cx| {
+                let _ = c.load_at(&res_ok2, t1, window, cx);
+            });
+        }
+        driver.run_until_parked();
+        {
+            let res_ok1 = res_ok1.clone();
+            let res_err1 = res_err1.clone();
+            let res_loading = res_loading.clone();
+            let res_ok2 = res_ok2.clone();
+            driver.in_draw(move |c, window, cx| {
+                assert!(matches!(c.load_at(&res_ok2, t1, window, cx), Some(Ok(_))));
+                assert_eq!(c.len(), 3);
+                assert!(
+                    !c.contains(&res_ok1),
+                    "count eviction must evict settled Ok entry before Err or Loading"
+                );
+                assert!(c.contains(&res_err1));
+                assert!(c.contains(&res_loading));
+                assert!(c.contains(&res_ok2));
+            });
+        }
+
+        // Adding another error evicts `ok2` first (settled Ok), and once only errors + loading
+        // remain, adding a further entry still caps `len() <= 3` without cancelling `loading`.
+        let t2 = t1 + ACTIVE_BURST_WINDOW + Duration::from_millis(20);
+        {
+            let res_err2 = res_err2.clone();
+            driver.in_draw(move |c, window, cx| {
+                let _ = c.load_at(&res_err2, t2, window, cx);
+            });
+        }
+        driver.run_until_parked();
+        driver.in_draw(move |c, window, cx| {
+            assert_eq!(c.len(), 3);
+            assert!(!c.contains(&res_ok2));
+            assert!(c.contains(&res_err1));
+            assert!(c.contains(&res_err2));
+            assert!(c.contains(&res_loading));
+            assert_eq!(c.total_bytes(), 0);
+
+            // With only errors + loading left, adding a third error evicts oldest Err (`err1`)
+            // while still preserving the in-flight `Loading` entry.
+            let _ = c.load_at(&res_err3, t2 + Duration::from_millis(1), window, cx);
+            assert_eq!(c.len(), 3);
+            assert!(!c.contains(&res_err1));
+            assert!(c.contains(&res_err2));
+            assert!(c.contains(&res_err3));
+            assert!(c.contains(&res_loading));
+            c.clear(Some(window), cx);
+        });
+
+        drop(pending_tx);
     }
 }

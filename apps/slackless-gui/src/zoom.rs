@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
+use std::time::Duration;
 
 use anyhow::Result;
 use futures::channel::oneshot;
@@ -138,6 +139,7 @@ impl Zoom {
         Rc::new(ZoomPlatform {
             inner: platform::current_platform(false),
             zoom: self.0.clone(),
+            cursor_state: Rc::new(ScrollCursorState::new()),
         })
     }
 }
@@ -166,9 +168,62 @@ pub fn set_level(level: usize, cx: &mut App) -> bool {
     true
 }
 
+/// Tracks whether the pointer has moved since the last non-zero scroll event so
+/// stationary-pointer scroll ticks don't spam `[NSWindow invalidateCursorRectsForView:]`.
+struct ScrollCursorState {
+    pointer_moved_since_scroll: Cell<bool>,
+    deferred_cursor: Cell<Option<CursorStyle>>,
+    settle_scheduled: Cell<bool>,
+}
+
+impl ScrollCursorState {
+    fn new() -> Self {
+        Self {
+            pointer_moved_since_scroll: Cell::new(true),
+            deferred_cursor: Cell::new(None),
+            settle_scheduled: Cell::new(false),
+        }
+    }
+}
+
+/// Temporarily replaces a boolean `Cell` and restores its previous value on drop (even if a
+/// callback unwinds or re-enters).
+struct ResetCellGuard<'a> {
+    cell: &'a Cell<bool>,
+    prev: bool,
+}
+
+impl<'a> ResetCellGuard<'a> {
+    fn replace(cell: &'a Cell<bool>, new_value: bool) -> Self {
+        let prev = cell.replace(new_value);
+        Self { cell, prev }
+    }
+}
+
+impl Drop for ResetCellGuard<'_> {
+    fn drop(&mut self) {
+        self.cell.set(self.prev);
+    }
+}
+
+fn scroll_delta_is_nonzero(delta: ScrollDelta) -> bool {
+    match delta {
+        ScrollDelta::Pixels(p) => p.x != px(0.) || p.y != px(0.),
+        ScrollDelta::Lines(p) => p.x != 0.0 || p.y != 0.0,
+    }
+}
+
+fn scene_has_animation(scene: &Scene) -> bool {
+    scene
+        .monochrome_sprites
+        .iter()
+        .any(|sprite| sprite.animation != SpriteAnimationId::NONE)
+}
+
 struct ZoomPlatform {
     inner: Rc<dyn Platform>,
     zoom: Factor,
+    cursor_state: Rc<ScrollCursorState>,
 }
 
 struct ZoomWindow {
@@ -176,6 +231,30 @@ struct ZoomWindow {
     zoom: Factor,
     restoring_state: Rc<Cell<bool>>,
     closed: Rc<Cell<bool>>,
+    drew_since_present: Rc<Cell<bool>>,
+    require_presentation: Rc<Cell<bool>>,
+    cursor_state: Rc<ScrollCursorState>,
+    platform_inner: Rc<dyn Platform>,
+}
+
+impl ZoomWindow {
+    fn new(
+        inner: Box<dyn PlatformWindow>,
+        zoom: Factor,
+        cursor_state: Rc<ScrollCursorState>,
+        platform_inner: Rc<dyn Platform>,
+    ) -> Self {
+        Self {
+            inner,
+            zoom,
+            restoring_state: Rc::new(Cell::new(false)),
+            closed: Rc::new(Cell::new(false)),
+            drew_since_present: Rc::new(Cell::new(false)),
+            require_presentation: Rc::new(Cell::new(false)),
+            cursor_state,
+            platform_inner,
+        }
+    }
 }
 
 impl Drop for ZoomWindow {
@@ -316,12 +395,12 @@ impl Platform for ZoomPlatform {
         a1: WindowParams,
     ) -> anyhow::Result<Box<dyn PlatformWindow>> {
         let inner = self.inner.open_window(a0, a1)?;
-        Ok(Box::new(ZoomWindow {
+        Ok(Box::new(ZoomWindow::new(
             inner,
-            zoom: self.zoom.clone(),
-            restoring_state: Rc::new(Cell::new(false)),
-            closed: Rc::new(Cell::new(false)),
-        }))
+            self.zoom.clone(),
+            self.cursor_state.clone(),
+            self.inner.clone(),
+        )))
     }
     fn window_appearance(&self) -> WindowAppearance {
         self.inner.window_appearance()
@@ -479,6 +558,35 @@ impl Platform for ZoomPlatform {
         self.inner.path_for_auxiliary_executable(a0)
     }
     fn set_cursor_style(&self, a0: CursorStyle) {
+        if crate::perf::is_actively_scrolling()
+            && !self.cursor_state.pointer_moved_since_scroll.get()
+        {
+            self.cursor_state.deferred_cursor.set(Some(a0));
+            if !self.cursor_state.settle_scheduled.replace(true) {
+                let inner = self.inner.clone();
+                let cursor_state = self.cursor_state.clone();
+                let bg = self.inner.background_executor();
+                self.inner
+                    .foreground_executor()
+                    .spawn(async move {
+                        while let Some(remaining) = crate::perf::scroll_settle_remaining() {
+                            bg.timer(remaining.max(Duration::from_millis(1))).await;
+                            if cursor_state.pointer_moved_since_scroll.get()
+                                || cursor_state.deferred_cursor.get().is_none()
+                            {
+                                break;
+                            }
+                        }
+                        cursor_state.settle_scheduled.set(false);
+                        if let Some(style) = cursor_state.deferred_cursor.take() {
+                            inner.set_cursor_style(style);
+                        }
+                    })
+                    .detach();
+            }
+            return;
+        }
+        self.cursor_state.deferred_cursor.set(None);
         self.inner.set_cursor_style(a0)
     }
     fn hide_cursor_until_mouse_moves(&self) {
@@ -575,6 +683,7 @@ impl PlatformWindow for ZoomWindow {
         self.inner.on_visual_viewport_changed(a0)
     }
     fn prepare_frame(&self) -> bool {
+        self.drew_since_present.set(true);
         self.inner.prepare_frame()
     }
     fn resize(&mut self, a0: Size<Pixels>) {
@@ -657,13 +766,51 @@ impl PlatformWindow for ZoomWindow {
         self.inner.frame_waker()
     }
     fn on_request_frame(&self, a0: Box<dyn FnMut(RequestFrameOptions)>) {
-        self.inner.on_request_frame(a0)
+        let require_presentation = self.require_presentation.clone();
+        let cursor_state = self.cursor_state.clone();
+        let platform_inner = self.platform_inner.clone();
+        let mut callback = a0;
+        self.inner.on_request_frame(Box::new(move |options| {
+            let _reset =
+                ResetCellGuard::replace(&require_presentation, options.require_presentation);
+            callback(options);
+            if !crate::perf::is_actively_scrolling()
+                && let Some(style) = cursor_state.deferred_cursor.take()
+            {
+                platform_inner.set_cursor_style(style);
+            }
+        }))
     }
     fn on_input(&self, a0: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>) {
         let zoom = self.zoom.clone();
+        let cursor_state = self.cursor_state.clone();
+        let platform_inner = self.platform_inner.clone();
         let mut callback = a0;
-        self.inner
-            .on_input(Box::new(move |event| callback(unzoom(event, zoom.get()))))
+        self.inner.on_input(Box::new(move |event| {
+            match &event {
+                PlatformInput::Scroll(e) => {
+                    if scroll_delta_is_nonzero(e.delta) {
+                        cursor_state.pointer_moved_since_scroll.set(false);
+                    } else if e.touch_phase == TouchPhase::Ended {
+                        cursor_state.pointer_moved_since_scroll.set(true);
+                        if let Some(style) = cursor_state.deferred_cursor.take() {
+                            platform_inner.set_cursor_style(style);
+                        }
+                    }
+                }
+                PlatformInput::MouseMove(_)
+                | PlatformInput::MouseDown(_)
+                | PlatformInput::MouseUp(_)
+                | PlatformInput::MouseExited(_) => {
+                    cursor_state.pointer_moved_since_scroll.set(true);
+                    if let Some(style) = cursor_state.deferred_cursor.take() {
+                        platform_inner.set_cursor_style(style);
+                    }
+                }
+                _ => {}
+            }
+            callback(unzoom(event, zoom.get()))
+        }))
     }
     fn on_active_status_change(&self, a0: Box<dyn FnMut(bool)>) {
         let closed = self.closed.clone();
@@ -736,6 +883,11 @@ impl PlatformWindow for ZoomWindow {
         self.inner.on_button_layout_changed(a0)
     }
     fn draw(&self, a0: &Scene) {
+        let drew = self.drew_since_present.replace(false);
+        let required = self.require_presentation.get();
+        if !drew && !required && !scene_has_animation(a0) {
+            return;
+        }
         self.inner.draw(a0)
     }
     fn schedule_frame(&self) {
@@ -1044,6 +1196,164 @@ mod tests {
 
     type HitTestNativeViewCb =
         Box<dyn FnMut(gpui_kit::Point<gpui_kit::Pixels>) -> Option<gpui::NativeViewId>>;
+    type RequestFrameCb = Box<dyn FnMut(gpui_kit::RequestFrameOptions)>;
+    type InputCb = Box<dyn FnMut(gpui_kit::PlatformInput) -> gpui_kit::DispatchEventResult>;
+
+    struct StubPlatform {
+        cursor_styles: std::rc::Rc<std::cell::RefCell<Vec<gpui_kit::CursorStyle>>>,
+        background_executor: gpui_kit::BackgroundExecutor,
+        foreground_executor: gpui_kit::ForegroundExecutor,
+    }
+
+    impl gpui_kit::Platform for StubPlatform {
+        fn platform_info(&self) -> gpui_kit::PlatformInfo {
+            unreachable!("unused in StubPlatform")
+        }
+        fn background_executor(&self) -> gpui_kit::BackgroundExecutor {
+            self.background_executor.clone()
+        }
+        fn foreground_executor(&self) -> gpui_kit::ForegroundExecutor {
+            self.foreground_executor.clone()
+        }
+        fn text_system(&self) -> std::sync::Arc<dyn gpui_kit::PlatformTextSystem> {
+            unreachable!("unused in StubPlatform")
+        }
+        fn run(&self, _: Box<dyn 'static + FnOnce()>) {}
+        fn quit(&self) {}
+        fn restart(&self, _: Option<std::path::PathBuf>, _: Vec<std::ffi::OsString>) {}
+        fn activate(&self, _: bool) {}
+        fn hide(&self) {}
+        fn hide_other_apps(&self) {}
+        fn unhide_other_apps(&self) {}
+        fn displays(&self) -> Vec<std::rc::Rc<dyn gpui_kit::PlatformDisplay>> {
+            Vec::new()
+        }
+        fn primary_display(&self) -> Option<std::rc::Rc<dyn gpui_kit::PlatformDisplay>> {
+            None
+        }
+        fn on_displays_changed(&self, _: Box<dyn FnMut()>) {}
+        fn active_window(&self) -> Option<gpui_kit::AnyWindowHandle> {
+            None
+        }
+        fn open_window(
+            &self,
+            _: gpui_kit::AnyWindowHandle,
+            _: gpui_kit::WindowParams,
+        ) -> anyhow::Result<Box<dyn gpui_kit::PlatformWindow>> {
+            Err(anyhow::anyhow!("unused in StubPlatform"))
+        }
+        fn window_appearance(&self) -> gpui_kit::WindowAppearance {
+            gpui_kit::WindowAppearance::Light
+        }
+        fn open_url(&self, _: &str) {}
+        fn on_open_urls(&self, _: Box<dyn FnMut(Vec<String>)>) {}
+        fn register_url_scheme(&self, _: &str) -> gpui_kit::Task<anyhow::Result<()>> {
+            gpui_kit::Task::ready(Ok(()))
+        }
+        fn prompt_for_paths(
+            &self,
+            _: gpui_kit::PathPromptOptions,
+        ) -> futures::channel::oneshot::Receiver<anyhow::Result<Option<Vec<std::path::PathBuf>>>>
+        {
+            let (_tx, rx) = futures::channel::oneshot::channel();
+            rx
+        }
+        fn prompt_for_new_path(
+            &self,
+            _: &std::path::Path,
+            _: Option<&str>,
+        ) -> futures::channel::oneshot::Receiver<anyhow::Result<Option<std::path::PathBuf>>>
+        {
+            let (_tx, rx) = futures::channel::oneshot::channel();
+            rx
+        }
+        fn can_select_mixed_files_and_dirs(&self) -> bool {
+            false
+        }
+        fn reveal_path(&self, _: &std::path::Path) {}
+        fn open_with_system(&self, _: &std::path::Path) {}
+        fn on_quit(&self, _: Box<dyn FnMut() -> bool>) {}
+        fn on_reopen(&self, _: Box<dyn FnMut()>) {}
+        fn on_system_sleep(&self, _: Box<dyn FnMut()>) {}
+        fn on_system_wake(&self, _: Box<dyn FnMut()>) {}
+        fn set_menus(&self, _: Vec<gpui_kit::Menu>, _: &gpui_kit::Keymap) {}
+        fn set_dock_menu(&self, _: Vec<gpui_kit::MenuItem>, _: &gpui_kit::Keymap) {}
+        fn on_app_menu_action(&self, _: Box<dyn FnMut(&dyn gpui_kit::Action)>) {}
+        fn on_will_open_app_menu(&self, _: Box<dyn FnMut()>) {}
+        fn on_validate_app_menu_command(&self, _: Box<dyn FnMut(&dyn gpui_kit::Action) -> bool>) {}
+        fn thermal_state(&self) -> gpui_kit::ThermalState {
+            gpui_kit::ThermalState::Nominal
+        }
+        fn on_thermal_state_change(&self, _: Box<dyn FnMut()>) {}
+        fn prevent_idle_sleep(
+            &self,
+            _: &str,
+        ) -> gpui_kit::Task<anyhow::Result<gpui_kit::ActivityGuard>> {
+            gpui_kit::Task::ready(Err(anyhow::anyhow!("unused in StubPlatform")))
+        }
+        fn app_path(&self) -> anyhow::Result<std::path::PathBuf> {
+            Err(anyhow::anyhow!("unused in StubPlatform"))
+        }
+        fn path_for_auxiliary_executable(&self, _: &str) -> anyhow::Result<std::path::PathBuf> {
+            Err(anyhow::anyhow!("unused in StubPlatform"))
+        }
+        fn set_cursor_style(&self, style: gpui_kit::CursorStyle) {
+            self.cursor_styles.borrow_mut().push(style);
+        }
+        fn hide_cursor_until_mouse_moves(&self) {}
+        fn is_cursor_visible(&self) -> bool {
+            true
+        }
+        fn should_auto_hide_scrollbars(&self) -> bool {
+            false
+        }
+        fn read_from_clipboard(&self) -> Option<gpui_kit::ClipboardItem> {
+            None
+        }
+        fn write_to_clipboard(&self, _: gpui_kit::ClipboardItem) {}
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        fn read_from_primary(&self) -> Option<gpui_kit::ClipboardItem> {
+            None
+        }
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        fn write_to_primary(&self, _: gpui_kit::ClipboardItem) {}
+        #[cfg(target_os = "macos")]
+        fn read_from_find_pasteboard(&self) -> Option<gpui_kit::ClipboardItem> {
+            None
+        }
+        #[cfg(target_os = "macos")]
+        fn write_to_find_pasteboard(&self, _: gpui_kit::ClipboardItem) {}
+        fn write_credentials(
+            &self,
+            _: &str,
+            _: &str,
+            _: &[u8],
+        ) -> gpui_kit::Task<anyhow::Result<()>> {
+            gpui_kit::Task::ready(Ok(()))
+        }
+        fn read_credentials(
+            &self,
+            _: &str,
+        ) -> gpui_kit::Task<anyhow::Result<Option<(String, Vec<u8>)>>> {
+            gpui_kit::Task::ready(Ok(None))
+        }
+        fn delete_credentials(&self, _: &str) -> gpui_kit::Task<anyhow::Result<()>> {
+            gpui_kit::Task::ready(Ok(()))
+        }
+        fn keyboard_layout(&self) -> Box<dyn gpui_kit::PlatformKeyboardLayout> {
+            unreachable!("unused in StubPlatform")
+        }
+        fn keyboard_mapper(&self) -> std::rc::Rc<dyn gpui_kit::PlatformKeyboardMapper> {
+            unreachable!("unused in StubPlatform")
+        }
+        fn on_keyboard_layout_change(&self, _: Box<dyn FnMut()>) {}
+    }
+
+    #[derive(Default)]
+    struct StubMetrics {
+        draw_calls: std::cell::Cell<usize>,
+        prepare_frame_calls: std::cell::Cell<usize>,
+    }
 
     #[derive(Default)]
     struct StubCallbacks {
@@ -1052,10 +1362,13 @@ mod tests {
         hover: Option<Box<dyn FnMut(bool)>>,
         close: Option<Box<dyn FnOnce()>>,
         hit_test_native_view: Option<HitTestNativeViewCb>,
+        request_frame: Option<RequestFrameCb>,
+        input: Option<InputCb>,
     }
 
     struct StubWindow {
         callbacks: std::rc::Rc<std::cell::RefCell<StubCallbacks>>,
+        metrics: std::rc::Rc<StubMetrics>,
         fire_active_on_drop: bool,
     }
 
@@ -1097,6 +1410,12 @@ mod tests {
         }
         fn content_size(&self) -> gpui_kit::Size<gpui_kit::Pixels> {
             gpui_kit::Size::default()
+        }
+        fn prepare_frame(&self) -> bool {
+            self.metrics
+                .prepare_frame_calls
+                .set(self.metrics.prepare_frame_calls.get() + 1);
+            false
         }
         fn resize(&mut self, _: gpui_kit::Size<gpui_kit::Pixels>) {}
         fn scale_factor(&self) -> f32 {
@@ -1151,11 +1470,14 @@ mod tests {
         fn is_fullscreen(&self) -> bool {
             false
         }
-        fn on_request_frame(&self, _: Box<dyn FnMut(gpui_kit::RequestFrameOptions)>) {}
+        fn on_request_frame(&self, cb: Box<dyn FnMut(gpui_kit::RequestFrameOptions)>) {
+            self.callbacks.borrow_mut().request_frame = Some(cb);
+        }
         fn on_input(
             &self,
-            _: Box<dyn FnMut(gpui_kit::PlatformInput) -> gpui_kit::DispatchEventResult>,
+            cb: Box<dyn FnMut(gpui_kit::PlatformInput) -> gpui_kit::DispatchEventResult>,
         ) {
+            self.callbacks.borrow_mut().input = Some(cb);
         }
         fn on_active_status_change(&self, cb: Box<dyn FnMut(bool)>) {
             self.callbacks.borrow_mut().active = Some(cb);
@@ -1185,7 +1507,11 @@ mod tests {
             self.callbacks.borrow_mut().close = Some(cb);
         }
         fn on_appearance_changed(&self, _: Box<dyn FnMut()>) {}
-        fn draw(&self, _: &gpui_kit::Scene) {}
+        fn draw(&self, _: &gpui_kit::Scene) {
+            self.metrics
+                .draw_calls
+                .set(self.metrics.draw_calls.get() + 1);
+        }
         fn sprite_atlas(&self) -> std::sync::Arc<dyn gpui_kit::PlatformAtlas> {
             std::sync::Arc::new(gpui::HeadlessAtlas::default())
         }
@@ -1202,31 +1528,85 @@ mod tests {
         fn update_ime_position(&self, _: gpui_kit::Bounds<gpui_kit::Pixels>) {}
     }
 
+    struct ZoomHarness {
+        platform: super::ZoomPlatform,
+        window: super::ZoomWindow,
+        callbacks: std::rc::Rc<std::cell::RefCell<StubCallbacks>>,
+        metrics: std::rc::Rc<StubMetrics>,
+        cursor_styles: std::rc::Rc<std::cell::RefCell<Vec<gpui_kit::CursorStyle>>>,
+        zoom: std::rc::Rc<std::cell::Cell<f32>>,
+        dispatcher: gpui::TestDispatcher,
+    }
+
+    fn make_harness(zoom_factor: f32, fire_active_on_drop: bool) -> ZoomHarness {
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+        use std::sync::Arc;
+
+        let dispatcher = gpui::TestDispatcher::new(0);
+        let arc_dispatcher = Arc::new(dispatcher.clone());
+        let background_executor = gpui_kit::BackgroundExecutor::new(arc_dispatcher.clone());
+        let foreground_executor = gpui_kit::ForegroundExecutor::new(arc_dispatcher);
+
+        let cursor_styles = Rc::new(RefCell::new(Vec::new()));
+        let platform_inner: Rc<dyn gpui_kit::Platform> = Rc::new(StubPlatform {
+            cursor_styles: cursor_styles.clone(),
+            background_executor,
+            foreground_executor,
+        });
+        let cursor_state = Rc::new(super::ScrollCursorState::new());
+        let zoom = Rc::new(Cell::new(zoom_factor));
+        let callbacks = Rc::new(RefCell::new(StubCallbacks::default()));
+        let metrics = Rc::new(StubMetrics::default());
+
+        let platform = super::ZoomPlatform {
+            inner: platform_inner.clone(),
+            zoom: zoom.clone(),
+            cursor_state: cursor_state.clone(),
+        };
+        let window = super::ZoomWindow::new(
+            Box::new(StubWindow {
+                callbacks: callbacks.clone(),
+                metrics: metrics.clone(),
+                fire_active_on_drop,
+            }),
+            zoom.clone(),
+            cursor_state,
+            platform_inner,
+        );
+
+        ZoomHarness {
+            platform,
+            window,
+            callbacks,
+            metrics,
+            cursor_styles,
+            zoom,
+            dispatcher,
+        }
+    }
+
+    struct PerfResetGuard;
+
+    impl Drop for PerfResetGuard {
+        fn drop(&mut self) {
+            crate::perf::reset_for_test();
+        }
+    }
+
     #[test]
     fn teardown_suppresses_status_callbacks_during_drop_and_after_on_close() {
-        use std::cell::{Cell, RefCell};
+        use std::cell::Cell;
         use std::rc::Rc;
 
         use gpui_kit::{PlatformWindow as _, WindowVisibility};
 
-        use super::ZoomWindow;
-
-        let make_window = |fire_active_on_drop: bool| {
-            let callbacks = Rc::new(RefCell::new(StubCallbacks::default()));
-            let zoom_win = ZoomWindow {
-                inner: Box::new(StubWindow {
-                    callbacks: callbacks.clone(),
-                    fire_active_on_drop,
-                }),
-                zoom: Rc::new(Cell::new(1.0)),
-                restoring_state: Rc::new(Cell::new(false)),
-                closed: Rc::new(Cell::new(false)),
-            };
-            (zoom_win, callbacks)
-        };
-
         // 1. Synchronous active-status callback fired while inner drops is suppressed.
-        let (zoom_win, callbacks) = make_window(true);
+        let ZoomHarness {
+            window: zoom_win,
+            callbacks,
+            ..
+        } = make_harness(1.0, true);
         let active_calls = Rc::new(Cell::new(0usize));
         let active_calls_c = active_calls.clone();
         zoom_win.on_active_status_change(Box::new(move |_| {
@@ -1253,7 +1633,11 @@ mod tests {
 
         // 2. Firing `on_close` marks the window closed before forwarding and blocks subsequent
         //    active/visibility/hover callbacks.
-        let (zoom_win, callbacks) = make_window(false);
+        let ZoomHarness {
+            window: zoom_win,
+            callbacks,
+            ..
+        } = make_harness(1.0, false);
         let active_calls = Rc::new(Cell::new(0usize));
         let visibility_calls = Rc::new(Cell::new(0usize));
         let hover_calls = Rc::new(Cell::new(0usize));
@@ -1292,24 +1676,17 @@ mod tests {
 
     #[test]
     fn on_hit_test_native_view_scales_coordinates_by_zoom() {
-        use std::cell::{Cell, RefCell};
+        use std::cell::RefCell;
         use std::rc::Rc;
 
         use gpui_kit::{PlatformWindow as _, point, px};
 
-        use super::ZoomWindow;
-
-        let callbacks = Rc::new(RefCell::new(StubCallbacks::default()));
-        let zoom = Rc::new(Cell::new(1.25_f32));
-        let zoom_win = ZoomWindow {
-            inner: Box::new(StubWindow {
-                callbacks: callbacks.clone(),
-                fire_active_on_drop: false,
-            }),
-            zoom: zoom.clone(),
-            restoring_state: Rc::new(Cell::new(false)),
-            closed: Rc::new(Cell::new(false)),
-        };
+        let ZoomHarness {
+            window: zoom_win,
+            callbacks,
+            zoom,
+            ..
+        } = make_harness(1.25, false);
 
         let seen = Rc::new(RefCell::new(Vec::new()));
         let seen_cb = seen.clone();
@@ -1342,5 +1719,417 @@ mod tests {
             ]
         );
         drop(zoom_win);
+    }
+
+    #[test]
+    fn draw_skips_redundant_presents_without_prepare_frame() {
+        use gpui_kit::{PlatformWindow as _, Scene};
+
+        let ZoomHarness {
+            window: zoom_win,
+            metrics,
+            ..
+        } = make_harness(1.0, false);
+        let scene = Scene::default();
+
+        // No prepare_frame and require_presentation == false -> skipped.
+        zoom_win.draw(&scene);
+        assert_eq!(metrics.draw_calls.get(), 0);
+
+        // Normal drawn frame: prepare_frame followed by draw forwards once.
+        assert!(!zoom_win.prepare_frame());
+        assert_eq!(metrics.prepare_frame_calls.get(), 1);
+        zoom_win.draw(&scene);
+        assert_eq!(metrics.draw_calls.get(), 1);
+
+        // Subsequent unchanged-scene tick without prepare_frame is skipped.
+        zoom_win.draw(&scene);
+        zoom_win.draw(&scene);
+        assert_eq!(metrics.draw_calls.get(), 1);
+
+        // Next drawn frame forwards again.
+        assert!(!zoom_win.prepare_frame());
+        assert_eq!(metrics.prepare_frame_calls.get(), 2);
+        zoom_win.draw(&scene);
+        assert_eq!(metrics.draw_calls.get(), 2);
+    }
+
+    #[test]
+    fn draw_forwards_when_require_presentation_is_set_and_resets_after_callback() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        use gpui_kit::{PlatformWindow as _, RequestFrameOptions, Scene};
+
+        let ZoomHarness {
+            window,
+            callbacks,
+            metrics,
+            ..
+        } = make_harness(1.0, false);
+        let zoom_win = Rc::new(window);
+        let should_panic = Rc::new(Cell::new(false));
+
+        let zoom_win_cb = zoom_win.clone();
+        let should_panic_cb = should_panic.clone();
+        zoom_win.on_request_frame(Box::new(move |_| {
+            if should_panic_cb.get() {
+                panic!("simulated panic during frame callback");
+            }
+            zoom_win_cb.draw(&Scene::default());
+        }));
+
+        // Inside on_request_frame with require_presentation == false: skipped.
+        {
+            let mut cbs = callbacks.borrow_mut();
+            let on_frame = cbs
+                .request_frame
+                .as_mut()
+                .expect("on_request_frame registered");
+            on_frame(RequestFrameOptions {
+                require_presentation: false,
+                ..Default::default()
+            });
+        }
+        assert_eq!(metrics.draw_calls.get(), 0);
+
+        // Inside on_request_frame with require_presentation == true: forwarded even without prepare_frame.
+        {
+            let mut cbs = callbacks.borrow_mut();
+            let on_frame = cbs
+                .request_frame
+                .as_mut()
+                .expect("on_request_frame registered");
+            on_frame(RequestFrameOptions {
+                require_presentation: true,
+                ..Default::default()
+            });
+        }
+        assert_eq!(metrics.draw_calls.get(), 1);
+
+        // After on_request_frame exits, require_presentation resets to false.
+        zoom_win.draw(&Scene::default());
+        assert_eq!(metrics.draw_calls.get(), 1);
+
+        // Even if the frame callback unwinds while require_presentation == true, the Drop guard resets it.
+        should_panic.set(true);
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut cbs = callbacks.borrow_mut();
+            let on_frame = cbs
+                .request_frame
+                .as_mut()
+                .expect("on_request_frame registered");
+            on_frame(RequestFrameOptions {
+                require_presentation: true,
+                ..Default::default()
+            });
+        }));
+        assert!(unwind.is_err());
+        zoom_win.draw(&Scene::default());
+        assert_eq!(
+            metrics.draw_calls.get(),
+            1,
+            "require_presentation must reset on unwind"
+        );
+
+        // Nested ResetCellGuard restores the outer value rather than clearing unconditionally.
+        let nested = Cell::new(false);
+        {
+            let _outer = super::ResetCellGuard::replace(&nested, true);
+            assert!(nested.get());
+            {
+                let _inner = super::ResetCellGuard::replace(&nested, false);
+                assert!(!nested.get());
+            }
+            assert!(
+                nested.get(),
+                "inner guard drop must restore outer require_presentation == true"
+            );
+        }
+        assert!(!nested.get());
+    }
+
+    #[test]
+    fn draw_forwards_without_prepare_frame_when_scene_has_animated_sprite() {
+        use gpui_kit::{
+            AtlasTextureId, AtlasTextureKind, AtlasTile, Bounds, ContentMask, Hsla,
+            MonochromeSprite, PlatformWindow as _, Scene, SpriteAnimationId, TileId,
+            TransformationMatrix,
+        };
+
+        let make_sprite = |animation: SpriteAnimationId| MonochromeSprite {
+            order: 0,
+            animation,
+            tile: AtlasTile {
+                texture_id: AtlasTextureId {
+                    index: 0,
+                    kind: AtlasTextureKind::Monochrome,
+                },
+                tile_id: TileId(0),
+                padding: 0,
+                bounds: Bounds::default(),
+            },
+            bounds: Bounds::default(),
+            content_mask: ContentMask {
+                bounds: Bounds::default(),
+            },
+            color: Hsla::default(),
+            transformation: TransformationMatrix::unit(),
+        };
+
+        let ZoomHarness {
+            window: zoom_win,
+            metrics,
+            ..
+        } = make_harness(1.0, false);
+
+        // Static monochrome sprite (SpriteAnimationId::NONE) does not bypass the unchanged-scene skip.
+        let mut static_scene = Scene::default();
+        static_scene
+            .monochrome_sprites
+            .push(make_sprite(SpriteAnimationId::NONE));
+        zoom_win.draw(&static_scene);
+        assert_eq!(metrics.draw_calls.get(), 0);
+
+        const {
+            assert!(
+                std::mem::size_of::<SpriteAnimationId>() == std::mem::size_of::<u32>()
+                    && std::mem::align_of::<SpriteAnimationId>() == std::mem::align_of::<u32>()
+            );
+        }
+        // SAFETY: `SpriteAnimationId` is `#[repr(transparent)]` over `u32` (GPUI 0.3.0 `scene.rs`)
+        // with `NONE = Self(u32::MAX)` and a private tuple field; `0` is a valid non-NONE id.
+        let animated_id = unsafe { std::mem::transmute::<u32, SpriteAnimationId>(0) };
+        assert_ne!(animated_id, SpriteAnimationId::NONE);
+
+        let mut animated_scene = Scene::default();
+        animated_scene
+            .monochrome_sprites
+            .push(make_sprite(animated_id));
+        zoom_win.draw(&animated_scene);
+        assert_eq!(
+            metrics.draw_calls.get(),
+            1,
+            "animated scene sprites must still present without prepare_frame"
+        );
+    }
+
+    #[test]
+    fn set_cursor_style_defers_during_stationary_scroll_and_flushes_on_mouse_move_or_settle() {
+        use gpui_kit::{
+            CursorStyle, DispatchEventResult, MouseMoveEvent, Platform as _, PlatformInput,
+            PlatformWindow as _, RequestFrameOptions, ScrollDelta, ScrollEvent, TouchPhase, point,
+            px,
+        };
+
+        crate::perf::reset_for_test();
+        let _perf_guard = PerfResetGuard;
+
+        let ZoomHarness {
+            platform: zoom_platform,
+            window: zoom_win,
+            callbacks,
+            cursor_styles,
+            dispatcher,
+            ..
+        } = make_harness(1.0, false);
+
+        zoom_win.on_input(Box::new(|_| DispatchEventResult::default()));
+        zoom_win.on_request_frame(Box::new(|_| {}));
+
+        let send_input = |event: PlatformInput| {
+            let mut cbs = callbacks.borrow_mut();
+            let on_input = cbs.input.as_mut().expect("on_input registered");
+            on_input(event);
+        };
+        let tick_frame = || {
+            let mut cbs = callbacks.borrow_mut();
+            let on_frame = cbs
+                .request_frame
+                .as_mut()
+                .expect("on_request_frame registered");
+            on_frame(RequestFrameOptions::default());
+        };
+
+        // Outside scrolling, cursor changes forward immediately.
+        zoom_platform.set_cursor_style(CursorStyle::Arrow);
+        assert_eq!(*cursor_styles.borrow(), vec![CursorStyle::Arrow]);
+
+        // Zero-delta scroll (non-Ended) does not suppress cursor updates.
+        crate::perf::record_scroll_activity();
+        send_input(PlatformInput::Scroll(ScrollEvent {
+            delta: ScrollDelta::Pixels(point(px(0.), px(0.))),
+            ..Default::default()
+        }));
+        zoom_platform.set_cursor_style(CursorStyle::IBeam);
+        assert_eq!(
+            *cursor_styles.borrow(),
+            vec![CursorStyle::Arrow, CursorStyle::IBeam]
+        );
+
+        // a) Non-zero scroll with stationary pointer defers set_cursor_style and coalesces to latest.
+        crate::perf::record_scroll_activity();
+        send_input(PlatformInput::Scroll(ScrollEvent {
+            delta: ScrollDelta::Pixels(point(px(0.), px(-24.))),
+            ..Default::default()
+        }));
+        zoom_platform.set_cursor_style(CursorStyle::PointingHand);
+        zoom_platform.set_cursor_style(CursorStyle::Crosshair);
+        dispatcher.run_until_parked();
+        assert_eq!(
+            *cursor_styles.borrow(),
+            vec![CursorStyle::Arrow, CursorStyle::IBeam]
+        );
+
+        // Frame ticks while still actively scrolling keep deferring.
+        tick_frame();
+        assert_eq!(
+            *cursor_styles.borrow(),
+            vec![CursorStyle::Arrow, CursorStyle::IBeam]
+        );
+
+        // b) MouseMove flushes the latest deferred cursor immediately and re-enables direct updates.
+        send_input(PlatformInput::MouseMove(MouseMoveEvent::default()));
+        assert_eq!(
+            *cursor_styles.borrow(),
+            vec![
+                CursorStyle::Arrow,
+                CursorStyle::IBeam,
+                CursorStyle::Crosshair,
+            ]
+        );
+        zoom_platform.set_cursor_style(CursorStyle::Arrow);
+        assert_eq!(
+            *cursor_styles.borrow(),
+            vec![
+                CursorStyle::Arrow,
+                CursorStyle::IBeam,
+                CursorStyle::Crosshair,
+                CursorStyle::Arrow,
+            ]
+        );
+
+        // c) Zero-delta Scroll with TouchPhase::Ended (trackpad momentum end) flushes immediately
+        //    even while still inside ACTIVE_SCROLL_WINDOW.
+        crate::perf::record_scroll_activity();
+        send_input(PlatformInput::Scroll(ScrollEvent {
+            delta: ScrollDelta::Pixels(point(px(0.), px(-12.))),
+            touch_phase: TouchPhase::Moved,
+            ..Default::default()
+        }));
+        zoom_platform.set_cursor_style(CursorStyle::PointingHand);
+        assert_eq!(cursor_styles.borrow().len(), 4);
+
+        send_input(PlatformInput::Scroll(ScrollEvent {
+            delta: ScrollDelta::Pixels(point(px(0.), px(0.))),
+            touch_phase: TouchPhase::Ended,
+            ..Default::default()
+        }));
+        assert_eq!(
+            *cursor_styles.borrow(),
+            vec![
+                CursorStyle::Arrow,
+                CursorStyle::IBeam,
+                CursorStyle::Crosshair,
+                CursorStyle::Arrow,
+                CursorStyle::PointingHand,
+            ]
+        );
+
+        // Firing the earlier coalesced settle timer after TouchPhase::Ended must not double-flush.
+        assert!(dispatcher.advance_clock_to_next_timer());
+        dispatcher.run_until_parked();
+        assert_eq!(
+            cursor_styles.borrow().len(),
+            5,
+            "coalesced settle timer must not double-flush after TouchPhase::Ended"
+        );
+        assert!(!dispatcher.advance_clock_to_next_timer());
+
+        // d) Stationary line-scroll without MouseMove, TouchPhase::Ended, or on_request_frame:
+        //    the coalesced settle timer flushes automatically once scrolling settles (even when
+        //    CADisplayLink is paused).
+        crate::perf::record_scroll_activity();
+        send_input(PlatformInput::Scroll(ScrollEvent {
+            delta: ScrollDelta::Lines(point(0.0, -3.0)),
+            ..Default::default()
+        }));
+        zoom_platform.set_cursor_style(CursorStyle::Crosshair);
+        zoom_platform.set_cursor_style(CursorStyle::IBeam);
+        dispatcher.run_until_parked();
+        assert_eq!(cursor_styles.borrow().len(), 5);
+
+        // While scroll activity is still active, timer wakeup re-arms without flushing prematurely.
+        crate::perf::record_scroll_activity();
+        assert!(dispatcher.advance_clock_to_next_timer());
+        dispatcher.run_until_parked();
+        assert_eq!(
+            cursor_styles.borrow().len(),
+            5,
+            "settle timer must re-arm while scroll activity is still active"
+        );
+
+        // Once scrolling settles, advancing the test clock flushes deferred_cursor with zero
+        // tick_frame() and zero MouseMove.
+        crate::perf::reset_for_test();
+        assert!(
+            dispatcher.advance_clock_to_next_timer(),
+            "settle timer must stay armed until scroll settles"
+        );
+        dispatcher.run_until_parked();
+        assert_eq!(
+            *cursor_styles.borrow(),
+            vec![
+                CursorStyle::Arrow,
+                CursorStyle::IBeam,
+                CursorStyle::Crosshair,
+                CursorStyle::Arrow,
+                CursorStyle::PointingHand,
+                CursorStyle::IBeam,
+            ]
+        );
+        assert!(!dispatcher.advance_clock_to_next_timer());
+
+        // Subsequent frame tick must not double-flush.
+        tick_frame();
+        assert_eq!(
+            cursor_styles.borrow().len(),
+            6,
+            "deferred cursor must only flush once after settle"
+        );
+
+        // If on_request_frame flushes after settle before the timer fires, the timer exits cleanly
+        // without double-flushing.
+        crate::perf::record_scroll_activity();
+        send_input(PlatformInput::Scroll(ScrollEvent {
+            delta: ScrollDelta::Lines(point(0.0, -1.0)),
+            ..Default::default()
+        }));
+        zoom_platform.set_cursor_style(CursorStyle::Arrow);
+        dispatcher.run_until_parked();
+        assert_eq!(cursor_styles.borrow().len(), 6);
+
+        crate::perf::reset_for_test();
+        tick_frame();
+        assert_eq!(
+            *cursor_styles.borrow(),
+            vec![
+                CursorStyle::Arrow,
+                CursorStyle::IBeam,
+                CursorStyle::Crosshair,
+                CursorStyle::Arrow,
+                CursorStyle::PointingHand,
+                CursorStyle::IBeam,
+                CursorStyle::Arrow,
+            ]
+        );
+        assert!(dispatcher.advance_clock_to_next_timer());
+        dispatcher.run_until_parked();
+        assert_eq!(
+            cursor_styles.borrow().len(),
+            7,
+            "settle timer must not double-flush after on_request_frame already flushed"
+        );
+        assert!(!dispatcher.advance_clock_to_next_timer());
     }
 }

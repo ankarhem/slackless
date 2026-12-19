@@ -14,9 +14,10 @@ use gpui_kit::base::{
 use gpui_kit::gpui::{
     App, BorderStyle, Bounds, Corners, CursorStyle, DispatchPhase, Edges, Element, ElementId,
     EntityId, Global, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
-    InteractiveElement, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PaintQuad, Pixels, Point, ScrollEvent, SharedString, StyledText, Subscription,
-    TextLayout, TextRun, TransformationMatrix, Window, WindowId, px, size, transparent_black,
+    InteractiveElement, IntoElement, LayoutId, LongPressEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ScrollEvent, SharedString, StyledText,
+    Subscription, TextLayout, TextRun, TouchPhase, TransformationMatrix, Window, WindowId, px,
+    size, transparent_black,
 };
 
 use super::render::{RunTheme, UNRESOLVED_MENTION_PLACEHOLDER};
@@ -37,6 +38,13 @@ impl SelectionPaneId {
     }
 }
 
+struct PendingRun {
+    text: SharedString,
+    layout: TextLayout,
+    bounds: Bounds<Pixels>,
+    document_order: u64,
+}
+
 struct PaneParagraphEntry {
     pane: SelectionPaneId,
     handle: TextSelectionHandle,
@@ -44,6 +52,9 @@ struct PaneParagraphEntry {
     bounds: Bounds<Pixels>,
     document_order: u64,
     alive: Weak<()>,
+    /// Deferred run geometry staged when painting with no active selection; flushed to
+    /// `handle.update_runs` on left mouse-down / long-press before `TextSelectionLayer` reads runs.
+    pending_run: Option<PendingRun>,
 }
 
 struct PaneHitboxEntry {
@@ -62,6 +73,8 @@ struct WindowPaneSelection {
     /// [`with_selection_pane`] never lets its outer ancestor steal activation on capture, and
     /// closed ephemeral panes (e.g. `ImageViewer`) are pruned once they stop prepainting.
     pane_hitboxes: HashMap<SelectionPaneId, PaneHitboxEntry>,
+    /// Panes that currently hold at least one staged [`PendingRun`] awaiting lazy flush.
+    pending_panes: Vec<SelectionPaneId>,
     prepaint_gen: u64,
     in_prepaint: bool,
     cached_has_selection: Option<(u64, bool)>,
@@ -75,6 +88,7 @@ impl WindowPaneSelection {
             inactive_scope: TextSelectionScopeId::new(),
             entries: HashMap::new(),
             pane_hitboxes: HashMap::new(),
+            pending_panes: Vec::new(),
             prepaint_gen: 0,
             in_prepaint: false,
             cached_has_selection: None,
@@ -99,6 +113,13 @@ impl WindowPaneSelection {
     fn prune_now(&mut self) {
         self.entries
             .retain(|_, entry| entry.alive.upgrade().is_some());
+        if !self.pending_panes.is_empty() {
+            self.pending_panes.retain(|&pane| {
+                self.entries
+                    .values()
+                    .any(|entry| entry.pane == pane && entry.pending_run.is_some())
+            });
+        }
         if !self.in_prepaint {
             self.prune_stale_pane_hitboxes();
         }
@@ -244,12 +265,14 @@ fn window_has_selection_cached(window: &mut Window, cx: &mut App) -> bool {
     has
 }
 
+#[allow(clippy::too_many_arguments)]
 fn register_pane_paragraph(
     handle: &TextSelectionHandle,
     hitbox: &Hitbox,
     bounds: Bounds<Pixels>,
     document_order: u64,
     alive: &Rc<()>,
+    pending_run: Option<PendingRun>,
     window: &Window,
     cx: &mut App,
 ) -> Option<TextSelectionScopeId> {
@@ -269,6 +292,9 @@ fn register_pane_paragraph(
         .entry(window_id)
         .or_insert_with(WindowPaneSelection::new);
     win.maybe_prune();
+    if pending_run.is_some() && !win.pending_panes.contains(&pane) {
+        win.pending_panes.push(pane);
+    }
     win.entries.insert(
         handle.entity_id(),
         PaneParagraphEntry {
@@ -278,6 +304,7 @@ fn register_pane_paragraph(
             bounds,
             document_order,
             alive: Rc::downgrade(alive),
+            pending_run,
         },
     );
     Some(if pane == win.active_pane {
@@ -285,6 +312,46 @@ fn register_pane_paragraph(
     } else {
         win.inactive_scope
     })
+}
+
+fn pane_has_pending_runs(window_id: WindowId, pane: SelectionPaneId, cx: &App) -> bool {
+    cx.try_global::<PaneSelectionRegistry>()
+        .and_then(|reg| reg.windows.get(&window_id))
+        .is_some_and(|win| win.pending_panes.contains(&pane))
+}
+
+/// Flushes any staged `PendingRun` geometry for `pane` into each live participant's
+/// `TextSelectionHandle` before `TextSelectionLayer` handles a mouse-down or long-press.
+fn flush_pending_pane_runs(pane: SelectionPaneId, window: &Window, cx: &mut App) {
+    if !cx.has_global::<PaneSelectionRegistry>() {
+        return;
+    }
+    let window_id = window.window_handle().window_id();
+    let pending: Vec<(TextSelectionHandle, PendingRun)> = {
+        let registry = cx.global_mut::<PaneSelectionRegistry>();
+        let Some(win) = registry.windows.get_mut(&window_id) else {
+            return;
+        };
+        if !win.pending_panes.contains(&pane) {
+            return;
+        }
+        win.pending_panes.retain(|&p| p != pane);
+        win.entries
+            .values_mut()
+            .filter(|entry| entry.pane == pane)
+            .filter_map(|entry| {
+                let run = entry.pending_run.take()?;
+                entry.alive.upgrade().map(|_| (entry.handle.clone(), run))
+            })
+            .collect()
+    };
+    for (handle, run) in pending {
+        let _ = handle.update_runs(
+            &[TextSelectionRun::new(run.text, run.layout, run.bounds)
+                .with_document_order(run.document_order)],
+            cx,
+        );
+    }
 }
 
 fn activate_selection_pane(pane: SelectionPaneId, window: &mut Window, cx: &mut App) {
@@ -415,6 +482,17 @@ impl<E: Element> Element for SelectionPaneMarker<E> {
                 cx,
             );
         });
+        let pane = self.pane;
+        if pane_has_pending_runs(window_id, pane, cx) {
+            window.on_mouse_event(move |event: &LongPressEvent, phase, window, cx| {
+                if phase == DispatchPhase::Capture
+                    && event.phase == TouchPhase::Started
+                    && bounds.contains(&event.start_position)
+                {
+                    flush_pending_pane_runs(pane, window, cx);
+                }
+            });
+        }
     }
 }
 
@@ -427,6 +505,7 @@ where
     let element = el
         .capture_any_mouse_down(move |event, window, cx| {
             if event.button == MouseButton::Left {
+                flush_pending_pane_runs(pane, window, cx);
                 activate_selection_pane(pane, window, cx);
             }
         })
@@ -496,12 +575,15 @@ pub(super) struct ParagraphState {
 pub(super) struct PreparedParagraph {
     handle: TextSelectionHandle,
     hitbox: Hitbox,
+    layout: TextLayout,
     local_range: Rc<RefCell<Option<Range<usize>>>>,
     projected: Rc<RefCell<String>>,
     hovered_link: Rc<Cell<Option<usize>>>,
     mouse_down: LinkMouseDown,
     hover_key: SharedString,
     visible: bool,
+    has_selection: bool,
+    in_pane: bool,
 }
 
 impl SelectableParagraph {
@@ -1225,12 +1307,14 @@ impl Element for SelectableParagraph {
     ) -> Self::PrepaintState {
         let mask = window.content_mask().bounds;
         let visible = bounds.intersects(&mask);
-        if !visible && !window_has_selection_cached(window, cx) {
+        let has_selection = window_has_selection_cached(window, cx);
+        if !visible && !has_selection {
             crate::perf::record_paragraph_culled();
             return None;
         }
         self.styled
             .prepaint(global_id, inspector_id, bounds, &mut (), window, cx);
+        let layout = self.styled.layout().clone();
         let (handle, alive, local_range, projected, hovered_link, mouse_down, hover_key) = window
             .with_element_state(
                 global_id.expect("SelectableParagraph must have a stable element id"),
@@ -1295,12 +1379,21 @@ impl Element for SelectableParagraph {
                 },
             );
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+        let needs_projection =
+            has_selection || handle.snapshot(cx).is_some() || local_range.borrow().is_some();
+        let pending_run = (!needs_projection).then(|| PendingRun {
+            text: self.text.clone(),
+            layout: layout.clone(),
+            bounds,
+            document_order: self.document_order,
+        });
         let pane_scope = register_pane_paragraph(
             &handle,
             &hitbox,
             bounds,
             self.document_order,
             &alive,
+            pending_run,
             window,
             cx,
         );
@@ -1315,12 +1408,15 @@ impl Element for SelectableParagraph {
         Some(PreparedParagraph {
             handle,
             hitbox,
+            layout,
             local_range,
             projected,
             hovered_link,
             mouse_down,
             hover_key,
             visible,
+            has_selection,
+            in_pane: pane_scope.is_some(),
         })
     }
 
@@ -1337,8 +1433,11 @@ impl Element for SelectableParagraph {
         let Some(prep) = prepaint.as_ref() else {
             return;
         };
-        let layout = self.styled.layout().clone();
-        let projection = if prep.visible || TextSelection::has_selection(window, cx) {
+        let layout = &prep.layout;
+        let needs_projection = prep.has_selection
+            || prep.handle.snapshot(cx).is_some()
+            || prep.local_range.borrow().is_some();
+        let projection = if needs_projection || !prep.in_pane {
             let projection = prep.handle.update_runs(
                 &[
                     TextSelectionRun::new(self.text.clone(), layout.clone(), bounds)
@@ -1357,6 +1456,12 @@ impl Element for SelectableParagraph {
             }
             Some(projection)
         } else {
+            // No active selection inside a selection pane: `PaneParagraphEntry::pending_run`
+            // holds this frame's geometry and flushes lazily on mouse-down / long-press before
+            // `TextSelectionLayer` reads runs, avoiding per-scroll-frame Vec/projection churn.
+            if !prep.projected.borrow().is_empty() {
+                prep.projected.borrow_mut().clear();
+            }
             None
         };
         if !prep.visible {
@@ -1366,17 +1471,17 @@ impl Element for SelectableParagraph {
         crate::perf::record_paragraph_painted();
         #[cfg(test)]
         {
-            super::tests::record_painted_paragraph(&self.text, &layout);
-            word_bounds_tests::record_local_layout(&self.text, &layout);
+            super::tests::record_painted_paragraph(&self.text, layout);
+            word_bounds_tests::record_local_layout(&self.text, layout);
         }
         let mask = window.content_mask().bounds;
         for (range, wash) in &self.washes {
-            self.paint_wash(&layout, range.clone(), *wash, mask, window);
+            self.paint_wash(layout, range.clone(), *wash, mask, window);
         }
         let mut code_pills: Vec<(Range<usize>, Vec<Bounds<Pixels>>)> = Vec::new();
         for (range, wash) in &self.code {
             let pills: Vec<Bounds<Pixels>> = self
-                .range_quads(&layout, range.clone())
+                .range_quads(layout, range.clone())
                 .into_iter()
                 .map(|b| {
                     Bounds::from_corners(
@@ -1393,10 +1498,10 @@ impl Element for SelectableParagraph {
             code_pills.push((range.clone(), pills));
         }
         if let Some(range) = prep.local_range.borrow().clone() {
-            self.paint_selection(&layout, range, mask, window);
+            self.paint_selection(layout, range, mask, window);
         } else if let Some(projection) = projection {
             for range in projection.ranges().iter().flatten().cloned() {
-                self.paint_selection(&layout, range, mask, window);
+                self.paint_selection(layout, range, mask, window);
             }
         }
         self.styled.paint(
@@ -1409,7 +1514,7 @@ impl Element for SelectableParagraph {
             cx,
         );
         for &ix in &self.icons {
-            self.paint_app_icon(&layout, ix, mask, window, cx);
+            self.paint_app_icon(layout, ix, mask, window, cx);
         }
         // Selectable text takes the text cursor, as in Slack; links switch it to a hand.
         // Guard `index_for_position` behind `!self.links.is_empty()` and a fast `bounds.contains`
@@ -1434,13 +1539,13 @@ impl Element for SelectableParagraph {
                 &prep.handle,
                 prep.local_range.clone(),
                 code_pills,
-                &layout,
+                layout,
                 &prep.hitbox,
                 window,
             );
         }
         if !self.links.is_empty() {
-            self.paint_links(prep, hovered_link, &layout, mask, window);
+            self.paint_links(prep, hovered_link, layout, mask, window);
         }
     }
 }
@@ -1633,6 +1738,7 @@ mod word_bounds_tests {
                                     bounds: Bounds::default(),
                                     document_order: order,
                                     alive: Rc::downgrade(&alive),
+                                    pending_run: None,
                                 },
                             );
                             live_tokens.push(alive);
@@ -1664,6 +1770,7 @@ mod word_bounds_tests {
                                     bounds: Bounds::default(),
                                     document_order: order,
                                     alive: Rc::downgrade(&alive),
+                                    pending_run: None,
                                 },
                             );
                             live_tokens.push(alive);
@@ -2547,5 +2654,322 @@ mod word_bounds_tests {
                 "binary-search range_quads must match linear scan across hard newlines"
             );
         });
+    }
+
+    #[gpui::test]
+    fn drag_and_double_click_selection_work_immediately_after_scrolling(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{
+            AppContext as _, Context, IntoElement, Modifiers, MouseButton, MouseDownEvent,
+            MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Render, Styled as _, Window,
+            point, px,
+        };
+        use gpui_kit::base::{Root, TextSelection};
+        use gpui_kit::component::v_flex;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        const FIRST_LINE: &str = "First scrollable alpha beta";
+        const SECOND_LINE: &str = "Second scrollable gamma delta";
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        struct ScrollSelectHost {
+            pane: super::SelectionPaneId,
+            offset_y: Pixels,
+        }
+
+        impl Render for ScrollSelectHost {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                super::with_selection_pane(
+                    self.pane,
+                    v_flex()
+                        .size_full()
+                        .pt(self.offset_y)
+                        .pl(px(12.))
+                        .gap(px(16.))
+                        .child(super::super::selectable_text(
+                            "scroll-sel-1",
+                            0,
+                            FIRST_LINE.to_owned(),
+                            None,
+                            100,
+                            cx,
+                        ))
+                        .child(super::super::selectable_text(
+                            "scroll-sel-2",
+                            1,
+                            SECOND_LINE.to_owned(),
+                            None,
+                            200,
+                            cx,
+                        )),
+                )
+            }
+        }
+
+        let pane = super::SelectionPaneId::default();
+        let host_slot: Rc<RefCell<Option<gpui::Entity<ScrollSelectHost>>>> =
+            Rc::new(RefCell::new(None));
+        LOCAL_LAYOUTS.with(|layouts| layouts.borrow_mut().clear());
+        let (_root, vcx) = cx.add_window_view({
+            let host_slot = host_slot.clone();
+            move |window, cx| {
+                let host = cx.new(|_| ScrollSelectHost {
+                    pane,
+                    offset_y: px(12.),
+                });
+                *host_slot.borrow_mut() = Some(host.clone());
+                Root::new(host, window, cx)
+            }
+        });
+        let host = host_slot
+            .borrow()
+            .clone()
+            .expect("ScrollSelectHost mounted");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let pending_count = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|window, cx| {
+                let win_id = window.window_handle().window_id();
+                cx.global::<super::PaneSelectionRegistry>()
+                    .windows
+                    .get(&win_id)
+                    .expect("window tracked")
+                    .entries
+                    .values()
+                    .filter(|e| e.alive.upgrade().is_some() && e.pending_run.is_some())
+                    .count()
+            })
+        };
+
+        let char_pos = |needle: &str, byte_ix: usize| {
+            LOCAL_LAYOUTS.with(|layouts| {
+                let layout = layouts
+                    .borrow()
+                    .iter()
+                    .rev()
+                    .find(|(t, _)| t.as_ref() == needle)
+                    .map(|(_, l)| l.clone())
+                    .expect("paragraph layout recorded");
+                let pos = layout
+                    .position_for_index(byte_ix)
+                    .expect("character position in layout");
+                point(pos.x + px(1.), pos.y + layout.line_height() / 2.)
+            })
+        };
+
+        // 1. Simulate active scroll moving both paragraphs down by 80px while no selection is
+        //    active: both paragraphs stage `pending_run` instead of calling `update_runs`.
+        crate::perf::reset_for_test();
+        crate::perf::record_scroll_activity();
+        vcx.update(|window, cx| {
+            host.update(cx, |host, cx| {
+                host.offset_y = px(92.);
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            pending_count(vcx),
+            2,
+            "visible paragraphs must defer update_runs while scrolling with no active selection"
+        );
+
+        // 2. Immediately drag-select "alpha" on the moved first line (while still in active scroll).
+        let alpha_start = FIRST_LINE.find("alpha").expect("alpha offset");
+        let alpha_end = alpha_start + "alpha".len();
+        let p_start = char_pos(FIRST_LINE, alpha_start);
+        let p_end = char_pos(FIRST_LINE, alpha_end);
+        vcx.simulate_event(MouseDownEvent {
+            position: p_start,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+            first_mouse: false,
+        });
+        vcx.simulate_event(MouseMoveEvent {
+            position: p_end,
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Modifiers::default(),
+        });
+        vcx.simulate_event(MouseUpEvent {
+            position: p_end,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+        });
+        let dragged = vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            TextSelection::selected_text(window, cx)
+        });
+        assert_eq!(
+            dragged.trim(),
+            "alpha",
+            "drag-selection immediately after scroll must select exact text"
+        );
+
+        // 3. Clear selection, scroll again to a new vertical offset, and immediately double-click
+        //    "gamma" on the second line (exercises synchronous `runs` lookup in `select_at`).
+        crate::perf::record_scroll_activity();
+        vcx.update(|window, cx| {
+            TextSelection::clear(window, cx);
+            host.update(cx, |host, cx| {
+                host.offset_y = px(160.);
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            pending_count(vcx),
+            2,
+            "scrolling again after clearing selection must resume deferring update_runs"
+        );
+        let gamma_mid = SECOND_LINE.find("gamma").expect("gamma offset") + 2;
+        let p_gamma = char_pos(SECOND_LINE, gamma_mid);
+        vcx.simulate_event(MouseDownEvent {
+            position: p_gamma,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 2,
+            first_mouse: false,
+        });
+        vcx.simulate_event(MouseUpEvent {
+            position: p_gamma,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 2,
+        });
+        let word = vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            TextSelection::selected_text(window, cx)
+        });
+        assert_eq!(
+            word.trim(),
+            "gamma",
+            "double-click immediately after scroll must flush pending runs and select 'gamma'"
+        );
+
+        crate::perf::reset_for_test();
+    }
+
+    #[gpui::test]
+    fn prune_now_reclaims_pending_panes_without_live_pending_runs(cx: &mut gpui::TestAppContext) {
+        use gpui::{
+            Bounds, Context, HitboxBehavior, IntoElement, Render, SharedString, Styled as _,
+            TextLayout, Window, canvas, px,
+        };
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+        });
+
+        let ran = Rc::new(Cell::new(false));
+        let ran_in_prepaint = ran.clone();
+
+        struct Probe(Rc<Cell<bool>>);
+        impl Render for Probe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let ran = self.0.clone();
+                canvas(
+                    move |bounds, window, cx| {
+                        if ran.replace(true) {
+                            return;
+                        }
+                        let pane_live_pending = super::SelectionPaneId::new();
+                        let pane_closed = super::SelectionPaneId::new();
+                        let pane_live_flushed = super::SelectionPaneId::new();
+                        let mut win = super::WindowPaneSelection::new();
+
+                        let make_pending = |order| {
+                            Some(super::PendingRun {
+                                text: SharedString::from("row"),
+                                layout: TextLayout::default(),
+                                bounds: Bounds::default(),
+                                document_order: order,
+                            })
+                        };
+
+                        let alive_pending = Rc::new(());
+                        let handle_pending =
+                            super::TextSelectionHandle::new(SharedString::default(), cx);
+                        win.entries.insert(
+                            handle_pending.entity_id(),
+                            super::PaneParagraphEntry {
+                                pane: pane_live_pending,
+                                handle: handle_pending,
+                                hitbox: window.insert_hitbox(bounds, HitboxBehavior::Normal),
+                                bounds: Bounds::default(),
+                                document_order: 1,
+                                alive: Rc::downgrade(&alive_pending),
+                                pending_run: make_pending(1),
+                            },
+                        );
+
+                        let alive_closed = Rc::new(());
+                        let handle_closed =
+                            super::TextSelectionHandle::new(SharedString::default(), cx);
+                        win.entries.insert(
+                            handle_closed.entity_id(),
+                            super::PaneParagraphEntry {
+                                pane: pane_closed,
+                                handle: handle_closed,
+                                hitbox: window.insert_hitbox(bounds, HitboxBehavior::Normal),
+                                bounds: Bounds::default(),
+                                document_order: 2,
+                                alive: Rc::downgrade(&alive_closed),
+                                pending_run: make_pending(2),
+                            },
+                        );
+
+                        let alive_flushed = Rc::new(());
+                        let handle_flushed =
+                            super::TextSelectionHandle::new(SharedString::default(), cx);
+                        win.entries.insert(
+                            handle_flushed.entity_id(),
+                            super::PaneParagraphEntry {
+                                pane: pane_live_flushed,
+                                handle: handle_flushed,
+                                hitbox: window.insert_hitbox(bounds, HitboxBehavior::Normal),
+                                bounds: Bounds::default(),
+                                document_order: 3,
+                                alive: Rc::downgrade(&alive_flushed),
+                                pending_run: None,
+                            },
+                        );
+
+                        win.pending_panes
+                            .extend([pane_live_pending, pane_closed, pane_live_flushed]);
+                        drop(alive_closed);
+
+                        win.prune_now();
+
+                        assert_eq!(
+                            win.pending_panes,
+                            vec![pane_live_pending],
+                            "prune_now must drop closed and flushed panes from pending_panes while preserving live pending panes"
+                        );
+                        drop(alive_pending);
+                        drop(alive_flushed);
+                    },
+                    |_, _, _, _| {},
+                )
+                .w(px(10.))
+                .h(px(10.))
+            }
+        }
+
+        let (_view, vcx) = cx.add_window_view(move |_, _| Probe(ran_in_prepaint));
+        vcx.run_until_parked();
+        assert!(ran.get(), "prepaint probe must have executed");
     }
 }

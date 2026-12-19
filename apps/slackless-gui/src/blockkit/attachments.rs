@@ -104,7 +104,13 @@ fn message_unfurl(attachment: &Attachment, n: usize, kcx: &KitCx, cx: &App) -> D
         .to_owned();
     // The author's photo; for someone the workspace snapshot lacks, the card's own icon.
     let author = extra("author_id").map(UserId::from);
-    let avatar = match (&author, attachment.author_icon.as_deref()) {
+    let avatar = match (
+        &author,
+        attachment
+            .author_icon
+            .as_deref()
+            .and_then(valid_http_image_url),
+    ) {
         (Some(user), Some(icon)) if fixtures.user(user).is_none() => Some(
             div()
                 .size(px(36.))
@@ -278,14 +284,20 @@ fn link_unfurl(attachment: &Attachment, n: usize, kcx: &KitCx, cx: &App) -> Div 
             .items_center()
             .text_xs()
             .text_color(muted)
-            .when_some(attachment.service_icon.clone(), |row, icon| {
-                row.child(
-                    img(SharedString::from(icon))
-                        .flex_none()
-                        .size(px(14.))
-                        .rounded_sm(),
-                )
-            })
+            .when_some(
+                attachment
+                    .service_icon
+                    .as_deref()
+                    .and_then(valid_http_image_url),
+                |row, icon| {
+                    row.child(
+                        img(SharedString::from(icon.to_owned()))
+                            .flex_none()
+                            .size(px(14.))
+                            .rounded_sm(),
+                    )
+                },
+            )
             .child(plain_label(name, cx))
     });
     let is_video_unfurl = attachment.extra.contains_key("video_html")
@@ -468,14 +480,20 @@ fn attachment_card(attachment: &Attachment, n: usize, kcx: &KitCx, cx: &App) -> 
             h_flex()
                 .items_center()
                 .gap_1p5()
-                .when_some(attachment.author_icon.clone(), |row, icon| {
-                    row.child(
-                        img(SharedString::from(icon))
-                            .flex_none()
-                            .size(px(16.))
-                            .rounded_sm(),
-                    )
-                })
+                .when_some(
+                    attachment
+                        .author_icon
+                        .as_deref()
+                        .and_then(valid_http_image_url),
+                    |row, icon| {
+                        row.child(
+                            img(SharedString::from(icon.to_owned()))
+                                .flex_none()
+                                .size(px(16.))
+                                .rounded_sm(),
+                        )
+                    },
+                )
                 .child(label),
         );
     }
@@ -616,14 +634,20 @@ fn attachment_card(attachment: &Attachment, n: usize, kcx: &KitCx, cx: &App) -> 
                 .items_center()
                 .text_xs()
                 .text_color(muted)
-                .when_some(attachment.footer_icon.clone(), |row, icon| {
-                    row.child(
-                        img(SharedString::from(icon))
-                            .flex_none()
-                            .size(px(16.))
-                            .rounded_sm(),
-                    )
-                })
+                .when_some(
+                    attachment
+                        .footer_icon
+                        .as_deref()
+                        .and_then(valid_http_image_url),
+                    |row, icon| {
+                        row.child(
+                            img(SharedString::from(icon.to_owned()))
+                                .flex_none()
+                                .size(px(16.))
+                                .rounded_sm(),
+                        )
+                    },
+                )
                 .child(footer),
         );
     }
@@ -1373,5 +1397,142 @@ fn render_legacy_external_select(
             .child(fetch_btn)
             .child(dropdown)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod icon_url_tests {
+    use super::*;
+    use gpui_kit::gpui::{self, Context, Render, Resource, SharedUri};
+
+    #[gpui::test]
+    fn attachments_ignore_empty_and_non_http_icon_urls(cx: &mut gpui::TestAppContext) {
+        struct AttachmentUrlHost {
+            fixtures: Arc<Fixtures>,
+            cache: Entity<crate::media::BoundedImageCache>,
+            message: Message,
+        }
+        impl Render for AttachmentUrlHost {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let kcx = KitCx::new(&self.fixtures, None, &self.message.ts);
+                div()
+                    .size_full()
+                    .image_cache(self.cache.clone())
+                    .children(attachments(&self.message, &kcx, cx))
+            }
+        }
+
+        let cache = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+            cx.set_http_client(Arc::new(crate::media::OfflineHttp));
+            let cache = crate::media::BoundedImageCache::new(
+                crate::media::DEFAULT_MEDIA_IMAGE_CACHE_BYTES,
+                cx,
+            );
+            crate::media::set_default_image_cache(cache.clone(), cx);
+            cache
+        });
+
+        let mut unfurl_extra = serde_json::Map::new();
+        unfurl_extra.insert("author_id".into(), serde_json::json!("U_UNKNOWN_EXT"));
+
+        let invalid_msg = Message {
+            ts: Ts::from("1700000002.000100"),
+            attachments: vec![
+                // message_unfurl author_icon (unknown user falls back to user_chip)
+                Attachment {
+                    is_msg_unfurl: true,
+                    author_name: Some("External User".into()),
+                    author_icon: Some("javascript:alert(1)".into()),
+                    text: Some("Shared message".into()),
+                    extra: unfurl_extra.clone(),
+                    ..Default::default()
+                },
+                // link_unfurl service_icon
+                Attachment {
+                    service_name: Some("Docs".into()),
+                    service_icon: Some("/relative/favicon.ico".into()),
+                    from_url: Some("https://docs.example/page".into()),
+                    title: Some("Guide".into()),
+                    ..Default::default()
+                },
+                // attachment_card author_icon + footer_icon
+                Attachment {
+                    color: Some("good".into()),
+                    author_name: Some("Bot".into()),
+                    author_icon: Some("data:image/png;base64,AAAA".into()),
+                    text: Some("Deploy succeeded".into()),
+                    footer: Some("CI".into()),
+                    footer_icon: Some("   ".into()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let host_cache = cache.clone();
+        let (view, vcx) = cx.add_window_view(move |_, _| AttachmentUrlHost {
+            fixtures: Arc::new(crate::fixtures::load()),
+            cache: host_cache,
+            message: invalid_msg,
+        });
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert_eq!(
+                cache.read(cx).len(),
+                0,
+                "invalid attachment icon URLs must not submit image resources to cache"
+            );
+        });
+
+        // Valid HTTP icon URLs across all 4 attachment sites still load into the cache.
+        let valid_unfurl_author = "https://example.invalid/unfurl-author.png";
+        let valid_service = "https://example.invalid/service-icon.png";
+        let valid_card_author = "https://example.invalid/card-author.png";
+        let valid_footer = "https://example.invalid/footer-icon.png";
+
+        vcx.update(|window, cx| {
+            view.update(cx, |host, cx| {
+                host.message = Message {
+                    ts: Ts::from("1700000002.000200"),
+                    attachments: vec![
+                        Attachment {
+                            is_msg_unfurl: true,
+                            author_name: Some("External User".into()),
+                            author_icon: Some(valid_unfurl_author.into()),
+                            text: Some("Shared message".into()),
+                            extra: unfurl_extra,
+                            ..Default::default()
+                        },
+                        Attachment {
+                            service_name: Some("Docs".into()),
+                            service_icon: Some(valid_service.into()),
+                            from_url: Some("https://docs.example/page".into()),
+                            title: Some("Guide".into()),
+                            ..Default::default()
+                        },
+                        Attachment {
+                            color: Some("good".into()),
+                            author_name: Some("Bot".into()),
+                            author_icon: Some(valid_card_author.into()),
+                            text: Some("Deploy succeeded".into()),
+                            footer: Some("CI".into()),
+                            footer_icon: Some(valid_footer.into()),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                };
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+            let c = cache.read(cx);
+            assert!(c.contains(&Resource::Uri(SharedUri::from(valid_unfurl_author))));
+            assert!(c.contains(&Resource::Uri(SharedUri::from(valid_service))));
+            assert!(c.contains(&Resource::Uri(SharedUri::from(valid_card_author))));
+            assert!(c.contains(&Resource::Uri(SharedUri::from(valid_footer))));
+            cache.update(cx, |c, cx| c.clear(Some(window), cx));
+        });
     }
 }

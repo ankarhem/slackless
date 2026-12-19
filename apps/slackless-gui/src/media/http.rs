@@ -35,7 +35,8 @@ fn tracker() -> &'static Mutex<FailedImageTracker> {
 }
 
 /// Whether `error` looks like a transient transport/network/server error worth retrying (not a
-/// permanent 4xx client error such as 404 Not Found or 403 Forbidden).
+/// permanent 4xx client error such as 404 Not Found / 403 Forbidden or permanent `ApiError`
+/// rejections such as `BodyTooLarge`, `FileAuthRejected`, or `UntrustedUrl`).
 fn is_transient_image_error(error: &str) -> bool {
     let lower = error.to_ascii_lowercase();
     !(lower.contains("http status 4")
@@ -46,7 +47,10 @@ fn is_transient_image_error(error: &str) -> bool {
         || lower.contains("status 410")
         || lower.contains("invalid url")
         || lower.contains("untrusted url")
-        || lower.contains("body too large"))
+        || lower.contains("refusing to send credentials to non-slack url")
+        || lower.contains("body too large")
+        || lower.contains("response body exceeds the ")
+        || lower.contains("file download was not authorized"))
 }
 
 fn note_image_success(url: &str) {
@@ -214,6 +218,76 @@ mod tests {
         assert!(!is_transient_image_error("body too large"));
     }
 
+    #[test]
+    fn permanent_api_errors_are_not_classified_as_transient_or_tracked() {
+        use slackless_core::api::ApiError;
+
+        let body_too_large = ApiError::BodyTooLarge {
+            limit: 16 * 1024 * 1024,
+        }
+        .to_string();
+        let file_auth_rejected = ApiError::FileAuthRejected.to_string();
+        let untrusted_url =
+            ApiError::UntrustedUrl("https://untrusted.example/secret.png".into()).to_string();
+        let status_404 = ApiError::Status {
+            status: 404,
+            body: "Not Found".into(),
+        }
+        .to_string();
+        let status_502 = ApiError::Status {
+            status: 502,
+            body: "Bad Gateway".into(),
+        }
+        .to_string();
+
+        assert!(
+            !is_transient_image_error(&body_too_large),
+            "BodyTooLarge must be permanent: {body_too_large}"
+        );
+        assert!(
+            !is_transient_image_error(&file_auth_rejected),
+            "FileAuthRejected must be permanent: {file_auth_rejected}"
+        );
+        assert!(
+            !is_transient_image_error(&untrusted_url),
+            "UntrustedUrl must be permanent: {untrusted_url}"
+        );
+        assert!(
+            !is_transient_image_error(&status_404),
+            "HTTP 404 must be permanent: {status_404}"
+        );
+        assert!(
+            is_transient_image_error(&status_502),
+            "HTTP 502 must be transient: {status_502}"
+        );
+        assert!(is_transient_image_error("http error: connection reset"));
+
+        // Permanent ApiErrors must never enter FAILED_IMAGES.
+        let cases = [
+            (
+                "https://files.slack.com/test-perm-too-large.png",
+                body_too_large.as_str(),
+            ),
+            (
+                "https://files.slack.com/test-perm-auth-html.png",
+                file_auth_rejected.as_str(),
+            ),
+            (
+                "https://untrusted.example/test-perm-untrusted.png",
+                untrusted_url.as_str(),
+            ),
+        ];
+        for (url, err) in cases {
+            note_image_failure(url, err);
+            let tracked = tracker()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entries
+                .contains_key(url);
+            assert!(!tracked, "permanent error ({err}) must not be tracked");
+        }
+    }
+
     #[gpui::test]
     async fn retry_failed_images_respects_budget_and_resets_on_reconnect(
         cx: &mut gpui::TestAppContext,
@@ -231,16 +305,39 @@ mod tests {
             );
         }
         note_image_failure(url, "http error: connection reset");
-        let after_cap = cx.update(|cx| retry_failed_images(cx, false));
-        assert_eq!(after_cap, 0, "exhausted URL must stop auto-retrying");
+        let _ = cx.update(|cx| retry_failed_images(cx, false));
+        {
+            let guard = tracker().lock().unwrap_or_else(PoisonError::into_inner);
+            let &(attempts, pending) = guard
+                .entries
+                .get(url)
+                .expect("exhausted URL remains tracked");
+            assert!(pending, "exhausted URL must stop auto-retrying");
+            assert_eq!(attempts, MAX_AUTO_RETRIES);
+        }
 
         // Reconnect reset clears the budget and retries again.
         let on_reconnect = cx.update(|cx| retry_failed_images(cx, true));
         assert!(on_reconnect >= 1, "reconnect must reset retry budget");
+        {
+            let guard = tracker().lock().unwrap_or_else(PoisonError::into_inner);
+            let &(attempts, pending) = guard
+                .entries
+                .get(url)
+                .expect("retried URL stays tracked until success");
+            assert!(!pending, "reconnect must clear pending flag");
+            assert_eq!(attempts, 0, "reconnect must reset retry attempts");
+        }
 
         note_image_success(url);
-        let after_ok = cx.update(|cx| retry_failed_images(cx, true));
-        assert_eq!(after_ok, 0);
+        let _ = cx.update(|cx| retry_failed_images(cx, true));
+        {
+            let guard = tracker().lock().unwrap_or_else(PoisonError::into_inner);
+            assert!(
+                !guard.entries.contains_key(url),
+                "successful URL must stay cleared from failed tracker"
+            );
+        }
 
         let offline = OfflineHttp;
         assert!(offline.user_agent().is_none());

@@ -10,7 +10,7 @@ use gpui_kit::component::button::{Button, ButtonRounded};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex};
 use gpui_kit::gpui::{
-    Anchor, App, Div, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
+    Anchor, App, Div, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
     SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div,
     px,
 };
@@ -39,7 +39,7 @@ pub(crate) fn date_divider(
     let theme = cx.theme();
     let (border, background, fg) = (theme.border, theme.background, theme.foreground);
     // Slack's pill: 28px high, 13px bold, 16px before the label and 8px after its small
-    // chevron, a 13% foreground ring and a faint drop shadow.
+    // chevron, and a 13% foreground ring.
     let pill = Button::new(SharedString::from(key))
         .outline()
         .with_size(Size::XSmall)
@@ -55,17 +55,6 @@ pub(crate) fn date_divider(
                 .text_color(fg)
                 .child(label),
         );
-    // `Button::shadow` toggles the kit's own shadow; this is the element's.
-    let pill = gpui_kit::gpui::Styled::shadow(
-        pill,
-        vec![gpui_kit::gpui::BoxShadow {
-            color: Hsla::black().opacity(0.08),
-            offset: gpui_kit::gpui::point(px(0.), px(1.)),
-            blur_radius: px(3.),
-            spread_radius: px(0.),
-            inset: false,
-        }],
-    );
     let pill = match list {
         Some(list) => pill
             .pr(px(8.))

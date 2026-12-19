@@ -1347,6 +1347,7 @@ impl App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        let background = cx.theme().background;
         let side_pane = self.side_selection_pane;
         let wrap = |pane: AnyElement| {
             crate::messages::with_selection_pane(
@@ -1354,7 +1355,10 @@ impl App {
                 div()
                     .size_full()
                     .when(dark, |pane| pane.border_l_1().border_color(outline))
-                    .child(pane),
+                    // Unrounded, borderless opaque fill so GPUI Metal submits the side panel
+                    // to `draw_opaque_quads` for Early-Z culling even when the inner view
+                    // carries a left border.
+                    .child(div().size_full().bg(background).child(pane)),
             )
             .into_any_element()
         };
@@ -2444,6 +2448,7 @@ impl App {
 
 impl Render for App {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::perf::begin_frame_render();
         let page = self.page;
         let right_pane = self.right_pane;
         let _perf = crate::perf::RenderTimer::start("App", move || {
@@ -2544,15 +2549,13 @@ impl Render for App {
                     .child(cached_pane(self.sidebar.clone())),
             );
         }
+        // Keep `main_column_body` unrounded and borderless so GPUI Metal submits it to
+        // `draw_opaque_quads` and Early-Z culls `chrome_glow` behind the entire main column;
+        // the outer workspace panel's `corner_cap`s round the right corners cleanly.
         let main_column_body = div()
             .relative()
             .size_full()
             .bg(background)
-            .when(!side_panel, |column| {
-                column
-                    .rounded_tr(px(PANEL_RADIUS))
-                    .rounded_br(px(PANEL_RADIUS))
-            })
             .on_drop::<gpui::ExternalPaths>(cx.listener(
                 |this, paths: &gpui::ExternalPaths, _, cx| {
                     if !paths.paths().is_empty() {
@@ -2696,12 +2699,11 @@ impl Render for App {
                                                 .child(banner),
                                         )
                                     })
-                                    .when(side_panel, |panel| {
-                                        let outline = dark.then_some(outline);
-                                        panel
-                                            .children(corner_cap(true, chrome, outline))
-                                            .children(corner_cap(false, chrome, outline))
-                                    }),
+                                    // Always cap the right corners over the square opaque main
+                                    // column or side panel so GPUI's rectangular clip keeps crisp
+                                    // rounded workspace corners while preserving Early-Z culling.
+                                    .children(corner_cap(true, chrome, dark.then_some(outline)))
+                                    .children(corner_cap(false, chrome, dark.then_some(outline))),
                             ),
                     ),
             )

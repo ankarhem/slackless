@@ -3197,6 +3197,11 @@ impl Render for MessageList {
             row
         })
         .jump_button(detached_new_count.is_none())
+        .with_jump_button_style(StyleRefinement::default().ml_auto().mr(px(GUTTER + 8.)))
+        .with_jump_button_renderer(|button| {
+            button.debug_selector(|| "message-list-jump-to-latest".into())
+        })
+        .with_jump_button_transition(std::time::Duration::ZERO)
         // Rows carry their own gap (see `ROW_GAP`), so a row that shows nothing takes no space;
         // this replaces the scroller's default 32px row padding.
         .with_row_style(
@@ -3569,5 +3574,110 @@ mod regression_tests {
         );
 
         crate::perf::reset_for_test();
+    }
+
+    #[gpui_kit::gpui::test]
+    fn jump_to_latest_button_aligns_bottom_right_away_from_center(cx: &mut TestAppContext) {
+        use gpui::Modifiers;
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let fixtures = Arc::new(crate::fixtures::load());
+        let channel = ChannelId::from("C0GENERAL");
+        let slot: Rc<RefCell<Option<Entity<MessageList>>>> = Rc::new(RefCell::new(None));
+        let (_root, vcx) = cx.add_window_view({
+            let channel = channel.clone();
+            let slot = slot.clone();
+            move |window, cx| {
+                let list = MessageList::new(fixtures, channel, window, cx);
+                *slot.borrow_mut() = Some(list.clone());
+                Root::new(list, window, cx)
+            }
+        });
+        let list = slot.borrow().clone().expect("MessageList must mount");
+
+        // Span multiple days with enough rows to overflow the viewport so both date-divider
+        // pills and the floating jump-to-latest button are exercised.
+        let messages: Vec<Message> = (0..40)
+            .map(|ix| Message {
+                ts: Ts::from(format!("{}.000100", 1_700_000_000u64 + ix * 43_200)),
+                user: Some(UserId::from(if ix % 2 == 0 { "U0ALICE" } else { "U0BOB" })),
+                text: format!("history message {ix}"),
+                ..Default::default()
+            })
+            .collect();
+
+        let viewport = vcx.update(|window, cx| {
+            list.update(cx, |list, cx| {
+                list.set_history(channel.clone(), messages, cx);
+            });
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+            window.viewport_size()
+        });
+
+        // At the live tail, the jump-to-latest button is hidden.
+        assert!(
+            vcx.debug_bounds("message-list-jump-to-latest").is_none(),
+            "jump-to-latest button must stay hidden while following the tail"
+        );
+
+        // Scroll away from the tail: with Duration::ZERO transition, the button snaps visible
+        // immediately on the bottom-right, clear of the horizontal center where date-divider
+        // pills sit and inset from the right edge to clear the scrollbar.
+        vcx.update(|window, cx| {
+            list.update(cx, |list, cx| {
+                list.scroller.update(cx, |scroller, cx| {
+                    scroller.scroll_to_item(0, cx);
+                });
+            });
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+        });
+
+        let btn = vcx
+            .debug_bounds("message-list-jump-to-latest")
+            .expect("jump-to-latest button must render immediately when scrolled up");
+        let center_x = viewport.width / 2.;
+        assert!(
+            btn.left() > center_x,
+            "jump-to-latest button must sit right of horizontal center to avoid overlapping \
+             date-divider pills (btn.left={:?}, center_x={:?})",
+            btn.left(),
+            center_x
+        );
+        let right_margin = viewport.width - btn.right();
+        let expected_margin = px(GUTTER + 8.);
+        assert!(
+            right_margin >= expected_margin - px(1.) && right_margin <= expected_margin + px(4.),
+            "jump-to-latest button must keep right margin {:?} for the scrollbar (got {:?})",
+            expected_margin,
+            right_margin
+        );
+        assert!(
+            btn.bottom() <= viewport.height,
+            "jump-to-latest button must stay inside viewport vertically (btn.bottom={:?}, height={:?})",
+            btn.bottom(),
+            viewport.height
+        );
+
+        // Clicking the button returns to following the tail and hides it immediately.
+        vcx.simulate_click(btn.center(), Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.read(|cx| list.read(cx).scroller.read(cx).is_following_tail()),
+            "clicking jump-to-latest button must resume tail following"
+        );
+        assert!(
+            vcx.debug_bounds("message-list-jump-to-latest").is_none(),
+            "jump-to-latest button must hide immediately upon returning to the tail"
+        );
     }
 }

@@ -218,57 +218,60 @@ impl Render for Sidebar {
             // The Activity page spans the whole main area right of the rail, so its own
             // card replaces this sidebar's list column while it is the active destination.
             .when(self.active_nav != NavItem::Activity, |sidebar| {
-                sidebar.child(
-                    // A relative wrapper, so the pills can float over the list's edges. Dark
-                    // or tinted sidebars divide from the conversation with a hairline; light
-                    // default Slack lets the conversation's shadow do it.
-                    div()
-                        .relative()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .h_full()
-                        .bg(sidebar_bg)
-                        .when(dark_sidebar, |list| {
-                            list.border_r_1().border_color(sidebar_border)
-                        })
-                        .child(list)
-                        // Light Slack's conversation casts its shadow over the light sidebar's edge.
-                        .when(!dark_sidebar, |list| {
-                            list.child(
-                                div()
-                                    .absolute()
-                                    .top_0()
-                                    .bottom_0()
-                                    .right_0()
-                                    .w(px(16.))
-                                    .bg(crate::theme::panel_shadow_edge()),
-                            )
-                        })
-                        .when_some(below, |list, pill| {
-                            list.child(
-                                div()
-                                    .absolute()
-                                    .bottom_2()
-                                    .left_0()
-                                    .right_0()
-                                    .flex()
-                                    .justify_center()
-                                    .child(self.unreads_pill(pill, cx)),
-                            )
-                        })
-                        .when_some(above, |list, pill| {
-                            list.child(
-                                div()
-                                    .absolute()
-                                    .top_2()
-                                    .left_0()
-                                    .right_0()
-                                    .flex()
-                                    .justify_center()
-                                    .child(self.unreads_pill(pill, cx)),
-                            )
-                        }),
-                )
+                sidebar
+                    .child(
+                        // A relative wrapper, so the pills can float over the list's edges.
+                        // Keep `.bg(sidebar_bg)` unrounded and borderless so GPUI Metal submits
+                        // the sidebar to `draw_opaque_quads` for Early-Z culling; dark or tinted
+                        // sidebars divide from the conversation with a separate 1px hairline
+                        // sibling below, while light default Slack uses the shadow strip.
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .h_full()
+                            .bg(sidebar_bg)
+                            .child(list)
+                            // Light Slack's conversation casts its shadow over the light sidebar's edge.
+                            .when(!dark_sidebar, |list| {
+                                list.child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .bottom_0()
+                                        .right_0()
+                                        .w(px(16.))
+                                        .bg(crate::theme::panel_shadow_edge()),
+                                )
+                            })
+                            .when_some(below, |list, pill| {
+                                list.child(
+                                    div()
+                                        .absolute()
+                                        .bottom_2()
+                                        .left_0()
+                                        .right_0()
+                                        .flex()
+                                        .justify_center()
+                                        .child(self.unreads_pill(pill, cx)),
+                                )
+                            })
+                            .when_some(above, |list, pill| {
+                                list.child(
+                                    div()
+                                        .absolute()
+                                        .top_2()
+                                        .left_0()
+                                        .right_0()
+                                        .flex()
+                                        .justify_center()
+                                        .child(self.unreads_pill(pill, cx)),
+                                )
+                            }),
+                    )
+                    .when(dark_sidebar, |sidebar| {
+                        sidebar.child(div().flex_none().w(px(1.)).h_full().bg(sidebar_border))
+                    })
             })
             .when(self.settings_menu_open, |sidebar| {
                 let toggle = cx.weak_entity();

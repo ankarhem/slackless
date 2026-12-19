@@ -7,6 +7,33 @@ use gpui_kit::gpui::{
 
 use super::*;
 
+/// Returns the trimmed URL when `url` is a non-empty, syntactically valid `http://` or `https://`
+/// image URL that GPUI can decode, rejecting empty/whitespace strings, malformed authorities,
+/// `javascript:` / `data:` URIs, relative paths (which GPUI would otherwise treat as
+/// `Resource::Embedded` asset-cache lookups), and non-image media containers (such as `.mp4` or
+/// `.pdf`). Extensionless CDN and favicon URLs are accepted.
+pub(super) fn valid_http_image_url(url: &str) -> Option<&str> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let (scheme, rest) = trimmed.split_once("://")?;
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        || rest.is_empty()
+        || rest.starts_with(['/', '\\'])
+    {
+        return None;
+    }
+    let parsed = gpui_kit::gpui::http_client::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.has_host()
+        || !crate::files::is_decodable_image_url(trimmed)
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
 /// Slack's Block Kit `video` block: clickable title + thumbnail preview + description/provider.
 pub(super) fn video_block(raw: &Json, ix: usize, kcx: &KitCx, cx: &App) -> Div {
     let theme = cx.theme();
@@ -31,7 +58,10 @@ pub(super) fn video_block(raw: &Json, ix: usize, kcx: &KitCx, cx: &App) -> Div {
         .as_str()
         .or_else(|| raw["author_name"].as_str())
         .map(str::to_owned);
-    let thumb_url = raw["thumbnail_url"].as_str().map(str::to_owned);
+    let thumb_url = raw["thumbnail_url"]
+        .as_str()
+        .and_then(valid_http_image_url)
+        .map(str::to_owned);
 
     let title_el: AnyElement = match url.clone() {
         Some(href) => routed_link(
@@ -60,7 +90,10 @@ pub(super) fn video_block(raw: &Json, ix: usize, kcx: &KitCx, cx: &App) -> Div {
         .border_color(border)
         .bg(bg);
     if let Some(prov) = provider {
-        let icon_el: AnyElement = if let Some(icon_url) = raw["provider_icon_url"].as_str() {
+        let icon_el: AnyElement = if let Some(icon_url) = raw["provider_icon_url"]
+            .as_str()
+            .and_then(valid_http_image_url)
+        {
             div()
                 .size(px(14.))
                 .flex_none()
@@ -735,7 +768,12 @@ pub(super) fn card_block(raw: &Json, ix: usize, kcx: &KitCx, cx: &App) -> Div {
     if let Some(title) = text_of(&raw["title"]).or_else(|| raw["title"].as_str()) {
         let slack_icon: Option<AnyElement> = raw["icon_url"]
             .as_str()
-            .or_else(|| raw["slack_icon"]["url"].as_str())
+            .and_then(valid_http_image_url)
+            .or_else(|| {
+                raw["slack_icon"]["url"]
+                    .as_str()
+                    .and_then(valid_http_image_url)
+            })
             .map(|u| {
                 div()
                     .size(px(18.))
@@ -2648,6 +2686,162 @@ pub(super) fn set_choice(
                 state.clear_block_error(block_id);
             }
             cx.notify();
+        });
+    }
+}
+
+#[cfg(test)]
+mod url_validation_tests {
+    use super::*;
+    use gpui_kit::gpui::{self, Context, Render, Resource, SharedUri};
+    use serde_json::json;
+
+    #[test]
+    fn valid_http_image_url_gates_invalid_and_allows_http_images() {
+        assert_eq!(
+            valid_http_image_url("https://example.com/icon.png"),
+            Some("https://example.com/icon.png")
+        );
+        assert_eq!(
+            valid_http_image_url("http://example.com/favicon.ico"),
+            Some("http://example.com/favicon.ico")
+        );
+        assert_eq!(
+            valid_http_image_url("https://avatars.slack-edge.com/T1-U1-abc-72"),
+            Some("https://avatars.slack-edge.com/T1-U1-abc-72")
+        );
+        assert_eq!(
+            valid_http_image_url("  https://example.com/favicon?v=2  "),
+            Some("https://example.com/favicon?v=2")
+        );
+        assert_eq!(
+            valid_http_image_url("HTTPS://example.com/a.png"),
+            Some("HTTPS://example.com/a.png")
+        );
+
+        for invalid in [
+            "",
+            "   ",
+            "javascript:alert(1)",
+            "data:image/png;base64,iVBORw0KGgo=",
+            "/icons/bot.png",
+            "relative.png",
+            "file:///etc/passwd",
+            "https://",
+            "http://",
+            "https:///missing-host.png",
+            "https:example.com/no-slashes.png",
+            "https://[bad",
+            "https://host:badport/a.png",
+            "https://example.com/icon with space.png",
+            "https://example.com/clip.mp4",
+            "https://example.com/doc.pdf",
+        ] {
+            assert_eq!(
+                valid_http_image_url(invalid),
+                None,
+                "invalid URL must be rejected: {invalid:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn video_and_card_blocks_ignore_invalid_icon_and_thumb_urls(cx: &mut gpui::TestAppContext) {
+        struct BlockUrlHost {
+            fixtures: Arc<Fixtures>,
+            cache: Entity<crate::media::BoundedImageCache>,
+            blocks: Vec<Json>,
+        }
+        impl Render for BlockUrlHost {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let ts = Ts::from("1700000001.000200");
+                let kcx = KitCx::new(&self.fixtures, None, &ts);
+                div()
+                    .size_full()
+                    .image_cache(self.cache.clone())
+                    .child(render_raw_blocks(&self.blocks, &kcx, cx))
+            }
+        }
+
+        let cache = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+            cx.set_http_client(Arc::new(crate::media::OfflineHttp));
+            let cache = crate::media::BoundedImageCache::new(
+                crate::media::DEFAULT_MEDIA_IMAGE_CACHE_BYTES,
+                cx,
+            );
+            crate::media::set_default_image_cache(cache.clone(), cx);
+            cache
+        });
+
+        let invalid_blocks = vec![
+            json!({
+                "type": "video",
+                "title": { "type": "plain_text", "text": "Bad URLs 1" },
+                "provider_name": "Loom",
+                "provider_icon_url": "",
+                "thumbnail_url": "javascript:alert(1)"
+            }),
+            json!({
+                "type": "video",
+                "title": { "type": "plain_text", "text": "Bad URLs 2" },
+                "provider_name": "Vimeo",
+                "provider_icon_url": "/relative/icon.png",
+                "thumbnail_url": "https://example.com/not-an-image.mp4"
+            }),
+            json!({
+                "type": "card",
+                "title": "Bad Card Icon",
+                "icon_url": "   ",
+                "slack_icon": { "url": "data:image/png;base64,AAAA" }
+            }),
+        ];
+
+        let host_cache = cache.clone();
+        let (view, vcx) = cx.add_window_view(move |_, _| BlockUrlHost {
+            fixtures: Arc::new(crate::fixtures::load()),
+            cache: host_cache,
+            blocks: invalid_blocks,
+        });
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert_eq!(
+                cache.read(cx).len(),
+                0,
+                "invalid icon/thumb URLs must not submit any image resource to cache"
+            );
+        });
+
+        // Valid HTTP image URLs still load normally through the cache.
+        let valid_provider = "https://example.invalid/valid-provider.png";
+        let valid_thumb = "https://example.invalid/valid-thumb.png";
+        let valid_card_icon = "https://example.invalid/valid-card-icon";
+        vcx.update(|window, cx| {
+            view.update(cx, |host, cx| {
+                host.blocks = vec![
+                    json!({
+                        "type": "video",
+                        "title": { "type": "plain_text", "text": "Valid Video" },
+                        "provider_name": "Loom",
+                        "provider_icon_url": valid_provider,
+                        "thumbnail_url": valid_thumb
+                    }),
+                    json!({
+                        "type": "card",
+                        "title": "Valid Card",
+                        "icon_url": "",
+                        "slack_icon": { "url": valid_card_icon }
+                    }),
+                ];
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+            let c = cache.read(cx);
+            assert!(c.contains(&Resource::Uri(SharedUri::from(valid_provider))));
+            assert!(c.contains(&Resource::Uri(SharedUri::from(valid_thumb))));
+            assert!(c.contains(&Resource::Uri(SharedUri::from(valid_card_icon))));
+            cache.update(cx, |c, cx| c.clear(Some(window), cx));
         });
     }
 }

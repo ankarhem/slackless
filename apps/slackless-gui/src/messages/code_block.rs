@@ -455,6 +455,9 @@ impl RenderOnce for CopyCode {
             .on_hover({
                 let state = state.clone();
                 move |hovered, _window, cx| {
+                    if *hovered && crate::perf::is_actively_scrolling() {
+                        return;
+                    }
                     let changed = state.update(cx, |state, _| {
                         let was = state.hovered;
                         state.hovered = *hovered;
@@ -507,6 +510,7 @@ pub(super) fn code_tooltip(text: &'static str, cx: &App) -> Div {
         theme.foreground.opacity(0.2),
     );
     div()
+        .debug_selector(move || format!("code-tooltip-{text}"))
         .absolute()
         .bottom(px(30.))
         .left(px(-46.))
@@ -920,5 +924,109 @@ mod tests {
                 .unwrap_or_default()
         });
         assert_eq!(copied, "curl https://api.example.com/v1");
+    }
+
+    #[gpui_kit::gpui::test]
+    fn copy_button_suppresses_hover_enter_during_scroll_but_allows_leave(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use ::gpui::{
+            AppContext as _, Context, IntoElement, Modifiers, MouseMoveEvent, Render, Window,
+            point, px,
+        };
+        use gpui_kit::base::Root;
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        struct HoverHost {
+            model: CodeModel,
+        }
+        impl Render for HoverHost {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let theme = RunTheme::body(cx, SharedString::from("hover-scroll"), 0, None);
+                super::code_block(&self.model, &theme)
+            }
+        }
+
+        let model = CodeModel::new("let x = 1;".to_owned(), Some("rust".to_owned()));
+        let (_, vcx) = cx.add_window_view(move |window, cx| {
+            let host = cx.new(|_| HoverHost { model });
+            Root::new(host, window, cx)
+        });
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let copy_bounds = vcx
+            .debug_bounds("copy-code-hover-scroll-0")
+            .expect("copy button must render");
+        let copy_pt = copy_bounds.center();
+        let outside_pt = point(px(2.), copy_pt.y);
+        assert!(
+            !copy_bounds.contains(&outside_pt),
+            "outside point must lie clear of the top-right copy button"
+        );
+        assert!(
+            vcx.debug_bounds("code-tooltip-Copy").is_none(),
+            "copy tooltip must start hidden"
+        );
+
+        // 1. Hover-enter while actively scrolling must be suppressed (tooltip stays hidden).
+        crate::perf::reset_for_test();
+        crate::perf::record_scroll_activity();
+        vcx.simulate_event(MouseMoveEvent {
+            position: copy_pt,
+            pressed_button: None,
+            modifiers: Modifiers::default(),
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("code-tooltip-Copy").is_none(),
+            "hover-enter during active scroll must not reveal the copy tooltip"
+        );
+
+        // 2. Once scroll settles, moving off and back onto the copy button reveals the tooltip.
+        crate::perf::reset_for_test();
+        vcx.simulate_event(MouseMoveEvent {
+            position: outside_pt,
+            pressed_button: None,
+            modifiers: Modifiers::default(),
+        });
+        vcx.simulate_event(MouseMoveEvent {
+            position: copy_pt,
+            pressed_button: None,
+            modifiers: Modifiers::default(),
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("code-tooltip-Copy").is_some(),
+            "idle hover-enter must reveal the copy tooltip"
+        );
+
+        // 3. Hover-leave during active scroll MUST still clear the shown tooltip cleanly.
+        crate::perf::record_scroll_activity();
+        vcx.simulate_event(MouseMoveEvent {
+            position: outside_pt,
+            pressed_button: None,
+            modifiers: Modifiers::default(),
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("code-tooltip-Copy").is_none(),
+            "hover-leave during active scroll must still clear the copy tooltip"
+        );
+
+        crate::perf::reset_for_test();
     }
 }

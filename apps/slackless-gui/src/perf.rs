@@ -40,6 +40,7 @@ struct BucketStats {
 
 #[derive(Clone, Copy, Default)]
 struct FrameCounts {
+    render_ms: Option<f64>,
     rows: u32,
     row_render_ms: f64,
     paragraphs_painted: u32,
@@ -48,6 +49,12 @@ struct FrameCounts {
 
 impl FrameCounts {
     fn append_detail(self, out: &mut String, ctx_detail: &str) {
+        if let Some(render_ms) = self.render_ms {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            let _ = write!(out, "render_ms={render_ms:.1}");
+        }
         if !out.is_empty() {
             out.push(' ');
         }
@@ -74,6 +81,7 @@ impl FrameCounts {
 struct PerfState {
     buckets: HashMap<(&'static str, &'static str), BucketStats>,
     last_scroll: Option<Instant>,
+    frame_render_start: Option<Instant>,
     frame_prepaint_start: Option<Instant>,
     last_frame_end: Option<Instant>,
     prev_frame_scrolling: bool,
@@ -130,7 +138,26 @@ fn scroll_settle_remaining_at(now: Instant) -> Option<Duration> {
     })
 }
 
-/// Mark the start of the root window's `prepaint` pass and reset per-frame counters.
+/// Mark the start of the root window's `render` pass (before `request_layout` and `prepaint`)
+/// and reset per-frame counters.
+pub fn begin_frame_render() {
+    begin_frame_render_at(Instant::now());
+}
+
+fn begin_frame_render_at(now: Instant) {
+    PERF.with(|state| {
+        let mut state = state.borrow_mut();
+        state.frame_render_start = Some(now);
+        state.frame_prepaint_start = None;
+        state.frame_row_count = 0;
+        state.frame_row_render_ms = 0.0;
+        state.frame_paragraphs_painted = 0;
+        state.frame_paragraphs_culled = 0;
+    });
+}
+
+/// Mark the start of the root window's `prepaint` pass, resetting per-frame counters if
+/// [`begin_frame_render`] was not called for this frame.
 pub fn begin_frame_prepaint() {
     begin_frame_prepaint_at(Instant::now());
 }
@@ -139,10 +166,12 @@ fn begin_frame_prepaint_at(now: Instant) {
     PERF.with(|state| {
         let mut state = state.borrow_mut();
         state.frame_prepaint_start = Some(now);
-        state.frame_row_count = 0;
-        state.frame_row_render_ms = 0.0;
-        state.frame_paragraphs_painted = 0;
-        state.frame_paragraphs_culled = 0;
+        if state.frame_render_start.is_none() {
+            state.frame_row_count = 0;
+            state.frame_row_render_ms = 0.0;
+            state.frame_paragraphs_painted = 0;
+            state.frame_paragraphs_culled = 0;
+        }
     });
 }
 
@@ -189,32 +218,47 @@ fn finish_frame_paint_at(
     detail: impl FnOnce() -> String,
     now: Instant,
 ) -> (Option<PerfReport>, Option<PerfReport>) {
-    let (start, prev_end, prev_scrolling, last_scroll, counts) = PERF.with(|state| {
-        let mut state = state.borrow_mut();
-        let start = state.frame_prepaint_start.take();
-        let prev_end = state.last_frame_end.replace(now);
-        let prev_scrolling = state.prev_frame_scrolling;
-        let last_scroll = state.last_scroll;
-        let scrolling =
-            last_scroll.is_some_and(|t| now.saturating_duration_since(t) <= ACTIVE_SCROLL_WINDOW);
-        state.prev_frame_scrolling = scrolling;
-        let counts = FrameCounts {
-            rows: state.frame_row_count,
-            row_render_ms: state.frame_row_render_ms,
-            paragraphs_painted: state.frame_paragraphs_painted,
-            paragraphs_culled: state.frame_paragraphs_culled,
-        };
-        state.frame_row_count = 0;
-        state.frame_row_render_ms = 0.0;
-        state.frame_paragraphs_painted = 0;
-        state.frame_paragraphs_culled = 0;
-        (start, prev_end, prev_scrolling, last_scroll, counts)
-    });
+    let (render_start, prepaint_start, prev_end, prev_scrolling, last_scroll, mut counts) = PERF
+        .with(|state| {
+            let mut state = state.borrow_mut();
+            let render_start = state.frame_render_start.take();
+            let prepaint_start = state.frame_prepaint_start.take();
+            let prev_end = state.last_frame_end.replace(now);
+            let prev_scrolling = state.prev_frame_scrolling;
+            let last_scroll = state.last_scroll;
+            let scrolling = last_scroll
+                .is_some_and(|t| now.saturating_duration_since(t) <= ACTIVE_SCROLL_WINDOW);
+            state.prev_frame_scrolling = scrolling;
+            let counts = FrameCounts {
+                render_ms: None,
+                rows: state.frame_row_count,
+                row_render_ms: state.frame_row_render_ms,
+                paragraphs_painted: state.frame_paragraphs_painted,
+                paragraphs_culled: state.frame_paragraphs_culled,
+            };
+            state.frame_row_count = 0;
+            state.frame_row_render_ms = 0.0;
+            state.frame_paragraphs_painted = 0;
+            state.frame_paragraphs_culled = 0;
+            (
+                render_start,
+                prepaint_start,
+                prev_end,
+                prev_scrolling,
+                last_scroll,
+                counts,
+            )
+        });
 
-    let draw_ms = start.map_or(0.0, |s| {
+    counts.render_ms = match (render_start, prepaint_start) {
+        (Some(r), Some(p)) => Some(p.saturating_duration_since(r).as_secs_f64() * 1000.0),
+        _ => None,
+    };
+    let frame_start = render_start.or(prepaint_start);
+    let draw_ms = frame_start.map_or(0.0, |s| {
         now.saturating_duration_since(s).as_secs_f64() * 1000.0
     });
-    let post_paint_ms = match (start, prev_end) {
+    let post_paint_ms = match (frame_start, prev_end) {
         (Some(s), Some(prev)) => s.saturating_duration_since(prev).as_secs_f64() * 1000.0,
         _ => 0.0,
     };
@@ -923,5 +967,112 @@ mod tests {
             (None, None),
             "post-idle gap > MAX_SCROLL_CADENCE_GAP must not fall through to scroll_input"
         );
+    }
+
+    #[test]
+    fn frame_render_tracks_render_ms_and_excludes_it_from_post_paint_ms() {
+        reset_for_test();
+        let t0 = Instant::now();
+        record_scroll_activity_at(t0);
+
+        // Frame 1 establishes `last_frame_end` at t0 + 5ms.
+        begin_frame_render_at(t0);
+        begin_frame_prepaint_at(t0 + Duration::from_millis(2));
+        let (draw, cadence) = finish_frame_paint_at(
+            || "channel=C0REND".to_owned(),
+            t0 + Duration::from_millis(5),
+        );
+        assert!(draw.is_none());
+        assert!(cadence.is_none());
+
+        // Frame 2: 40ms post-paint gap, 12ms render+layout, 8ms prepaint+paint ->
+        // interval_ms=60.0, draw_ms=20.0 (< SLOW_RENDER_MS), post_paint_ms=40.0, render_ms=12.0.
+        let t_render = t0 + Duration::from_millis(45);
+        let t_prepaint = t0 + Duration::from_millis(57);
+        let t_end = t0 + Duration::from_millis(65);
+        record_scroll_activity_at(t_end);
+        begin_frame_render_at(t_render);
+        begin_frame_prepaint_at(t_prepaint);
+        record_list_row_render(1.5);
+        let (draw, cadence) = finish_frame_paint_at(|| "channel=C0REND".to_owned(), t_end);
+        assert!(draw.is_none(), "20ms draw must not fire Window/draw");
+        let cadence = cadence.expect("60ms scroll cadence stall must report immediately");
+        assert_eq!(cadence.view, "Window");
+        assert_eq!(cadence.op, "scroll_cadence");
+        assert!((cadence.elapsed_ms - 60.0).abs() < 0.1);
+        assert_eq!(
+            cadence.detail,
+            "draw_ms=20.0 post_paint_ms=40.0 scroll_lag_ms=0.0 render_ms=12.0 rows=1 row_render_ms=1.5 channel=C0REND"
+        );
+    }
+
+    #[test]
+    fn slow_render_phase_triggers_window_draw_with_render_ms() {
+        reset_for_test();
+        let t0 = Instant::now();
+
+        // 45ms render+layout + 10ms prepaint+paint = 55ms draw (>= JANK_RENDER_MS),
+        // even though prepaint+paint alone is only 10ms.
+        begin_frame_render_at(t0);
+        begin_frame_prepaint_at(t0 + Duration::from_millis(45));
+        record_list_row_render(2.5);
+        record_list_row_render(3.5);
+        let (draw, cadence) = finish_frame_paint_at(
+            || "channel=C0SLOWREND".to_owned(),
+            t0 + Duration::from_millis(55),
+        );
+        let draw = draw.expect("55ms render+paint frame must fire Window/draw immediately");
+        assert_eq!(draw.view, "Window");
+        assert_eq!(draw.op, "draw");
+        assert!((draw.elapsed_ms - 55.0).abs() < 0.1);
+        assert_eq!(
+            draw.detail,
+            "render_ms=45.0 rows=2 row_render_ms=6.0 channel=C0SLOWREND"
+        );
+        assert!(cadence.is_none());
+    }
+
+    #[test]
+    fn begin_frame_render_resets_stale_prepaint_and_counts() {
+        reset_for_test();
+        let t0 = Instant::now();
+
+        // Aborted frame that never reached finish_frame_paint.
+        begin_frame_render_at(t0);
+        begin_frame_prepaint_at(t0 + Duration::from_millis(3));
+        record_list_row_render(9.0);
+        record_paragraph_painted();
+
+        // Subsequent frame overwrites render_start, clears stale prepaint_start and counters.
+        let t1 = t0 + Duration::from_millis(100);
+        begin_frame_render_at(t1);
+        begin_frame_prepaint_at(t1 + Duration::from_millis(20));
+        let (draw, cadence) = finish_frame_paint_at(
+            || "channel=C0FRESH".to_owned(),
+            t1 + Duration::from_millis(60),
+        );
+        let draw = draw.expect("60ms fresh frame must fire Window/draw immediately");
+        assert!((draw.elapsed_ms - 60.0).abs() < 0.1);
+        assert_eq!(
+            draw.detail,
+            "render_ms=20.0 rows=0 row_render_ms=0.0 channel=C0FRESH"
+        );
+        assert!(cadence.is_none());
+    }
+
+    #[test]
+    fn render_without_prepaint_omits_render_ms() {
+        reset_for_test();
+        let t0 = Instant::now();
+
+        begin_frame_render_at(t0);
+        let (draw, cadence) = finish_frame_paint_at(
+            || "channel=C0NOPREPAINT".to_owned(),
+            t0 + Duration::from_millis(60),
+        );
+        let draw = draw.expect("60ms render-only frame must fire Window/draw immediately");
+        assert!((draw.elapsed_ms - 60.0).abs() < 0.1);
+        assert_eq!(draw.detail, "rows=0 row_render_ms=0.0 channel=C0NOPREPAINT");
+        assert!(cadence.is_none());
     }
 }
