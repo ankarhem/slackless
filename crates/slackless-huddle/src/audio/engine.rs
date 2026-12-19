@@ -581,8 +581,10 @@ fn run_audio_dsp_loop(args: AudioDspLoopArgs) {
             &shared.running,
             Duration::from_millis(18),
         ) {
-            let muted = shared.muted.load(Ordering::Relaxed);
-            if muted {
+            // Drop the frame if muted either BEFORE capture (`cur_muted`: prevents sending an
+            // unprocessed frame captured while DSP/AEC was bypassed on unmute) OR AFTER capture
+            // (`shared.muted`: prevents leaking a 20 ms frame on mute).
+            if cur_muted || shared.muted.load(Ordering::Acquire) {
                 shared
                     .local_rms_bits
                     .store(0.0f32.to_bits(), Ordering::Relaxed);
@@ -638,4 +640,128 @@ fn run_audio_dsp_loop(args: AudioDspLoopArgs) {
     }
     drop(device_monitor);
     drop(io);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::HwAudioDuplexHandle;
+
+    struct MockHwDuplex {
+        processing_calls: Arc<Mutex<Vec<(bool, bool)>>>,
+    }
+
+    impl HwAudioDuplexHandle for MockHwDuplex {
+        fn set_processing(&self, enable_aec_ns: bool, enable_agc: bool) {
+            if let Ok(mut calls) = self.processing_calls.lock() {
+                calls.push((enable_aec_ns, enable_agc));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unmute_during_capture_does_not_transmit_unprocessed_frame() {
+        let cfg = HuddleAudioConfig {
+            muted: true,
+            aec: true,
+            ns: true,
+            agc: true,
+            ..Default::default()
+        };
+        let shared = AudioSharedState::from_config(&cfg);
+        let capture_ring = Arc::new(CaptureRing::new());
+        let playout = Arc::new(PlayoutRing::new());
+        let aec_render_tap = Arc::new(SpscRing::<f32>::new(FRAME_20MS * 8));
+        let (outbound_opus_tx, mut outbound_opus_rx) = mpsc::unbounded_channel();
+        let processing_calls = Arc::new(Mutex::new(Vec::<(bool, bool)>::new()));
+
+        let worker_shared = shared.clone();
+        let worker_capture = Arc::clone(&capture_ring);
+        let worker_calls = Arc::clone(&processing_calls);
+        let worker = std::thread::spawn(move || {
+            worker_capture.register_worker();
+            run_audio_dsp_loop(AudioDspLoopArgs {
+                shared: worker_shared,
+                capture_ring: worker_capture,
+                playout,
+                aec_render_tap,
+                outbound_opus_tx,
+                configured_in: Some("mock-in".to_owned()),
+                configured_out: Some("mock-out".to_owned()),
+                io: AudioIoBackend::Hardware(Box::new(MockHwDuplex {
+                    processing_calls: worker_calls,
+                })),
+            });
+        });
+
+        let mut loud_frame = [0.0f32; FRAME_20MS];
+        for (i, sample) in loud_frame.iter_mut().enumerate() {
+            let t = i as f32 / SAMPLE_RATE as f32;
+            *sample = (t * 440.0 * std::f32::consts::TAU).sin() * 0.6;
+        }
+
+        // 1. Push one frame while muted to establish the cached silence packet and ensure the
+        //    DSP worker has entered the loop with `cur_muted == true`.
+        capture_ring.push(&loud_frame);
+        let silence_pkt = tokio::time::timeout(Duration::from_secs(2), outbound_opus_rx.recv())
+            .await
+            .expect("timed out waiting for muted silence packet")
+            .expect("outbound opus channel closed");
+
+        // Let the worker loop back into `wait_and_pop_frame` (18 ms park) with `cur_muted == true`.
+        tokio::time::sleep(Duration::from_millis(3)).await;
+        assert!(
+            processing_calls
+                .lock()
+                .expect("processing_calls lock")
+                .is_empty(),
+            "hardware processing must still be bypassed while muted"
+        );
+
+        // 2. Unmute while the worker is waiting for the in-flight frame, then deliver the frame
+        //    captured while hardware DSP was bypassed.
+        shared.muted.store(false, Ordering::Release);
+        capture_ring.push(&loud_frame);
+        let transition_pkt = tokio::time::timeout(Duration::from_secs(2), outbound_opus_rx.recv())
+            .await
+            .expect("timed out waiting for transition packet")
+            .expect("outbound opus channel closed");
+        assert_eq!(
+            transition_pkt, silence_pkt,
+            "frame captured while hardware DSP was muted/bypassed must not be encoded or transmitted"
+        );
+
+        // 3. The very next iteration must re-enable hardware DSP, after which captured audio
+        //    encodes and transmits normally.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let reenabled = processing_calls
+                .lock()
+                .expect("processing_calls lock")
+                .contains(&(true, true));
+            if reenabled {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for hardware DSP re-enable after unmute"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+
+        capture_ring.push(&loud_frame);
+        let live_pkt = tokio::time::timeout(Duration::from_secs(2), outbound_opus_rx.recv())
+            .await
+            .expect("timed out waiting for live audio packet")
+            .expect("outbound opus channel closed");
+        assert_ne!(
+            live_pkt, silence_pkt,
+            "frame captured after hardware DSP re-enable must transmit live Opus audio"
+        );
+        assert!(shared.local_rms() > 0.05);
+
+        shared.running.store(false, Ordering::Release);
+        capture_ring.wake_now();
+        worker.join().expect("dsp worker thread joined cleanly");
+    }
 }

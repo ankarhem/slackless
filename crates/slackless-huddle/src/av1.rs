@@ -157,10 +157,10 @@ impl Av1Frames {
         }
 
         if self.parse_packet(payload).is_none() {
-            self.broken = true;
-            if marker {
-                self.reset();
-            }
+            self.unit.clear();
+            self.partial.clear();
+            self.needs_keyframe = true;
+            self.broken = !marker;
             return None;
         }
 
@@ -247,7 +247,7 @@ impl Av1Frames {
                 self.flush_partial();
             }
         }
-        Some(())
+        (idx > 0 && (w_count == 0 || idx == usize::from(w_count))).then_some(())
     }
 
     fn flush_partial(&mut self) {
@@ -339,13 +339,13 @@ impl Av1Decoder {
             let mut drain_attempts = 0u8;
             while send_res.0 == NEG_EAGAIN && drain_attempts < 8 {
                 drain_attempts += 1;
-                // EAGAIN: drain any queued picture first, then retry sending the new unit.
-                if let Some(frame) = self.drain_picture()? {
+                // EAGAIN: drain any queued pictures first, then retry sending the new unit.
+                while let Some(frame) = self.drain_picture()? {
                     out_frame = Some(frame);
                 }
                 send_res = dav1d_send_data(self.ctx, NonNull::new(&mut data.0 as *mut _));
             }
-            if send_res.0 < 0 && send_res.0 != NEG_EAGAIN {
+            if send_res.0 < 0 {
                 return Err(HuddleError::Codec(format!(
                     "rav1d send_data error {}",
                     send_res.0
@@ -353,7 +353,7 @@ impl Av1Decoder {
             }
             drop(data);
 
-            if let Some(frame) = self.drain_picture()? {
+            while let Some(frame) = self.drain_picture()? {
                 out_frame = Some(frame);
             }
             Ok(out_frame)
@@ -1359,5 +1359,89 @@ mod tests {
                 .push(33, true, &make_rtp_packet(false, false, &[&next]))
                 .is_some()
         );
+    }
+
+    #[test]
+    fn av1_oversized_non_marker_packet_clears_buffers_and_requests_keyframe() {
+        let mut f = Av1Frames::default();
+        let chunk = vec![0x30u8; 2 * 1024 * 1024];
+        // Push 4 * 2 MiB = 8 MiB (at cap, marker = false, Y = 1).
+        for seq in 0u16..4 {
+            let pkt = make_rtp_packet(seq > 0, true, &[&chunk]);
+            assert!(f.push(seq, false, &pkt).is_none());
+        }
+        assert_eq!(f.partial.len(), 8 * 1024 * 1024);
+        assert!(!f.broken);
+        assert!(!f.take_needs_keyframe());
+
+        // Next continuation packet pushes total past MAX_AV1_UNIT_BYTES with marker = false.
+        let overflow_pkt = make_rtp_packet(true, true, &[&[0x42u8; 64]]);
+        assert!(f.push(4, false, &overflow_pkt).is_none());
+        assert!(
+            f.unit.is_empty(),
+            "oversized non-marker packet must clear accumulated unit bytes"
+        );
+        assert!(
+            f.partial.is_empty(),
+            "oversized non-marker packet must clear partial OBU buffer"
+        );
+        assert!(f.broken, "marker=false parse error must mark frame broken");
+        assert!(
+            f.take_needs_keyframe(),
+            "oversized packet drop must request a PLI keyframe"
+        );
+
+        // Trailing marker packet closes the broken frame cleanly so subsequent frames decode.
+        assert!(
+            f.push(5, true, &make_rtp_packet(true, false, &[b"tail"]))
+                .is_none()
+        );
+        assert!(!f.broken);
+        let clean = make_obu(6, b"ok");
+        let unit = f
+            .push(6, true, &make_rtp_packet(false, false, &[&clean]))
+            .expect("clean frame after oversized drop must decode");
+        assert_eq!(unit, vec![(6 << 3) | 0b10, 2, b'o', b'k']);
+    }
+
+    #[test]
+    fn av1_truncated_w_count_and_empty_rest_packets_return_none_and_request_keyframe() {
+        // 1. W=2 header with only 1 LEB128-prefixed OBU element (second element missing).
+        let mut f_w2 = Av1Frames::default();
+        let o1 = make_obu(6, b"only1");
+        let mut trunc_w2 = vec![0b0010_0000]; // Z=0, Y=0, W=2, N=0
+        write_leb128(&mut trunc_w2, o1.len());
+        trunc_w2.extend_from_slice(&o1);
+        assert!(f_w2.push(1, true, &trunc_w2).is_none());
+        assert!(f_w2.unit.is_empty());
+        assert!(f_w2.partial.is_empty());
+        assert!(!f_w2.broken);
+        assert!(
+            f_w2.take_needs_keyframe(),
+            "truncated W=2 packet with 1 OBU must request a PLI keyframe"
+        );
+
+        // Also verify marker=false on truncated W=2 clears buffers and marks broken.
+        assert!(f_w2.push(2, false, &trunc_w2).is_none());
+        assert!(f_w2.unit.is_empty());
+        assert!(f_w2.partial.is_empty());
+        assert!(f_w2.broken);
+        assert!(f_w2.take_needs_keyframe());
+
+        // 2. W=1 header with empty `rest` (1-byte payload containing only the aggregation header).
+        let mut f_w1 = Av1Frames::default();
+        let empty_w1 = [0b0001_0000]; // Z=0, Y=0, W=1, N=0, no OBU bytes
+        assert!(f_w1.push(10, true, &empty_w1).is_none());
+        assert!(f_w1.unit.is_empty());
+        assert!(f_w1.partial.is_empty());
+        assert!(!f_w1.broken);
+        assert!(
+            f_w1.take_needs_keyframe(),
+            "W=1 packet with empty rest must request a PLI keyframe"
+        );
+
+        assert!(f_w1.push(11, false, &empty_w1).is_none());
+        assert!(f_w1.broken);
+        assert!(f_w1.take_needs_keyframe());
     }
 }

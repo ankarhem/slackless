@@ -7,6 +7,8 @@
 //! `receive_stream_ids = [0]`), so webcam video and screen sharing run simultaneously and appear
 //! as a native screen share on official Slack desktop/web clients.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
@@ -18,10 +20,12 @@ use webrtc::peer_connection::RTCPeerConnectionState;
 
 use crate::audio::RateConverter;
 use crate::audio::ring::{SpscRing, WorkerWake};
-use crate::backend::{ScreenShareConfig, VideoFrameSink, platform_backend};
+use crate::backend::{
+    ScreenShareConfig, ScreenShareHandle, SystemAudioTapHandle, VideoFrameSink, platform_backend,
+};
 use crate::metrics::HuddlePerfCounters;
-use crate::proto::sdk_signal_frame;
-use crate::rtc::{ChimeRtcPeer, VideoSenderFeedback};
+use crate::proto::{SdkPingPongFrame, SdkSignalFrame, sdk_signal_frame};
+use crate::rtc::{ChimeRtcPeer, VideoSenderFeedback, VideoTrackSender};
 use crate::screen::{SCREEN_BITRATE_BPS, SCREEN_MAX_FPS, SCREEN_MAX_H, SCREEN_MAX_W};
 use crate::signaling::{
     ChimeSignalClient, ClientMetricsSnapshot, PLACEHOLDER_STUN_RTT_MS, build_audio_control_frame,
@@ -100,6 +104,199 @@ pub fn system_audio_source_label() -> Option<String> {
 /// Callback invoked when a [`ContentShareSession`] terminates unexpectedly without an explicit stop.
 pub type ContentShareEndedCallback = Box<dyn FnOnce() + Send>;
 
+type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+trait ContentSignal: Send + 'static {
+    fn send_frame<'a>(&'a mut self, frame: &'a SdkSignalFrame) -> BoxFuture<'a, Result<()>>;
+    fn next_frame<'a>(&'a mut self) -> BoxFuture<'a, Result<Option<SdkSignalFrame>>>;
+    fn reply_ping_if_needed<'a>(&'a mut self, pp: &'a SdkPingPongFrame) -> BoxFuture<'a, bool>;
+    fn send_leave_and_close<'a>(self, drain_timeout: Duration) -> BoxFuture<'a, ()>
+    where
+        Self: 'a;
+}
+
+impl ContentSignal for ChimeSignalClient {
+    fn send_frame<'a>(&'a mut self, frame: &'a SdkSignalFrame) -> BoxFuture<'a, Result<()>> {
+        Box::pin(self.send_frame(frame))
+    }
+
+    fn next_frame<'a>(&'a mut self) -> BoxFuture<'a, Result<Option<SdkSignalFrame>>> {
+        Box::pin(self.next_frame())
+    }
+
+    fn reply_ping_if_needed<'a>(&'a mut self, pp: &'a SdkPingPongFrame) -> BoxFuture<'a, bool> {
+        Box::pin(self.reply_ping_if_needed(pp))
+    }
+
+    fn send_leave_and_close<'a>(self, drain_timeout: Duration) -> BoxFuture<'a, ()>
+    where
+        Self: 'a,
+    {
+        Box::pin(self.send_leave_and_close(drain_timeout))
+    }
+}
+
+struct ContentLoopArgs<S: ContentSignal> {
+    sig: S,
+    rtc: Option<Arc<ChimeRtcPeer>>,
+    video: Option<VideoTrackSender>,
+    capture: Box<dyn ScreenShareHandle>,
+    native_tap: Option<Box<dyn SystemAudioTapHandle>>,
+    loopback_thread: Option<std::thread::JoinHandle<()>>,
+    running: Arc<AtomicBool>,
+    loopback_wake: Arc<WorkerWake>,
+    audio_task: tokio::task::JoinHandle<()>,
+    stop_rx: tokio::sync::oneshot::Receiver<()>,
+    done_tx: tokio::sync::oneshot::Sender<()>,
+    video_fb_rx: mpsc::UnboundedReceiver<VideoSenderFeedback>,
+    state_rx: mpsc::UnboundedReceiver<RTCPeerConnectionState>,
+    h264_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    on_ended: Option<ContentShareEndedCallback>,
+}
+
+async fn run_content_loop<S: ContentSignal>(args: ContentLoopArgs<S>) {
+    let ContentLoopArgs {
+        mut sig,
+        rtc,
+        video,
+        capture,
+        native_tap,
+        loopback_thread,
+        running,
+        loopback_wake,
+        audio_task,
+        mut stop_rx,
+        done_tx,
+        mut video_fb_rx,
+        mut state_rx,
+        mut h264_rx,
+        on_ended,
+    } = args;
+
+    let mut metric_tick = tokio::time::interval(Duration::from_secs(1));
+    metric_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut connected = false;
+    let mut sent_first_frame = false;
+    let mut last_abr_bps: u32 = SCREEN_BITRATE_BPS;
+    let mut explicit_stop = false;
+
+    loop {
+        tokio::select! {
+            _ = &mut stop_rx => {
+                explicit_stop = true;
+                break;
+            }
+            Some(fb) = video_fb_rx.recv() => {
+                match fb {
+                    VideoSenderFeedback::ForceKeyframe => {
+                        capture.force_keyframe();
+                    }
+                    VideoSenderFeedback::TargetBitrateBps(bps) => {
+                        if let Some(clamped) =
+                            compute_content_abr_bitrate(bps, last_abr_bps)
+                        {
+                            last_abr_bps = clamped;
+                            capture.set_target_bitrate(clamped);
+                        }
+                    }
+                }
+            }
+            Some(st) = state_rx.recv() => {
+                tracing::info!(state = ?st, "#content peer connection state");
+                match st {
+                    RTCPeerConnectionState::Connected => {
+                        connected = true;
+                        // Force an immediate IDR keyframe once WebRTC media is open.
+                        capture.force_keyframe();
+                    }
+                    RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed => break,
+                    _ => {}
+                }
+            }
+            frame = h264_rx.recv() => {
+                let Some(annex_b) = frame else {
+                    // Screen/window capture ended (e.g. shared window closed): tear down `#content`.
+                    tracing::info!("#content capture channel closed; ending screen share");
+                    break;
+                };
+                let (annex_b, dropped, needs_keyframe) = crate::video::trim_h264_backlog(
+                    annex_b,
+                    &mut h264_rx,
+                    crate::video::MAX_H264_EGRESS_BACKLOG,
+                );
+                if dropped > 0 {
+                    tracing::warn!(
+                        dropped,
+                        needs_keyframe,
+                        "#content H.264 egress backlog trimmed"
+                    );
+                    if needs_keyframe {
+                        capture.force_keyframe();
+                    }
+                }
+                if connected
+                    && let Some(video) = video.as_ref()
+                {
+                    match video.write_h264_frame(annex_b, Duration::from_millis(33)).await {
+                        Ok(()) if !sent_first_frame => {
+                            sent_first_frame = true;
+                            tracing::info!("#content first H.264 screen frame sent");
+                        }
+                        Ok(()) => {}
+                        Err(err) => {
+                            tracing::warn!(%err, "#content write_h264_frame error");
+                        }
+                    }
+                }
+            }
+            _ = metric_tick.tick() => {
+                let stats = ClientMetricsSnapshot {
+                    stun_rtt_ms: PLACEHOLDER_STUN_RTT_MS,
+                    ..Default::default()
+                };
+                if let Err(err) = sig.send_frame(&build_client_metric_frame(stats)).await {
+                    tracing::warn!(%err, "#content failed to send CLIENT_METRIC; ending screen share");
+                    break;
+                }
+            }
+            res = sig.next_frame() => {
+                match res {
+                    Ok(Some(frame)) => {
+                        if let Some(pp) = frame.ping_pong {
+                            let _ = sig.reply_ping_if_needed(&pp).await;
+                        } else if frame.r#type == Some(sdk_signal_frame::Type::Leave as i32) {
+                            break;
+                        }
+                    }
+                    Ok(None) | Err(_) => break,
+                }
+            }
+        }
+    }
+
+    running.store(false, Ordering::Release);
+    loopback_wake.wake_now();
+    audio_task.abort();
+    // Screen capture, CoreAudio Process Tap, and loopback capture thread teardown block on OS
+    // APIs: keep them off the Tokio worker pool and finish them before signalling `done_tx`.
+    let _ = tokio::task::spawn_blocking(move || {
+        drop(native_tap);
+        if let Some(handle) = loopback_thread {
+            let _ = handle.join();
+        }
+        drop(capture);
+    })
+    .await;
+    sig.send_leave_and_close(Duration::from_millis(300)).await;
+    if let Some(rtc) = rtc {
+        rtc.close().await;
+    }
+    let _ = done_tx.send(());
+    if !explicit_stop && let Some(on_ended) = on_ended {
+        on_ended();
+    }
+}
+
 /// Running `#content` screen-share session handle.
 pub struct ContentShareSession {
     stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
@@ -156,7 +353,7 @@ impl ContentShareSession {
             ));
         };
 
-        let (state_tx, mut state_rx) = mpsc::unbounded_channel();
+        let (state_tx, state_rx) = mpsc::unbounded_channel();
         let rtc = match ChimeRtcPeer::new_content_sender(turn, state_tx).await {
             Ok(rtc) => Arc::new(rtc),
             Err(err) => {
@@ -208,7 +405,7 @@ impl ContentShareSession {
         }
         .await;
 
-        let (mut h264_rx, mut video_fb_rx, capture) = match setup_res {
+        let (h264_rx, video_fb_rx, capture) = match setup_res {
             Ok(ok) => ok,
             Err(err) => {
                 sig.send_leave_and_close(Duration::from_millis(300)).await;
@@ -217,7 +414,7 @@ impl ContentShareSession {
             }
         };
         let video = rtc.video_sender();
-        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
 
         let running = Arc::new(AtomicBool::new(true));
@@ -272,10 +469,10 @@ impl ContentShareSession {
         ));
         let loopback_rate_writer = Arc::clone(&loopback_rate);
 
-        if native_tap.is_none()
+        let loopback_thread: Option<std::thread::JoinHandle<()>> = if native_tap.is_none()
             && let Some(dev_name) = loopback_device.clone()
         {
-            let _ = std::thread::Builder::new()
+            match std::thread::Builder::new()
                 .name("slackless-screen-audio".to_owned())
                 .spawn(move || {
                     if let Err(err) = crate::backend::ensure_microphone_answered() {
@@ -334,8 +531,16 @@ impl ContentShareSession {
                         return;
                     }
                     loopback_wake_worker.park_until_cleared(&loopback_capture_running);
-                });
-        }
+                }) {
+                Ok(handle) => Some(handle),
+                Err(err) => {
+                    tracing::warn!(%err, "failed to spawn screen-share loopback audio thread");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         // Feed live system audio (CoreAudio tap or loopback, `F-COLLAB-022`) resampled to 48 kHz
         // stereo when the capture device runs at another rate (e.g. AirPods 16/24 kHz or DAC
         // 44.1/96 kHz), or a cached 20ms stereo Opus silence packet when `share_audio == false`.
@@ -446,122 +651,23 @@ impl ContentShareSession {
             }
         });
 
-        tokio::spawn(async move {
-            let capture = capture;
-            let native_tap = native_tap;
-            let mut metric_tick = tokio::time::interval(Duration::from_secs(1));
-            metric_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut connected = false;
-            let mut sent_first_frame = false;
-            let mut last_abr_bps: u32 = SCREEN_BITRATE_BPS;
-            let mut explicit_stop = false;
-
-            loop {
-                tokio::select! {
-                    _ = &mut stop_rx => {
-                        explicit_stop = true;
-                        break;
-                    }
-                    Some(fb) = video_fb_rx.recv() => {
-                        match fb {
-                            VideoSenderFeedback::ForceKeyframe => {
-                                capture.force_keyframe();
-                            }
-                            VideoSenderFeedback::TargetBitrateBps(bps) => {
-                                if let Some(clamped) =
-                                    compute_content_abr_bitrate(bps, last_abr_bps)
-                                {
-                                    last_abr_bps = clamped;
-                                    capture.set_target_bitrate(clamped);
-                                }
-                            }
-                        }
-                    }
-                    Some(st) = state_rx.recv() => {
-                        tracing::info!(state = ?st, "#content peer connection state");
-                        match st {
-                            RTCPeerConnectionState::Connected => {
-                                connected = true;
-                                // Force an immediate IDR keyframe once WebRTC media is open.
-                                capture.force_keyframe();
-                            }
-                            RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed => break,
-                            _ => {}
-                        }
-                    }
-                    frame = h264_rx.recv() => {
-                        let Some(annex_b) = frame else {
-                            // Screen/window capture ended (e.g. shared window closed): tear down `#content`.
-                            tracing::info!("#content capture channel closed; ending screen share");
-                            break;
-                        };
-                        let (annex_b, dropped, needs_keyframe) = crate::video::trim_h264_backlog(
-                            annex_b,
-                            &mut h264_rx,
-                            crate::video::MAX_H264_EGRESS_BACKLOG,
-                        );
-                        if dropped > 0 {
-                            tracing::warn!(
-                                dropped,
-                                needs_keyframe,
-                                "#content H.264 egress backlog trimmed"
-                            );
-                            if needs_keyframe {
-                                capture.force_keyframe();
-                            }
-                        }
-                        if connected {
-                            match video.write_h264_frame(annex_b, Duration::from_millis(33)).await {
-                                Ok(()) if !sent_first_frame => {
-                                    sent_first_frame = true;
-                                    tracing::info!("#content first H.264 screen frame sent");
-                                }
-                                Ok(()) => {}
-                                Err(err) => {
-                                    tracing::warn!(%err, "#content write_h264_frame error");
-                                }
-                            }
-                        }
-                    }
-                    _ = metric_tick.tick() => {
-                        let stats = ClientMetricsSnapshot {
-                            stun_rtt_ms: PLACEHOLDER_STUN_RTT_MS,
-                            ..Default::default()
-                        };
-                        let _ = sig.send_frame(&build_client_metric_frame(stats)).await;
-                    }
-                    res = sig.next_frame() => {
-                        match res {
-                            Ok(Some(frame)) => {
-                                if let Some(pp) = frame.ping_pong {
-                                    let _ = sig.reply_ping_if_needed(&pp).await;
-                                } else if frame.r#type == Some(sdk_signal_frame::Type::Leave as i32) {
-                                    break;
-                                }
-                            }
-                            Ok(None) | Err(_) => break,
-                        }
-                    }
-                }
-            }
-
-            running.store(false, Ordering::Release);
-            loopback_wake.wake_now();
-            audio_task.abort();
-            // Screen capture and CoreAudio Process Tap teardown block on OS APIs: keep both off the
-            // Tokio worker pool and finish them before signalling `done_tx`.
-            let _ = tokio::task::spawn_blocking(move || {
-                drop(native_tap);
-                drop(capture);
-            })
-            .await;
-            sig.send_leave_and_close(Duration::from_millis(300)).await;
-            rtc.close().await;
-            let _ = done_tx.send(());
-            if !explicit_stop && let Some(on_ended) = on_ended {
-                on_ended();
-            }
-        });
+        tokio::spawn(run_content_loop(ContentLoopArgs {
+            sig,
+            rtc: Some(rtc),
+            video: Some(video),
+            capture,
+            native_tap,
+            loopback_thread,
+            running,
+            loopback_wake,
+            audio_task,
+            stop_rx,
+            done_tx,
+            video_fb_rx,
+            state_rx,
+            h264_rx,
+            on_ended,
+        }));
 
         Ok(Self {
             stop_tx: Some(stop_tx),
@@ -856,5 +962,132 @@ mod tests {
         c3.close().await;
 
         server.await.unwrap();
+    }
+
+    struct NoopScreenCapture;
+    impl ScreenShareHandle for NoopScreenCapture {
+        fn force_keyframe(&self) {}
+        fn set_target_bitrate(&self, _bitrate_bps: u32) {}
+    }
+
+    struct RejectWritesSignal(ChimeSignalClient);
+
+    impl ContentSignal for RejectWritesSignal {
+        fn send_frame<'a>(&'a mut self, _frame: &'a SdkSignalFrame) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async { Err(HuddleError::Signaling("mock ws rejected write".to_owned())) })
+        }
+
+        fn next_frame<'a>(&'a mut self) -> BoxFuture<'a, Result<Option<SdkSignalFrame>>> {
+            Box::pin(self.0.next_frame())
+        }
+
+        fn reply_ping_if_needed<'a>(&'a mut self, pp: &'a SdkPingPongFrame) -> BoxFuture<'a, bool> {
+            Box::pin(self.0.reply_ping_if_needed(pp))
+        }
+
+        fn send_leave_and_close<'a>(self, _drain_timeout: Duration) -> BoxFuture<'a, ()>
+        where
+            Self: 'a,
+        {
+            Box::pin(self.0.close())
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::result_large_err)]
+    async fn content_loop_exits_joins_loopback_thread_and_fires_on_ended_on_metric_write_error() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock ws");
+        let addr = listener.local_addr().expect("mock ws local addr");
+        let (server_close_tx, server_close_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept ws");
+            let mut ws = accept_hdr_async(stream, |_req: &Request, mut resp: Response| {
+                resp.headers_mut().insert(
+                    "Sec-WebSocket-Protocol",
+                    HeaderValue::from_static("_aws_wt_session"),
+                );
+                Ok(resp)
+            })
+            .await
+            .expect("ws handshake");
+            // Keep the socket open so only CLIENT_METRIC write failure can exit the loop.
+            let _ = server_close_rx.await;
+            let _ = ws.close(None).await;
+        });
+
+        let creds = content_credentials(sample_creds(format!("ws://{addr}/control/M1")));
+        let sig = ChimeSignalClient::connect(&creds)
+            .await
+            .expect("connect to mock ws");
+
+        let running = Arc::new(AtomicBool::new(true));
+        let loopback_wake = Arc::new(WorkerWake::default());
+        let loopback_exited = Arc::new(AtomicBool::new(false));
+        let loopback_thread = {
+            let r = Arc::clone(&running);
+            let w = Arc::clone(&loopback_wake);
+            let exited = Arc::clone(&loopback_exited);
+            std::thread::Builder::new()
+                .name("slackless-screen-audio-test".to_owned())
+                .spawn(move || {
+                    w.park_until_cleared(&r);
+                    exited.store(true, Ordering::Release);
+                })
+                .expect("spawn test loopback thread")
+        };
+
+        let (_stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let (_fb_tx, video_fb_rx) = mpsc::unbounded_channel();
+        let (_state_tx, state_rx) = mpsc::unbounded_channel();
+        let (_h264_tx, h264_rx) = mpsc::unbounded_channel();
+        let audio_task = tokio::spawn(std::future::pending::<()>());
+
+        let ended_called = Arc::new(AtomicBool::new(false));
+        let ended_flag = Arc::clone(&ended_called);
+        let on_ended: ContentShareEndedCallback = Box::new(move || {
+            ended_flag.store(true, Ordering::Release);
+        });
+
+        let task = tokio::spawn(run_content_loop(ContentLoopArgs {
+            sig: RejectWritesSignal(sig),
+            rtc: None,
+            video: None,
+            capture: Box::new(NoopScreenCapture),
+            native_tap: None,
+            loopback_thread: Some(loopback_thread),
+            running,
+            loopback_wake,
+            audio_task,
+            stop_rx,
+            done_tx,
+            video_fb_rx,
+            state_rx,
+            h264_rx,
+            on_ended: Some(on_ended),
+        }));
+
+        tokio::time::timeout(Duration::from_secs(2), done_rx)
+            .await
+            .expect("content loop must exit promptly when CLIENT_METRIC write fails")
+            .expect("done_tx signalled");
+        assert!(
+            loopback_exited.load(Ordering::Acquire),
+            "loopback OS thread must be woken and joined before done_tx resolves"
+        );
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("content loop task must finish")
+            .expect("content loop task must not panic");
+        assert!(
+            ended_called.load(Ordering::Acquire),
+            "on_ended callback must fire when CLIENT_METRIC write fails"
+        );
+
+        let _ = server_close_tx.send(());
+        let _ = server.await;
     }
 }

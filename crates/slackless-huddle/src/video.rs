@@ -571,7 +571,12 @@ pub(crate) fn box_downscale_rgb<const SRC_STRIDE: usize, F>(
 ) where
     F: FnMut(usize, usize, u8, u8, u8),
 {
-    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || src.len() < sw * sh * SRC_STRIDE {
+    if sw == 0
+        || sh == 0
+        || dw == 0
+        || dh == 0
+        || checked_buf_len(sw, sh, SRC_STRIDE).is_none_or(|need| src.len() < need)
+    {
         return;
     }
     let mut x_bounds = Vec::with_capacity(dw);
@@ -660,7 +665,7 @@ pub fn resize_rgb_even(
     (out, dst_w, dst_h)
 }
 
-fn checked_buf_len(w: usize, h: usize, bpp: usize) -> Option<usize> {
+pub(crate) fn checked_buf_len(w: usize, h: usize, bpp: usize) -> Option<usize> {
     w.checked_mul(h)?.checked_mul(bpp)
 }
 
@@ -1152,6 +1157,18 @@ mod tests {
             },
         );
         assert_eq!(rgba, vec![(0, 0, 2, 3, 4)]);
+    }
+
+    #[test]
+    fn box_downscale_rgb_rejects_overflowing_dimensions_without_panic() {
+        let mut emitted = 0usize;
+        box_downscale_rgb::<4, _>(&[], usize::MAX, 2, 1, 1, 0, |_, _, _, _, _| {
+            emitted += 1;
+        });
+        box_downscale_rgb::<3, _>(&[], usize::MAX / 2, 2, 1, 1, 0, |_, _, _, _, _| {
+            emitted += 1;
+        });
+        assert_eq!(emitted, 0);
     }
 
     fn varied_rgb(w: usize, h: usize) -> Vec<u8> {

@@ -224,8 +224,12 @@ fn downscale_rgba_thumbnail(
         return None;
     }
     let (dw, dh) = crate::video::compute_fit_dimensions(sw, sh, max_w, max_h, false);
+    if dw == 0 || dh == 0 {
+        return None;
+    }
+    let bgra_len = crate::video::checked_buf_len(dw as usize, dh as usize, 4)?;
     let raw = src.as_raw();
-    let mut bgra = vec![0u8; (dw * dh * 4) as usize];
+    let mut bgra = vec![0u8; bgra_len];
     crate::video::box_downscale_rgb::<4, _>(
         raw,
         sw as usize,

@@ -47,6 +47,24 @@ pub(crate) fn clamp_volume(volume: f32) -> f32 {
     }
 }
 
+/// Compute the target volume for [`NativeVideoPlayer::adjust_volume`].
+///
+/// Returns `None` when muted and `delta <= 0.0` (or non-finite) so volume-down while muted never
+/// calls `set_volume` and loudly unmutes the player.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn next_adjusted_volume(state: VideoPlayerState, delta: f32) -> Option<f32> {
+    if state.muted {
+        if !delta.is_finite() || delta <= 0.0 {
+            return None;
+        }
+        return Some(clamp_volume(delta));
+    }
+    if !delta.is_finite() {
+        return Some(clamp_volume(state.volume));
+    }
+    Some(clamp_volume(state.volume + delta))
+}
+
 /// Clamp playback speed into the supported `0.5x..=2.0x` range (defaulting non-finite values to `1.0x`).
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn clamp_playback_rate(rate: f32) -> f32 {
@@ -86,7 +104,10 @@ mod imp {
     };
     use crate::{HuddleError, Result};
 
-    use super::{VideoPlayerState, clamp_playback_rate, clamp_volume, next_playback_rate};
+    use super::{
+        VideoPlayerState, clamp_playback_rate, clamp_volume, next_adjusted_volume,
+        next_playback_rate,
+    };
 
     /// Thread-safe handle to a native macOS `AVPlayer` + `AVPlayerItemVideoOutput` media player
     /// supporting local video/audio files as well as authenticated HTTP/HLS URLs.
@@ -185,12 +206,9 @@ mod imp {
         /// Adjust playback volume by `delta` (`-1.0..=1.0`) and return the resulting clamped level.
         pub fn adjust_volume(&self, delta: f32) -> f32 {
             let st = self.state();
-            let base = if st.muted && delta > 0.0 {
-                0.0
-            } else {
-                st.volume
+            let Some(next) = next_adjusted_volume(st, delta) else {
+                return 0.0;
             };
-            let next = clamp_volume(base + delta);
             self.set_volume(next);
             next
         }
@@ -402,8 +420,14 @@ mod tests {
         assert!((player.state().volume - 0.6).abs() < 1e-4);
         assert!((player.adjust_volume(1.0) - 1.0).abs() < 1e-4);
         assert!((player.adjust_volume(-2.0) - 0.0).abs() < 1e-4);
+        player.set_volume(0.8);
         player.set_muted(true);
         assert!(player.state().muted);
+        assert_eq!(player.adjust_volume(-0.1), 0.0);
+        assert!(
+            player.state().muted,
+            "volume down while muted must keep the player muted"
+        );
         assert!((player.adjust_volume(0.1) - 0.1).abs() < 1e-4);
         assert!(!player.state().muted);
         player.set_muted(false);
@@ -457,6 +481,30 @@ mod tests {
         assert_eq!(clamp_volume(1.5), 1.0);
         assert_eq!(clamp_volume(f32::NAN), 1.0);
         assert_eq!(clamp_volume(0.6), 0.6);
+    }
+
+    #[test]
+    fn adjust_volume_while_muted_stays_muted_on_down_and_unmutes_on_up() {
+        let muted_loud = VideoPlayerState {
+            muted: true,
+            volume: 1.0,
+            ..Default::default()
+        };
+        assert_eq!(next_adjusted_volume(muted_loud, -0.1), None);
+        assert_eq!(next_adjusted_volume(muted_loud, 0.0), None);
+        assert_eq!(next_adjusted_volume(muted_loud, f32::NAN), None);
+        assert_eq!(next_adjusted_volume(muted_loud, 0.1), Some(0.1));
+        assert_eq!(next_adjusted_volume(muted_loud, 1.5), Some(1.0));
+
+        let unmuted = VideoPlayerState {
+            muted: false,
+            volume: 0.5,
+            ..Default::default()
+        };
+        assert_eq!(next_adjusted_volume(unmuted, -0.1), Some(0.4));
+        assert_eq!(next_adjusted_volume(unmuted, 0.1), Some(0.6));
+        assert_eq!(next_adjusted_volume(unmuted, -1.0), Some(0.0));
+        assert_eq!(next_adjusted_volume(unmuted, f32::NAN), Some(0.5));
     }
 
     #[test]
@@ -523,8 +571,14 @@ mod tests {
         assert!((player.state().volume - 0.6).abs() < 1e-4);
         assert!((player.adjust_volume(1.0) - 1.0).abs() < 1e-4);
         assert!((player.adjust_volume(-2.0) - 0.0).abs() < 1e-4);
+        player.set_volume(0.8);
         player.set_muted(true);
         assert!(player.state().muted);
+        assert_eq!(player.adjust_volume(-0.1), 0.0);
+        assert!(
+            player.state().muted,
+            "volume down while muted must keep the player muted"
+        );
         assert!((player.adjust_volume(0.1) - 0.1).abs() < 1e-4);
         assert!(!player.state().muted);
 

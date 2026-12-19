@@ -344,7 +344,9 @@ pub(super) fn open_output_stream(
         let (samples, written) = match &mut converter {
             None => {
                 let needed = out_frames.min(src_scratch.len());
-                pull(&mut src_scratch[..needed]);
+                if needed > 0 {
+                    pull(&mut src_scratch[..needed]);
+                }
                 (&src_scratch[..needed], needed)
             }
             Some(c) => {
@@ -353,8 +355,10 @@ pub(super) fn open_output_stream(
                     .div_ceil(c.conv.chunk_out())
                     .min(RT_SCRATCH_SAMPLES / c.conv.chunk_in());
                 let pulled = blocks * c.conv.chunk_in();
-                pull(&mut src_scratch[..pulled]);
-                c.conv.process(&src_scratch[..pulled], &mut c.out);
+                if pulled > 0 {
+                    pull(&mut src_scratch[..pulled]);
+                    c.conv.process(&src_scratch[..pulled], &mut c.out);
+                }
                 let written = out_frames.min(c.out.len());
                 (&c.out[..], written)
             }

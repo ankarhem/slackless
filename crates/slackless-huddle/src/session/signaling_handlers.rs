@@ -24,7 +24,20 @@ use crate::signaling::{
     parse_index_sources_with_lookup,
 };
 use crate::video::VideoTileKey;
-use crate::{HuddleAudioConfig, HuddleDataEvent, HuddleError, HuddleSessionSnapshot, HuddleUpdate};
+use crate::{
+    HuddleAudioConfig, HuddleDataEvent, HuddleError, HuddlePhase, HuddleSessionSnapshot,
+    HuddleUpdate,
+};
+
+fn with_ever_connected(exit: LoopExit, ever_connected: bool) -> LoopExit {
+    match exit {
+        LoopExit::Reconnect { err, .. } => LoopExit::Reconnect {
+            err,
+            was_connected: ever_connected,
+        },
+        other => other,
+    }
+}
 
 /// Maximum time we hold a renegotiation `SUBSCRIBE` in flight before assuming the ACK was lost.
 pub(super) const SUBSCRIBE_IN_FLIGHT_TIMEOUT: Duration = Duration::from_secs(8);
@@ -64,8 +77,10 @@ pub(super) async fn handle_signal_frame<R: RtcController, S: SignalSink, M: Medi
     {
         snap.pongs_sent = snap.pongs_sent.saturating_add(1);
     }
-    if let Some(index) = frame.index {
-        apply_index_frame(&index, config, snap, peer, signal, state).await;
+    if let Some(index) = frame.index
+        && let Some(exit) = apply_index_frame(&index, config, snap, peer, signal, state).await
+    {
+        return Some(with_ever_connected(exit, ever_connected));
     }
     if let Some(ack) = frame.suback {
         state.subscribe_in_flight = None;
@@ -145,7 +160,11 @@ pub(super) async fn handle_signal_frame<R: RtcController, S: SignalSink, M: Medi
             state.pending_resubscribe = false;
             let camera_resubscribe = std::mem::take(&mut state.pending_camera_resubscribe);
             if let Some(index) = state.last_index.clone() {
-                apply_index_frame(&index, config, snap, peer, signal, state).await;
+                if let Some(exit) =
+                    apply_index_frame(&index, config, snap, peer, signal, state).await
+                {
+                    return Some(with_ever_connected(exit, ever_connected));
+                }
             } else if snap.audio_only && !state.remote_sources.is_empty() {
                 let removed_mids: Vec<String> =
                     state.remote_sources.drain(..).map(|(m, _)| m).collect();
@@ -158,8 +177,12 @@ pub(super) async fn handle_signal_frame<R: RtcController, S: SignalSink, M: Medi
                     tracing::warn!(%err, "failed to send deferred audio-only REMOTE_VIDEO_UPDATE");
                 }
             }
-            if camera_resubscribe && state.subscribe_in_flight.is_none() {
-                send_camera_subscription(config, peer, signal, state, snap.video).await;
+            if camera_resubscribe
+                && state.subscribe_in_flight.is_none()
+                && let Some(exit) =
+                    send_camera_subscription(config, peer, signal, state, snap.video).await
+            {
+                return Some(with_ever_connected(exit, ever_connected));
             }
         }
     }
@@ -317,7 +340,7 @@ pub(super) async fn apply_index_frame<R: RtcController, S: SignalSink, M: MediaD
     peer: &R,
     signal: &mut S,
     state: &mut SessionRuntime<'_, M>,
-) {
+) -> Option<LoopExit> {
     // Remember the latest INDEX even while `audio_only` is active so turning `audio_only` off
     // immediately re-subscribes to active remote cameras and screen shares.
     state.last_index = Some(index.clone());
@@ -367,7 +390,7 @@ pub(super) async fn apply_index_frame<R: RtcController, S: SignalSink, M: MediaD
         if state.subscribe_in_flight.is_some() {
             state.pending_resubscribe = true;
             state.active_remote_tiles = next_tiles;
-            return;
+            return None;
         }
         if next_raw.is_empty() {
             let removed_mids: Vec<String> = state
@@ -427,17 +450,32 @@ pub(super) async fn apply_index_frame<R: RtcController, S: SignalSink, M: MediaD
                                 true, snap.video, &sub_f, &offer,
                             );
                             if let Err(err) = signal.send_frame(&sub_f).await {
-                                tracing::error!(%err, "failed to send renegotiation SUBSCRIBE");
-                            } else {
-                                state.subscribe_in_flight = Some(tokio::time::Instant::now());
-                                state.remote_sources = paired.clone();
-                                if let Ok(mut rt) = state.vdec_routing.lock() {
-                                    rt.remote_sources = paired;
-                                }
+                                tracing::error!(
+                                    %err,
+                                    "failed to send renegotiation SUBSCRIBE; reconnecting"
+                                );
+                                state.active_remote_tiles = next_tiles;
+                                return Some(LoopExit::Reconnect {
+                                    err,
+                                    was_connected: snap.phase == HuddlePhase::Connected,
+                                });
+                            }
+                            state.subscribe_in_flight = Some(tokio::time::Instant::now());
+                            state.remote_sources = paired.clone();
+                            if let Ok(mut rt) = state.vdec_routing.lock() {
+                                rt.remote_sources = paired;
                             }
                         }
                         Err(err) => {
-                            tracing::error!(%err, "failed to build renegotiation SUBSCRIBE");
+                            tracing::error!(
+                                %err,
+                                "failed to build renegotiation SUBSCRIBE; reconnecting"
+                            );
+                            state.active_remote_tiles = next_tiles;
+                            return Some(LoopExit::Reconnect {
+                                err,
+                                was_connected: snap.phase == HuddlePhase::Connected,
+                            });
                         }
                     }
                 }
@@ -448,6 +486,7 @@ pub(super) async fn apply_index_frame<R: RtcController, S: SignalSink, M: MediaD
         }
     }
     state.active_remote_tiles = next_tiles;
+    None
 }
 
 pub(super) fn parse_incoming_data_message(
@@ -568,6 +607,7 @@ mod tests {
     #[derive(Default)]
     struct RecordingSignal {
         sent: Vec<SdkSignalFrame>,
+        fail_subscribe: bool,
     }
 
     impl SignalSink for RecordingSignal {
@@ -575,6 +615,13 @@ mod tests {
             &'a mut self,
             frame: &'a SdkSignalFrame,
         ) -> BoxFuture<'a, crate::Result<()>> {
+            if self.fail_subscribe && frame.sub.is_some() {
+                return Box::pin(async {
+                    Err(HuddleError::Signaling(
+                        "injected SUBSCRIBE send error".into(),
+                    ))
+                });
+            }
             self.sent.push(frame.clone());
             Box::pin(async { Ok(()) })
         }
@@ -1000,6 +1047,153 @@ mod tests {
             );
             assert!(!rt.pending_camera_resubscribe);
             assert!(rt.subscribe_in_flight.is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_subscribe_send_in_apply_index_frame_returns_reconnect_exit() {
+        let creds = test_creds();
+        let (upd_tx, _upd_rx) = mpsc::unbounded_channel();
+        let (mut rt, _bg_rx) = make_runtime(&creds, &upd_tx);
+        let mut sig = RecordingSignal {
+            fail_subscribe: true,
+            ..Default::default()
+        };
+        let rtc = RecordingRtc::default();
+        let mut cfg = HuddleAudioConfig::default();
+        let mut snap = HuddleSessionSnapshot {
+            phase: HuddlePhase::Connected,
+            ..Default::default()
+        };
+
+        let exit =
+            apply_index_frame(&non_empty_index(), &cfg, &snap, &rtc, &mut sig, &mut rt).await;
+        assert!(
+            matches!(
+                exit,
+                Some(LoopExit::Reconnect {
+                    err: HuddleError::Signaling(_),
+                    was_connected: true,
+                })
+            ),
+            "failed SUBSCRIBE send in apply_index_frame must return Reconnect exit, got {exit:?}"
+        );
+        assert!(rt.subscribe_in_flight.is_none());
+        assert!(rt.remote_sources.is_empty());
+
+        // Through handle_signal_frame, `was_connected` tracks `ever_connected`.
+        let frame = SdkSignalFrame {
+            index: Some(non_empty_index()),
+            ..Default::default()
+        };
+        let exit_unconnected =
+            handle_signal_frame(frame, &mut cfg, &mut snap, &rtc, &mut sig, &mut rt, false).await;
+        assert!(
+            matches!(
+                exit_unconnected,
+                Some(LoopExit::Reconnect {
+                    err: HuddleError::Signaling(_),
+                    was_connected: false,
+                })
+            ),
+            "handle_signal_frame must preserve ever_connected=false, got {exit_unconnected:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_subscribe_send_in_set_camera_returns_reconnect_exit() {
+        let creds = test_creds();
+        // 1. SetCamera { enabled: false } sends camera-off SUBSCRIBE directly inside handle_control.
+        {
+            let (upd_tx, _upd_rx) = mpsc::unbounded_channel();
+            let (mut rt, _bg_rx) = make_runtime(&creds, &upd_tx);
+            let mut sig = RecordingSignal {
+                fail_subscribe: true,
+                ..Default::default()
+            };
+            let rtc = RecordingRtc::default();
+            let mut cfg = HuddleAudioConfig::default();
+            let mut snap = HuddleSessionSnapshot {
+                phase: HuddlePhase::Connected,
+                video: true,
+                ..Default::default()
+            };
+
+            let exit = handle_control(
+                Some(HuddleControl::SetCamera {
+                    enabled: false,
+                    device_index: None,
+                    blur: false,
+                }),
+                &mut cfg,
+                &mut snap,
+                &rtc,
+                &mut sig,
+                &mut rt,
+            )
+            .await;
+            assert!(
+                matches!(
+                    exit,
+                    Some(LoopExit::Reconnect {
+                        err: HuddleError::Signaling(_),
+                        ..
+                    })
+                ),
+                "failed camera-off SUBSCRIBE in SetCamera must return Reconnect exit, got {exit:?}"
+            );
+            assert!(rt.subscribe_in_flight.is_none());
+        }
+
+        // 2. SetCamera { enabled: true } sends camera-on SUBSCRIBE when BackgroundDone::CameraStart lands.
+        {
+            let (upd_tx, _upd_rx) = mpsc::unbounded_channel();
+            let (mut rt, mut bg_rx) = make_runtime(&creds, &upd_tx);
+            let mut sig = RecordingSignal {
+                fail_subscribe: true,
+                ..Default::default()
+            };
+            let rtc = RecordingRtc::default();
+            let mut cfg = HuddleAudioConfig::default();
+            let mut snap = HuddleSessionSnapshot {
+                phase: HuddlePhase::Connected,
+                ..Default::default()
+            };
+
+            let start_exit = handle_control(
+                Some(HuddleControl::SetCamera {
+                    enabled: true,
+                    device_index: Some(0),
+                    blur: false,
+                }),
+                &mut cfg,
+                &mut snap,
+                &rtc,
+                &mut sig,
+                &mut rt,
+            )
+            .await;
+            assert!(start_exit.is_none());
+
+            let done = tokio::time::timeout(Duration::from_secs(2), bg_rx.recv())
+                .await
+                .expect("timed out waiting for CameraStart")
+                .expect("bg_done_tx closed");
+            let done_exit = super::super::background::apply_background_done_with_exit(
+                done, &mut cfg, &mut snap, &rtc, &mut sig, &mut rt,
+            )
+            .await;
+            assert!(
+                matches!(
+                    done_exit,
+                    Some(LoopExit::Reconnect {
+                        err: HuddleError::Signaling(_),
+                        ..
+                    })
+                ),
+                "failed camera-on SUBSCRIBE in CameraStart must return Reconnect exit, got {done_exit:?}"
+            );
+            assert!(rt.subscribe_in_flight.is_none());
         }
     }
 }

@@ -7,7 +7,7 @@ use slackless_types::UserId;
 use tokio::sync::mpsc;
 use webrtc::peer_connection::RTCPeerConnectionState;
 
-use super::background::apply_background_done;
+use super::background::apply_background_done_with_exit;
 use super::controls::handle_control;
 use super::handshake::perform_handshake_with_cleanup;
 use super::io::{
@@ -163,6 +163,22 @@ impl<M: MediaDevices> SessionRuntime<'_, M> {
         song_key: Option<&str>,
     ) {
         self.media.set_jukebox(output_device, song_key);
+    }
+}
+
+fn finalize_signal_exit(exit: LoopExit, ever_connected: bool, is_reconnect: bool) -> LoopExit {
+    match exit {
+        LoopExit::Reconnect { err, .. } => {
+            if ever_connected || is_reconnect {
+                LoopExit::Reconnect {
+                    err,
+                    was_connected: ever_connected,
+                }
+            } else {
+                LoopExit::Fatal(err)
+            }
+        }
+        other => other,
     }
 }
 
@@ -385,11 +401,15 @@ pub(super) async fn run_connected_loop_with<F: SessionFactory>(
     };
 
     // Apply any AUDIO_STREAM_ID_INFO and INDEX frames captured during the initial handshake.
+    let mut exit_reason: Option<LoopExit> = None;
     for info in pending_audio_info.drain(..) {
         let _ = apply_audio_stream_info(info, &mut state);
     }
-    if let Some(index) = pending_index.take() {
-        apply_index_frame(&index, config, snap, &peer, &mut signal, &mut state).await;
+    if let Some(index) = pending_index.take()
+        && let Some(exit) =
+            apply_index_frame(&index, config, snap, &peer, &mut signal, &mut state).await
+    {
+        exit_reason = Some(finalize_signal_exit(exit, ever_connected, is_reconnect));
     }
 
     let video_tx_task = {
@@ -423,7 +443,6 @@ pub(super) async fn run_connected_loop_with<F: SessionFactory>(
         })
     };
 
-    let mut exit_reason: Option<LoopExit> = None;
     let mut last_levels_rms_bucket: u8 = 0;
     let mut last_audio_rx = crate::audio::AudioRxSnapshot::default();
     let mut last_levels_speakers: Vec<(UserId, f32)> = Vec::new();
@@ -534,7 +553,18 @@ pub(super) async fn run_connected_loop_with<F: SessionFactory>(
                 }
             }
             Some(done) = bg_done_rx.recv() => {
-                apply_background_done(done, config, snap, &peer, &mut signal, &mut state).await;
+                if let Some(exit) = apply_background_done_with_exit(
+                    done,
+                    config,
+                    snap,
+                    &peer,
+                    &mut signal,
+                    &mut state,
+                )
+                .await
+                {
+                    exit_reason = Some(finalize_signal_exit(exit, ever_connected, is_reconnect));
+                }
             }
             frame_res = signal.next_frame() => {
                 match frame_res {
@@ -684,7 +714,7 @@ pub(super) async fn run_connected_loop_with<F: SessionFactory>(
                 if let Some(exit) =
                     handle_control(ctrl, config, snap, &peer, &mut signal, &mut state).await
                 {
-                    exit_reason = Some(exit);
+                    exit_reason = Some(finalize_signal_exit(exit, ever_connected, is_reconnect));
                 }
             }
         }

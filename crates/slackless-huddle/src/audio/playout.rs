@@ -530,6 +530,9 @@ impl PlayoutRing {
 
     /// Real-time render callback: fill `out` without locking or allocating.
     pub(crate) fn render(&self, out: &mut [f32]) {
+        if out.is_empty() {
+            return;
+        }
         let prev = self.callback_samples.load(Ordering::Relaxed);
         self.callback_samples
             .store(out.len().max(prev - prev / 64), Ordering::Relaxed);
@@ -619,6 +622,32 @@ mod tests {
         // After a NaN sample, underrun decay must clamp cleanly to finite 0.0 (never latch NaN).
         assert!(out[1..].iter().all(|s| s.is_finite() && *s == 0.0));
         assert_eq!(ring.underruns(), 1);
+    }
+
+    #[test]
+    fn playout_ring_empty_render_preserves_callback_samples_and_avoids_underrun() {
+        let ring = PlayoutRing::new();
+        let samples = vec![0.25f32; 960];
+        assert_eq!(ring.ring.push_slice(&samples), 960);
+
+        let mut out = [0.0f32; 960];
+        ring.render(&mut out);
+        assert_eq!(ring.callback_samples.load(Ordering::Relaxed), 960);
+        assert_eq!(ring.underruns(), 0);
+
+        for _ in 0..200 {
+            ring.render(&mut []);
+        }
+        assert_eq!(
+            ring.callback_samples.load(Ordering::Relaxed),
+            960,
+            "empty render calls must not decay callback_samples"
+        );
+        assert_eq!(ring.underruns(), 0);
+        assert_eq!(
+            ring.last_sample_bits.load(Ordering::Relaxed),
+            0.25f32.to_bits()
+        );
     }
 
     #[test]

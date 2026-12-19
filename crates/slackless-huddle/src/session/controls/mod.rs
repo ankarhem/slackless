@@ -25,17 +25,17 @@ pub(super) async fn send_camera_subscription<R: RtcController, S: SignalSink, M:
     signal: &mut S,
     state: &mut SessionRuntime<'_, M>,
     video: bool,
-) {
+) -> Option<LoopExit> {
     if state.subscribe_in_flight.is_some() {
         state.pending_resubscribe = true;
         state.pending_camera_resubscribe = true;
-        return;
+        return None;
     }
     let offer = match peer.create_gathered_offer().await {
         Ok(offer) => offer,
         Err(err) => {
             tracing::warn!(%err, video, "failed to create the camera SUBSCRIBE offer");
-            return;
+            return None;
         }
     };
     let frame = match build_subscribe_frame(
@@ -48,16 +48,31 @@ pub(super) async fn send_camera_subscription<R: RtcController, S: SignalSink, M:
     ) {
         Ok(frame) => frame,
         Err(err) => {
-            tracing::warn!(%err, video, "failed to build the camera SUBSCRIBE frame");
-            return;
+            tracing::error!(
+                %err,
+                video,
+                "failed to build the camera SUBSCRIBE frame; reconnecting"
+            );
+            return Some(LoopExit::Reconnect {
+                err,
+                was_connected: true,
+            });
         }
     };
     crate::flight_recorder::record_subscribe(true, video, &frame, &offer);
     if let Err(err) = signal.send_frame(&frame).await {
-        tracing::warn!(%err, video, "failed to send the camera SUBSCRIBE");
-    } else {
-        state.subscribe_in_flight = Some(tokio::time::Instant::now());
+        tracing::error!(
+            %err,
+            video,
+            "failed to send the camera SUBSCRIBE; reconnecting"
+        );
+        return Some(LoopExit::Reconnect {
+            err,
+            was_connected: true,
+        });
     }
+    state.subscribe_in_flight = Some(tokio::time::Instant::now());
+    None
 }
 
 pub(super) async fn handle_control<R: RtcController, S: SignalSink, M: MediaDevices>(
@@ -87,7 +102,7 @@ pub(super) async fn handle_control<R: RtcController, S: SignalSink, M: MediaDevi
             enabled,
             device_index,
             blur,
-        }) => ctl.set_camera(enabled, device_index, blur).await,
+        }) => return ctl.set_camera(enabled, device_index, blur).await,
         Some(HuddleControl::SetBlurBackground(blur)) => ctl.set_blur_background(blur),
         Some(HuddleControl::SetScreenShare {
             source_id,
@@ -106,7 +121,9 @@ pub(super) async fn handle_control<R: RtcController, S: SignalSink, M: MediaDevi
         Some(HuddleControl::SetTopic(topic)) => ctl.set_topic(topic),
         Some(HuddleControl::SetBackground(bg_id)) => ctl.set_background(bg_id),
         Some(HuddleControl::SetCaptionsEnabled(enabled)) => ctl.set_captions_enabled(enabled),
-        Some(HuddleControl::SetAudioOnly(audio_only)) => ctl.set_audio_only(audio_only).await,
+        Some(HuddleControl::SetAudioOnly(audio_only)) => {
+            return ctl.set_audio_only(audio_only).await;
+        }
         Some(HuddleControl::Leave) | None => return Some(LoopExit::LeftCleanly),
     }
     None
@@ -174,11 +191,25 @@ impl<R: RtcController, S: SignalSink, M: MediaDevices> Control<'_, '_, R, S, M> 
         self.publish_state();
     }
 
-    async fn set_camera(&mut self, enabled: bool, device_index: Option<usize>, blur: bool) {
+    async fn set_camera(
+        &mut self,
+        enabled: bool,
+        device_index: Option<usize>,
+        blur: bool,
+    ) -> Option<LoopExit> {
         self.config.camera_device = device_index;
         self.config.blur_background = blur;
         self.snap.blur_background = blur;
+        if enabled
+            && self.snap.audio_only
+            && let Some(exit) = self.set_audio_only(false).await
+        {
+            // Explicitly enabling the local camera exits audio-only mode so `snap.audio_only`
+            // and `snap.video` can never be active simultaneously.
+            return Some(exit);
+        }
         let generation = self.state.bump_camera_gen();
+        let mut exit = None;
         if enabled {
             let compact = self.snap.sharing;
             self.state
@@ -189,9 +220,11 @@ impl<R: RtcController, S: SignalSink, M: MediaDevices> Control<'_, '_, R, S, M> 
             if !self.snap.sharing {
                 self.state.perf.clear_tx();
             }
-            send_camera_subscription(self.config, self.peer, self.signal, self.state, false).await;
+            exit = send_camera_subscription(self.config, self.peer, self.signal, self.state, false)
+                .await;
         }
         self.publish_state();
+        exit
     }
 
     fn set_blur_background(&mut self, blur: bool) {
@@ -241,11 +274,12 @@ impl<R: RtcController, S: SignalSink, M: MediaDevices> Control<'_, '_, R, S, M> 
         self.publish_state();
     }
 
-    async fn set_audio_only(&mut self, audio_only: bool) {
+    async fn set_audio_only(&mut self, audio_only: bool) -> Option<LoopExit> {
         self.snap.audio_only = audio_only;
         self.state
             .vdec_audio_only
             .store(audio_only, Ordering::Relaxed);
+        let mut exit = None;
         if audio_only {
             let had_video = self.snap.video;
             self.state.bump_camera_gen();
@@ -278,7 +312,7 @@ impl<R: RtcController, S: SignalSink, M: MediaDevices> Control<'_, '_, R, S, M> 
                     if !self.snap.sharing {
                         self.state.perf.clear_tx();
                     }
-                    send_camera_subscription(
+                    exit = send_camera_subscription(
                         self.config,
                         self.peer,
                         self.signal,
@@ -287,7 +321,7 @@ impl<R: RtcController, S: SignalSink, M: MediaDevices> Control<'_, '_, R, S, M> 
                     )
                     .await;
                 }
-                if !removed_mids.is_empty() {
+                if exit.is_none() && !removed_mids.is_empty() {
                     crate::flight_recorder::record_remote_video_update(&removed_mids);
                     let upd = build_remote_video_update_frame(Vec::new(), removed_mids);
                     if let Err(err) = self.signal.send_frame(&upd).await {
@@ -300,7 +334,7 @@ impl<R: RtcController, S: SignalSink, M: MediaDevices> Control<'_, '_, R, S, M> 
                 let _ = self.state.updates.send(HuddleUpdate::VideoTileClosed(tile));
             }
         } else if let Some(index) = self.state.last_index.clone() {
-            apply_index_frame(
+            exit = apply_index_frame(
                 &index,
                 self.config,
                 self.snap,
@@ -311,5 +345,273 @@ impl<R: RtcController, S: SignalSink, M: MediaDevices> Control<'_, '_, R, S, M> 
             .await;
         }
         self.publish_state();
+        exit
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use slackless_types::{ChannelId, UserId};
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::HuddleCredentials;
+    use crate::audio::AudioSharedState;
+    use crate::backend::VideoFrameSink;
+    use crate::content_share::ContentShareEndedCallback;
+    use crate::metrics::HuddlePerfCounters;
+    use crate::proto::{SdkPingPongFrame, SdkSignalFrame};
+    use crate::session::background::apply_background_done_with_exit;
+    use crate::session::io::BoxFuture;
+    use crate::session::media::{AudioSwitch, BackgroundDone};
+    use crate::session::video_rx::VideoRoutingTable;
+
+    #[derive(Default)]
+    struct StubSignal {
+        sent: Vec<SdkSignalFrame>,
+    }
+
+    impl SignalSink for StubSignal {
+        fn send_frame<'a>(
+            &'a mut self,
+            frame: &'a SdkSignalFrame,
+        ) -> BoxFuture<'a, crate::Result<()>> {
+            self.sent.push(frame.clone());
+            Box::pin(async { Ok(()) })
+        }
+
+        fn reply_ping_if_needed<'a>(
+            &'a mut self,
+            _pp: &'a SdkPingPongFrame,
+        ) -> BoxFuture<'a, bool> {
+            Box::pin(async { false })
+        }
+    }
+
+    #[derive(Default)]
+    struct StubRtc;
+
+    impl RtcController for StubRtc {
+        fn set_remote_answer<'a>(&'a self, _answer: String) -> BoxFuture<'a, crate::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn create_gathered_offer<'a>(&'a self) -> BoxFuture<'a, crate::Result<String>> {
+            Box::pin(async { Ok("v=0\r\n".into()) })
+        }
+
+        fn prepare_video_receive_offer<'a>(
+            &'a self,
+            count: usize,
+        ) -> BoxFuture<'a, crate::Result<(String, Vec<String>)>> {
+            let mids = (0..count).map(|i| (i + 2).to_string()).collect();
+            Box::pin(async move { Ok(("v=0\r\n".into(), mids)) })
+        }
+    }
+
+    #[derive(Default)]
+    struct StubMedia;
+
+    impl MediaDevices for StubMedia {
+        type InboundAudio = ();
+        type Audio = ();
+        type Camera = ();
+        type ScreenShare = ();
+
+        fn stop_audio(&mut self) -> BoxFuture<'static, ()> {
+            Box::pin(async {})
+        }
+
+        fn switch_audio(
+            &mut self,
+            _new: HuddleAudioConfig,
+            _prev: HuddleAudioConfig,
+            _parked: Option<Self::InboundAudio>,
+        ) -> BoxFuture<'static, AudioSwitch<Self::Audio, Self::InboundAudio>> {
+            Box::pin(async { AudioSwitch::Switched(()) })
+        }
+
+        fn install_audio(&mut self, _audio: Self::Audio) {}
+
+        fn start_camera(
+            &mut self,
+            _device_index: Option<usize>,
+            _blur: bool,
+            _compact: bool,
+            _outbound_h264_tx: mpsc::UnboundedSender<Vec<u8>>,
+            _on_preview: VideoFrameSink,
+            _perf: Arc<HuddlePerfCounters>,
+        ) -> BoxFuture<'static, crate::Result<Self::Camera>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn install_camera(&mut self, _camera: Self::Camera) {}
+        fn stop_camera(&mut self) -> BoxFuture<'static, ()> {
+            Box::pin(async {})
+        }
+        fn set_camera_blur(&mut self, _blur: bool) {}
+        fn set_camera_compact(&mut self, _compact: bool) {}
+        fn force_camera_keyframe(&mut self) {}
+        fn set_camera_target_bitrate(&mut self, _bps: u32) {}
+
+        fn start_screen_share(
+            &mut self,
+            _creds: HuddleCredentials,
+            _source_id: String,
+            _share_audio: bool,
+            _on_preview: VideoFrameSink,
+            _perf: Arc<HuddlePerfCounters>,
+            _on_ended: ContentShareEndedCallback,
+        ) -> BoxFuture<'static, crate::Result<Self::ScreenShare>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn screen_share_loopback(_share: &Self::ScreenShare) -> Option<String> {
+            None
+        }
+
+        fn install_screen_share(&mut self, _share: Self::ScreenShare) {}
+        fn stop_screen_share(&mut self) -> BoxFuture<'static, ()> {
+            Box::pin(async {})
+        }
+        fn set_jukebox(&mut self, _output_device: Option<String>, _song_key: Option<&str>) {}
+    }
+
+    fn test_creds() -> HuddleCredentials {
+        HuddleCredentials {
+            channel: ChannelId::from("C01"),
+            call_id: "R01".into(),
+            meeting_id: "M01".into(),
+            attendee_id: "att-self".into(),
+            external_user_id: "T01:U0SELF".into(),
+            join_token: "tok".into(),
+            signaling_url: "wss://example.invalid".into(),
+            audio_host_url: "127.0.0.1:3478".into(),
+            turn_control_url: "https://example.invalid".into(),
+            thread_root_ts: None,
+            canvas_file_id: None,
+            huddle_link: None,
+        }
+    }
+
+    fn make_runtime<'a>(
+        creds: &'a HuddleCredentials,
+        updates: &'a mpsc::UnboundedSender<HuddleUpdate>,
+    ) -> (
+        SessionRuntime<'a, StubMedia>,
+        mpsc::UnboundedReceiver<BackgroundDone<StubMedia>>,
+    ) {
+        let (outbound_h264_tx, _h264_rx) = mpsc::unbounded_channel();
+        let (bg_done_tx, bg_done_rx) = mpsc::unbounded_channel();
+        let rt = SessionRuntime {
+            creds,
+            updates,
+            wants_compressed: false,
+            self_user: UserId::from("U0SELF"),
+            self_content_attendee: "att-self#content".into(),
+            media: StubMedia,
+            parked_inbound_audio: None,
+            audio_switch_in_flight: false,
+            audio_op: None,
+            camera_gen: 0,
+            camera_latest_gen: Arc::new(AtomicU64::new(0)),
+            camera_op: None,
+            pending_camera: None,
+            screen_share_gen: 0,
+            screen_share_latest_gen: Arc::new(AtomicU64::new(0)),
+            screen_share_op: None,
+            pending_screen_share: None,
+            shared: AudioSharedState::from_config(&HuddleAudioConfig::default()),
+            remote_sources: Vec::new(),
+            active_remote_tiles: HashSet::new(),
+            stream_users: HashMap::new(),
+            attendee_to_user: HashMap::new(),
+            muted_peers: HashSet::new(),
+            remote_speakers: Vec::new(),
+            ssrc_to_stream_id: HashMap::new(),
+            last_sdp_answer: None,
+            subscribe_in_flight: None,
+            pending_resubscribe: false,
+            pending_camera_resubscribe: false,
+            last_index: None,
+            vdec_routing: Arc::new(Mutex::new(VideoRoutingTable::default())),
+            vdec_audio_only: Arc::new(AtomicBool::new(false)),
+            vdec_clear: Arc::new(AtomicBool::new(false)),
+            vdec_shutdown: Arc::new(AtomicBool::new(false)),
+            perf: Arc::new(HuddlePerfCounters::default()),
+            outbound_h264_tx,
+            bg_done_tx,
+        };
+        (rt, bg_done_rx)
+    }
+
+    #[tokio::test]
+    async fn set_camera_enabled_while_audio_only_exits_audio_only_and_enforces_invariant() {
+        let creds = test_creds();
+        let (upd_tx, _upd_rx) = mpsc::unbounded_channel();
+        let (mut rt, mut bg_rx) = make_runtime(&creds, &upd_tx);
+        let mut sig = StubSignal::default();
+        let rtc = StubRtc;
+        let mut cfg = HuddleAudioConfig::default();
+        let mut snap = HuddleSessionSnapshot::default();
+
+        let exit = handle_control(
+            Some(HuddleControl::SetAudioOnly(true)),
+            &mut cfg,
+            &mut snap,
+            &rtc,
+            &mut sig,
+            &mut rt,
+        )
+        .await;
+        assert!(exit.is_none());
+        assert!(snap.audio_only);
+        assert!(!snap.video);
+        assert!(rt.vdec_audio_only.load(Ordering::Relaxed));
+
+        let exit = handle_control(
+            Some(HuddleControl::SetCamera {
+                enabled: true,
+                device_index: Some(0),
+                blur: false,
+            }),
+            &mut cfg,
+            &mut snap,
+            &rtc,
+            &mut sig,
+            &mut rt,
+        )
+        .await;
+        assert!(exit.is_none());
+        assert!(
+            !snap.audio_only,
+            "enabling camera must exit audio-only mode"
+        );
+        assert!(!rt.vdec_audio_only.load(Ordering::Relaxed));
+        assert!(!(snap.audio_only && snap.video));
+
+        // Drain background stop (from SetAudioOnly) and CameraStart until camera is installed.
+        for _ in 0..4 {
+            let Ok(Some(done)) = tokio::time::timeout(Duration::from_secs(1), bg_rx.recv()).await
+            else {
+                break;
+            };
+            let done_exit =
+                apply_background_done_with_exit(done, &mut cfg, &mut snap, &rtc, &mut sig, &mut rt)
+                    .await;
+            assert!(done_exit.is_none());
+            assert!(!(snap.audio_only && snap.video));
+            if snap.video {
+                break;
+            }
+        }
+        assert!(snap.video);
+        assert!(!snap.audio_only);
+        assert!(sig.sent.iter().any(|f| f.sub.is_some()));
     }
 }
