@@ -12,7 +12,7 @@ use std::sync::Arc;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::gpui::{
     AnyWindowHandle, App, AppContext as _, Context, Entity, EventEmitter, Focusable as _,
-    Subscription, Task, Window,
+    SharedString, Subscription, Task, Window,
 };
 use slackless_core::NotifyLevel;
 use slackless_core::types::{ChannelId, Conversation, TeamId, UserId};
@@ -120,11 +120,55 @@ pub(super) enum EditField {
     Description,
 }
 
-/// The card being edited: its field and the draft state.
+/// Backing text control for an inline About-tab editor: genuine single-line [`InputState`]
+/// for channel name, multi-line [`TextareaState`] for topic and description.
+#[derive(Clone)]
+pub(super) enum EditDraft {
+    SingleLine(Entity<InputState>),
+    MultiLine(Entity<TextareaState>),
+}
+
+impl EditDraft {
+    pub(super) fn value(&self, cx: &App) -> String {
+        match self {
+            Self::SingleLine(state) => state.read(cx).value().to_string(),
+            Self::MultiLine(state) => state.read(cx).value().to_string(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn focus_handle(&self, cx: &App) -> gpui_kit::gpui::FocusHandle {
+        match self {
+            Self::SingleLine(state) => state.read(cx).focus_handle(cx),
+            Self::MultiLine(state) => state.read(cx).focus_handle(cx),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_value(
+        &self,
+        value: impl Into<gpui_kit::gpui::SharedString>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let value: gpui_kit::gpui::SharedString = value.into();
+        match self {
+            Self::SingleLine(state) => state.update(cx, |s, cx| s.set_value(value, window, cx)),
+            Self::MultiLine(state) => state.update(cx, |s, cx| s.set_value(value, window, cx)),
+        }
+    }
+}
+
+/// The card being edited: its field, the draft state, and any inline validation error.
 pub(super) struct Editing {
-    field: EditField,
-    draft: Entity<TextareaState>,
-    _sub: Option<Subscription>,
+    pub(super) field: EditField,
+    pub(super) draft: EditDraft,
+    pub(super) error: Option<String>,
+    /// Last observed text for [`EditField::Name`] so non-text notifications (e.g. cursor blink
+    /// or focus changes) do not clear [`Self::error`], while both user typing and programmatic
+    /// `InputState::set_value` edits do.
+    last_value: SharedString,
+    _subs: Vec<Subscription>,
 }
 
 pub struct ChannelDetails {
@@ -448,6 +492,39 @@ impl ChannelDetails {
         }
     }
 
+    /// Reconcile a change in the Name [`InputState`]: strip any embedded line breaks and clear a
+    /// stale validation error once the value actually changes (covers both interactive
+    /// [`InputEvent::Change`] edits and programmatic `InputState::set_value` updates, which notify
+    /// observers without emitting `InputEvent::Change`).
+    fn sync_name_draft(
+        &mut self,
+        input: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let raw = input.read(cx).value();
+        let Some(editing) = self.editing.as_mut() else {
+            return;
+        };
+        if editing.field != EditField::Name || raw == editing.last_value {
+            return;
+        }
+        if raw.contains(['\n', '\r']) {
+            let cleaned: SharedString = raw.replace(['\r', '\n'], " ").into();
+            editing.last_value = cleaned.clone();
+            let cleared = editing.error.take().is_some();
+            input.update(cx, |state, cx| state.set_value(cleaned, window, cx));
+            if cleared {
+                cx.notify();
+            }
+            return;
+        }
+        editing.last_value = raw;
+        if editing.error.take().is_some() {
+            cx.notify();
+        }
+    }
+
     /// Begin editing `field`: the card swaps to a draft box with Save / Cancel.
     fn edit(&mut self, field: EditField, window: &mut Window, cx: &mut Context<Self>) {
         let conversation = self.conversation().cloned().unwrap_or_default();
@@ -460,43 +537,63 @@ impl ChannelDetails {
             EditField::Topic => self.topic(&conversation),
             EditField::Description => self.purpose(&conversation),
         };
-        let is_name = field == EditField::Name;
-        let draft = cx.new(|cx| {
-            let mut state = TextareaState::new(window, cx)
-                .placeholder(match field {
-                    EditField::Name => "channel-name",
-                    EditField::Topic => "Add a topic",
-                    EditField::Description => "Add a description",
-                })
-                .auto_grow(1, if is_name { 1 } else { 3 });
-            if is_name {
-                state = state.submit_on_enter(true);
+        let (draft, last_value, subs) = if field == EditField::Name {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("channel-name"));
+            if !initial.is_empty() {
+                input.update(cx, |state, cx| state.set_value(initial, window, cx));
             }
-            state
-        });
-        if !initial.is_empty() {
-            draft.update(cx, |state, cx| state.set_value(initial, window, cx));
-        }
-        let _sub = is_name.then(|| {
-            cx.subscribe_in(
-                &draft,
-                window,
-                |this: &mut Self, draft, event: &InputEvent, window, cx| match event {
-                    InputEvent::PressEnter { .. } => this.save_edit(cx),
-                    InputEvent::Change => {
-                        let raw = draft.read(cx).value();
-                        if raw.contains(['\n', '\r']) {
-                            let cleaned = raw.replace(['\r', '\n'], " ");
-                            draft.update(cx, |state, cx| state.set_value(cleaned, window, cx));
-                        }
-                    }
-                    _ => {}
-                },
+            let last_value = input.read(cx).value();
+            let subs = vec![
+                cx.subscribe_in(
+                    &input,
+                    window,
+                    |this: &mut Self, input, event: &InputEvent, window, cx| match event {
+                        InputEvent::PressEnter { .. } => this.save_edit(cx),
+                        InputEvent::Change => this.sync_name_draft(input, window, cx),
+                        _ => {}
+                    },
+                ),
+                cx.observe_in(&input, window, |this: &mut Self, input, window, cx| {
+                    this.sync_name_draft(&input, window, cx);
+                }),
+            ];
+            input.read(cx).focus_handle(cx).focus(window, cx);
+            (EditDraft::SingleLine(input), last_value, subs)
+        } else {
+            let textarea = cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .placeholder(match field {
+                        EditField::Topic => "Add a topic",
+                        EditField::Description => "Add a description",
+                        EditField::Name => "channel-name",
+                    })
+                    .auto_grow(1, 3)
+            });
+            if !initial.is_empty() {
+                textarea.update(cx, |state, cx| state.set_value(initial, window, cx));
+            }
+            textarea.read(cx).focus_handle(cx).focus(window, cx);
+            (
+                EditDraft::MultiLine(textarea),
+                SharedString::default(),
+                Vec::new(),
             )
+        };
+        self.editing = Some(Editing {
+            field,
+            draft,
+            error: None,
+            last_value,
+            _subs: subs,
         });
-        draft.read(cx).focus_handle(cx).focus(window, cx);
-        self.editing = Some(Editing { field, draft, _sub });
         cx.notify();
+    }
+
+    /// Close the open inline editor without saving changes.
+    pub(super) fn cancel_edit(&mut self, cx: &mut Context<Self>) {
+        if self.editing.take().is_some() {
+            cx.notify();
+        }
     }
 
     /// Save the open draft: the root posts it; the card already shows the new value.
@@ -507,24 +604,17 @@ impl ChannelDetails {
         let text = self
             .editing
             .as_ref()
-            .map(|editing| editing.draft.read(cx).value().trim().to_owned())
+            .map(|editing| editing.draft.value(cx).trim().to_owned())
             .unwrap_or_default();
         match field {
             EditField::Name => {
                 let slug = normalize_channel_slug(&text);
                 if slug.is_empty() {
-                    let window_handle = self.window_handle;
-                    cx.spawn(async move |_, cx| {
-                        let _ = window_handle.update(cx, |_, window, cx| {
-                            crate::actions::notify(
-                                "Invalid channel name",
-                                "Channel names use lowercase letters, numbers, and hyphens.",
-                                window,
-                                cx,
-                            );
-                        });
-                    })
-                    .detach();
+                    if let Some(editing) = self.editing.as_mut() {
+                        editing.error = Some(
+                            "Channel names use lowercase letters, numbers, and hyphens.".to_owned(),
+                        );
+                    }
                     cx.notify();
                     return;
                 }
@@ -558,7 +648,17 @@ impl ChannelDetails {
 
 #[cfg(test)]
 mod edit_ux_tests {
+    use gpui_kit::component::{Root, WindowExt as _};
+    use gpui_kit::gpui::{IntoElement, ParentElement, Render, Styled, div, px};
+
     use super::*;
+
+    struct EmptyHost;
+    impl Render for EmptyHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full()
+        }
+    }
 
     #[gpui_kit::gpui::test]
     fn edit_focuses_draft_name_submits_on_enter_validates_slug_and_updates_dialog_title(
@@ -584,8 +684,9 @@ mod edit_ux_tests {
         let fx_in = fx.clone();
         let (_root, vcx) = cx.add_window_view(move |window, cx| {
             let entity = ChannelDetails::new(fx_in, window, cx);
-            *slot.borrow_mut() = Some(entity.clone());
-            gpui_kit::component::Root::new(entity, window, cx)
+            *slot.borrow_mut() = Some(entity);
+            let host = cx.new(|_| EmptyHost);
+            Root::new(host, window, cx)
         });
         let details = mounted.borrow_mut().take().expect("ChannelDetails");
 
@@ -608,45 +709,48 @@ mod edit_ux_tests {
                     cx,
                 );
                 assert_eq!(d.dialog_title().1.as_ref(), "# old-name");
-                // Clicking Edit on Topic/Description/Name focuses the draft immediately.
+            });
+            let d_in = details.clone();
+            window.open_dialog(cx, move |dialog, _, _| {
+                dialog
+                    .title("Channel details")
+                    .w(px(580.))
+                    .child(d_in.clone())
+            });
+            let _ = window.draw(cx);
+            assert!(window.has_active_dialog(cx));
+
+            // Clicking Edit on Topic/Description uses MultiLine TextareaState; Name uses
+            // single-line InputState. All three focus their draft immediately.
+            details.update(cx, |d, cx| {
                 for field in [EditField::Topic, EditField::Description, EditField::Name] {
                     d.edit(field, window, cx);
-                    let draft = d.editing.as_ref().expect("editing active").draft.clone();
+                    let editing = d.editing.as_ref().expect("editing active");
+                    match field {
+                        EditField::Name => {
+                            assert!(
+                                matches!(editing.draft, EditDraft::SingleLine(_)),
+                                "EditField::Name must use single-line InputState"
+                            );
+                        }
+                        EditField::Topic | EditField::Description => {
+                            assert!(
+                                matches!(editing.draft, EditDraft::MultiLine(_)),
+                                "EditField::{field:?} must use multi-line TextareaState"
+                            );
+                        }
+                    }
                     assert!(
-                        draft.read(cx).focus_handle(cx).is_focused(window),
+                        editing.draft.focus_handle(cx).is_focused(window),
                         "Edit({field:?}) must focus its draft input immediately"
                     );
                 }
             });
+            let _ = window.draw(cx);
         });
 
-        // Empty / invalid slug keeps editor open instead of closing silently.
+        // Empty / invalid slug keeps editor open and renders inline danger error label.
         vcx.update(|window, cx| {
-            details.update(cx, |d, cx| {
-                let draft = d.editing.as_ref().expect("editing name").draft.clone();
-                draft.update(cx, |s, cx| s.set_value("---", window, cx));
-                d.save_edit(cx);
-                assert!(
-                    d.editing.is_some(),
-                    "invalid slug must keep Name editor open instead of closing silently"
-                );
-            });
-        });
-        vcx.run_until_parked();
-        assert!(
-            renamed.borrow().is_empty(),
-            "invalid slug must not emit Rename"
-        );
-
-        // Newlines pasted into Name are stripped, and PressEnter submits & updates dialog_title().
-        vcx.update(|window, cx| {
-            details.update(cx, |d, cx| {
-                let draft = d.editing.as_ref().expect("editing name").draft.clone();
-                draft.update(cx, |s, cx| s.replace_all("New\nChannel", window, cx));
-            });
-        });
-        vcx.run_until_parked();
-        vcx.update(|_, cx| {
             let draft = details
                 .read(cx)
                 .editing
@@ -654,20 +758,110 @@ mod edit_ux_tests {
                 .expect("editing name")
                 .draft
                 .clone();
-            assert!(
-                !draft.read(cx).value().contains('\n'),
-                "Name draft must strip embedded newlines"
-            );
-            draft.update(cx, |_, cx| {
-                cx.emit(InputEvent::PressEnter {
-                    secondary: false,
-                    shift: false,
-                });
-            });
+            draft.set_value("---", window, cx);
         });
         vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            details.update(cx, |d, cx| {
+                d.save_edit(cx);
+                let ed = d.editing.as_ref().expect("invalid slug keeps editor open");
+                assert!(
+                    ed.error.is_some(),
+                    "invalid slug must populate inline validation error"
+                );
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        assert!(
+            renamed.borrow().is_empty(),
+            "invalid slug must not emit Rename"
+        );
+        assert!(
+            vcx.debug_bounds("details-edit-error-Name").is_some(),
+            "invalid slug must render inline error label details-edit-error-Name"
+        );
+
+        // Real user typing in the Name input auto-clears the inline error.
+        vcx.simulate_input("a");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let ed = details.read(cx).editing.as_ref().expect("editing name");
+            assert!(
+                ed.error.is_none(),
+                "typing in the Name input must auto-clear the validation error"
+            );
+        });
+        assert!(
+            vcx.debug_bounds("details-edit-error-Name").is_none(),
+            "inline error label must disappear once the user types in the Name input"
+        );
+
+        // Trigger validation error again, then verify programmatic `set_value` ALSO auto-clears
+        // the inline error and strips embedded newlines.
+        vcx.update(|window, cx| {
+            let draft = details
+                .read(cx)
+                .editing
+                .as_ref()
+                .expect("editing name")
+                .draft
+                .clone();
+            draft.set_value("!!!", window, cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            details.update(cx, |d, cx| {
+                d.save_edit(cx);
+                assert!(
+                    d.editing.as_ref().expect("editing name").error.is_some(),
+                    "re-submitting an invalid slug must restore the validation error"
+                );
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("details-edit-error-Name").is_some());
+
+        vcx.update(|window, cx| {
+            let draft = details
+                .read(cx)
+                .editing
+                .as_ref()
+                .expect("editing name")
+                .draft
+                .clone();
+            draft.set_value("New\n Channel", window, cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let ed = details.read(cx).editing.as_ref().expect("editing name");
+            assert!(
+                ed.error.is_none(),
+                "editing the Name input must auto-clear the validation error"
+            );
+            assert!(
+                !ed.draft.value(cx).contains('\n'),
+                "Name draft must strip embedded newlines"
+            );
+        });
+        assert!(
+            vcx.debug_bounds("details-edit-error-Name").is_none(),
+            "inline error label must disappear once the user edits the Name input"
+        );
+
+        // Pressing Enter submits the rename, updates dialog_title(), and keeps the dialog open.
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
         assert_eq!(renamed.borrow().as_slice(), ["new-channel"]);
-        vcx.read(|cx| {
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(
+                window.has_active_dialog(cx),
+                "PressEnter in Name input must NOT close the Channel Details dialog"
+            );
             let d = details.read(cx);
             assert!(d.editing.is_none(), "valid PressEnter must close editor");
             assert_eq!(
@@ -676,5 +870,31 @@ mod edit_ux_tests {
                 "dialog_title must immediately reflect the renamed channel"
             );
         });
+
+        // Pressing Escape cancels Name (and Topic) inline editing without closing the dialog.
+        for field in [EditField::Name, EditField::Topic] {
+            vcx.update(|window, cx| {
+                details.update(cx, |d, cx| d.edit(field, window, cx));
+                let _ = window.draw(cx);
+            });
+            vcx.simulate_keystrokes("escape");
+            vcx.run_until_parked();
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+                assert!(
+                    details.read(cx).editing.is_none(),
+                    "Escape must cancel {field:?} inline editor"
+                );
+                assert!(
+                    window.has_active_dialog(cx),
+                    "Escape while editing {field:?} must keep Channel Details dialog open"
+                );
+            });
+        }
+        assert_eq!(
+            renamed.borrow().as_slice(),
+            ["new-channel"],
+            "cancelling Name edit with Escape must not emit another Rename"
+        );
     }
 }

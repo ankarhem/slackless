@@ -205,7 +205,13 @@ pub(in crate::blockkit) fn external_select(
         .icon(IconName::Search)
         .label(fetch_label)
         .disabled(same_query_in_flight)
+        .when(same_query_in_flight, |b| {
+            b.on_mouse_down(gpui_kit::gpui::MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+        })
         .on_click(move |_, window, cx| {
+            cx.stop_propagation();
             let value = query_for_btn
                 .as_ref()
                 .map(|q| q.read(cx).value().trim().to_owned())
@@ -257,8 +263,14 @@ pub(in crate::blockkit) fn external_select(
                     .gap_1p5()
                     .child(
                         crate::ui::forms::single_line_input_box(&query, cx)
+                            .id(SharedString::from(format!("bk-ext-query-{key}")))
+                            .debug_selector(|| format!("bk-ext-query-{key}"))
                             .flex_1()
-                            .min_w_0(),
+                            .min_w_0()
+                            .on_mouse_down(gpui_kit::gpui::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(|_, _, cx| cx.stop_propagation()),
                     )
                     .child(fetch_btn),
             )
@@ -406,6 +418,7 @@ pub(in crate::blockkit) fn select(
                     );
                     menu = menu.item(PopupMenuItem::new(text.clone()).checked(is_on).on_click(
                         move |_, window, cx| {
+                            cx.stop_propagation();
                             let (kit, key, value, text_s) =
                                 (kit.clone(), key.clone(), value.clone(), text_s.clone());
                             let (initial, base, kind, all_opts, on_action) = (
@@ -568,6 +581,7 @@ pub(in crate::blockkit) fn dropdown(
                     PopupMenuItem::new(text)
                         .checked(selected.as_ref() == Some(&value))
                         .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
                             let (kit, key, value, text_s) =
                                 (kit.clone(), key.clone(), value.clone(), text_s.clone());
                             let (on_action, build, detail) =
@@ -675,6 +689,7 @@ pub(in crate::blockkit) fn checkboxes(
             .when(rich_label.is_none(), |c| c.label(plain_label(&text, cx)))
             .checked(is_checked)
             .on_click(move |now: &bool, window, cx| {
+                cx.stop_propagation();
                 let now = *now;
                 let (kit, key, initial, value, text) = (
                     kit.clone(),
@@ -795,6 +810,7 @@ pub(in crate::blockkit) fn radios(
             let rich_label = (text_obj["type"].as_str() == Some("mrkdwn"))
                 .then(|| text_object(&text_obj, kcx, false, cx))
                 .flatten();
+            let radio_row_id = SharedString::from(format!("bk-radio-row-{key}-{value}"));
             let r = Radio::new(SharedString::from(format!("bk-{key}-{value}")))
                 .debug_selector(|| format!("bk-{key}-{value}"))
                 .when(rich_label.is_none(), |rad| {
@@ -802,6 +818,7 @@ pub(in crate::blockkit) fn radios(
                 })
                 .checked(checked)
                 .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
                     let (kit, key, value, text, base, on_action) = (
                         kit.clone(),
                         key.clone(),
@@ -832,8 +849,10 @@ pub(in crate::blockkit) fn radios(
                 .gap_0p5()
                 .child(
                     h_flex()
+                        .id(radio_row_id)
                         .items_center()
                         .gap_1p5()
+                        .on_click(|_, _, cx| cx.stop_propagation())
                         .child(r)
                         .children(rich_label),
                 )

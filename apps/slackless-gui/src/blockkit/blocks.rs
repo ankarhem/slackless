@@ -317,6 +317,7 @@ pub(super) fn video_block(raw: &Json, ix: usize, kcx: &KitCx, cx: &App) -> Div {
                         .debug_selector(|| format!("bk-video-thumb-{}-{ix}", kcx.ts.as_str()))
                         .cursor_pointer()
                         .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
                             if is_direct_media {
                                 crate::media::play_inline_video(
                                     vid_id.clone(),
@@ -495,6 +496,7 @@ pub(super) fn call_block(raw: &Json, ix: usize, kcx: &KitCx, cx: &App) -> Div {
             .icon(IconName::Video)
             .label("Join")
             .on_click(move |_, window, cx| {
+                cx.stop_propagation();
                 messages::route_link(links.as_ref(), target.clone(), window, cx)
             }),
         );
@@ -515,6 +517,7 @@ pub(super) fn call_block(raw: &Json, ix: usize, kcx: &KitCx, cx: &App) -> Div {
             .icon(IconName::ExternalLink)
             .tooltip("Join in browser")
             .on_click(move |_, window, cx| {
+                cx.stop_propagation();
                 messages::route_link(links.as_ref(), target.clone(), window, cx)
             }),
         );
@@ -525,11 +528,13 @@ pub(super) fn call_block(raw: &Json, ix: usize, kcx: &KitCx, cx: &App) -> Div {
                 "bk-call-copy-{}-{ix}",
                 kcx.ts.as_str()
             )))
+            .debug_selector(|| format!("bk-call-copy-{}-{ix}", kcx.ts.as_str()))
             .ghost()
             .with_size(Size::XSmall)
             .icon(IconName::Link)
             .tooltip("Copy call link")
             .on_click(move |_, window, cx| {
+                cx.stop_propagation();
                 cx.write_to_clipboard(gpui_kit::gpui::ClipboardItem::new_string(url.clone()));
                 actions::notify(
                     "Call link copied",
@@ -550,7 +555,10 @@ pub(super) fn call_block(raw: &Json, ix: usize, kcx: &KitCx, cx: &App) -> Div {
             .with_size(Size::XSmall)
             .icon(IconName::RefreshCw)
             .tooltip("Refresh call status")
-            .on_click(move |_, _, cx| on_refresh(id.clone(), cx)),
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                on_refresh(id.clone(), cx);
+            }),
         );
     }
 
@@ -1619,7 +1627,10 @@ pub(super) fn workflow_link_element(raw: &Json, ix: usize, kcx: &KitCx, cx: &App
                 .with_size(Size::XSmall)
                 .icon(IconName::Info)
                 .tooltip("View workflow details")
-                .on_click(move |_, window, cx| handler(req.clone(), window, cx)),
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    handler(req.clone(), window, cx);
+                }),
             )
         })
         .when_some(url, |row, href| {
@@ -1634,6 +1645,7 @@ pub(super) fn workflow_link_element(raw: &Json, ix: usize, kcx: &KitCx, cx: &App
                 .icon(IconName::Link)
                 .tooltip("Copy workflow URL")
                 .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
                     cx.write_to_clipboard(gpui_kit::gpui::ClipboardItem::new_string(href.clone()));
                     actions::notify(
                         "Workflow link copied",
@@ -1886,6 +1898,7 @@ pub(super) fn citation_element(element: &Json, ix: usize, kcx: &KitCx, cx: &App)
             .cursor_pointer()
             .hover(|c| c.underline())
             .on_click(move |_, window, cx| {
+                cx.stop_propagation();
                 messages::route_link(
                     links.as_ref(),
                     LinkTarget::Url(href.clone().into()),

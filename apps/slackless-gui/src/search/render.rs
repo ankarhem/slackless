@@ -17,11 +17,13 @@ use slackless_core::search::{SearchHitKind, UnifiedSearchHit};
 use slackless_core::store::{SearchMode, SearchSort};
 use slackless_core::types::{ChannelId, File, Message, Ts};
 
-use super::SearchLinkEvent;
 use super::query::transcript_match_excerpt_for_terms;
 use super::state::{SearchEvent, SearchScope, SearchSource, SearchTab, SearchView};
+use super::{SearchBlockKitSurface, SearchLinkEvent};
 use crate::actions::{self, ActionSet, MenuOrigin};
-use crate::messages::{LinkHandler, list_stamp, message_row_linked};
+use crate::messages::{
+    BlockKitHooks, LinkHandler, list_stamp, message_row_linked_with_kit, message_suggest_handler,
+};
 
 /// Return the parent thread root when `message` is a thread reply (as opposed to a top-level
 /// message or thread root whose `thread_ts == ts`).
@@ -37,10 +39,52 @@ impl SearchView {
     fn link_handler(&self, cx: &mut Context<Self>) -> LinkHandler {
         let view_weak = cx.weak_entity();
         Rc::new(move |target, _, cx| {
+            cx.stop_propagation();
             let _ = view_weak.update(cx, |_, cx| {
                 cx.emit(SearchLinkEvent(target));
             });
         })
+    }
+
+    fn block_kit_hooks_for<'a>(
+        surface: &'a SearchBlockKitSurface,
+        channel: &ChannelId,
+        message: &Message,
+        window: &mut Window,
+        cx: &mut gpui_kit::gpui::App,
+    ) -> BlockKitHooks<'a> {
+        if crate::blockkit::needs_prepare_inputs(message) {
+            crate::blockkit::prepare_inputs(&surface.kit, message, window, cx);
+        }
+        let on_suggest = surface.on_block_suggestions.as_ref().map(|cb| {
+            let inner = message_suggest_handler(channel, message, cb);
+            Rc::new(move |req, cx: &mut gpui_kit::gpui::App| {
+                cx.stop_propagation();
+                inner(req, cx);
+            }) as crate::blockkit::SuggestHandler
+        });
+        let on_workflow_details = surface.on_workflow_details.as_ref().map(|cb| {
+            let cb = Rc::clone(cb);
+            Rc::new(
+                move |req, window: &mut Window, cx: &mut gpui_kit::gpui::App| {
+                    cx.stop_propagation();
+                    cb(req, window, cx);
+                },
+            ) as crate::blockkit::WorkflowDetailsHandler
+        });
+        let on_call_refresh = surface.on_call_refresh.as_ref().map(|cb| {
+            let cb = Rc::clone(cb);
+            Rc::new(move |call_id, cx: &mut gpui_kit::gpui::App| {
+                cx.stop_propagation();
+                cb(call_id, cx);
+            }) as crate::blockkit::CallRefreshHandler
+        });
+        BlockKitHooks {
+            kit: Some(&surface.kit),
+            on_suggest,
+            on_workflow_details,
+            on_call_refresh,
+        }
     }
 
     fn header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -585,12 +629,15 @@ impl SearchView {
             })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn message_hit_row(
         &self,
         ix: usize,
         channel: &ChannelId,
         channel_name: Option<&str>,
         message: &Message,
+        kit_surface: &SearchBlockKitSurface,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = cx.theme();
@@ -609,6 +656,7 @@ impl SearchView {
         let act_channel = channel.clone();
         let act_ts = message.ts.clone();
         let handler: crate::actions::ActionHandler = Rc::new(move |action, _, cx| {
+            cx.stop_propagation();
             let _ = view_weak.update(cx, |view, cx| {
                 if let Some(hit) = view
                     .remote_messages
@@ -624,13 +672,15 @@ impl SearchView {
             });
         });
         let links = self.link_handler(cx);
-        let row = message_row_linked(
+        let hooks = Self::block_kit_hooks_for(kit_surface, channel, message, window, cx);
+        let row = message_row_linked_with_kit(
             &self.fixtures,
             Some(channel),
             message,
             Some(&handler),
             Some(&links),
             None,
+            hooks,
             cx,
         );
         let transcript_match = (!self.cached_free_terms.is_empty())
@@ -684,6 +734,7 @@ impl SearchView {
                 .when(revealed, |el| el.bg(hover))
                 .child(
                     div()
+                        .debug_selector(move || format!("search-hit-header-{ix}"))
                         .text_xs()
                         .text_color(muted)
                         .font_weight(FontWeight::SEMIBOLD)
@@ -854,6 +905,8 @@ impl SearchView {
         &self,
         ix: usize,
         hit: &UnifiedSearchHit,
+        kit_surface: &SearchBlockKitSurface,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = cx.theme();
@@ -895,6 +948,7 @@ impl SearchView {
                 let act_channel = hit.channel.clone();
                 let act_ts = hit.message.ts.clone();
                 let handler: crate::actions::ActionHandler = Rc::new(move |action, _, cx| {
+                    cx.stop_propagation();
                     let _ = view_weak.update(cx, |view, cx| {
                         if let Some(hit) = view.local_results.iter().find(|h| {
                             h.workspace == view.workspace
@@ -910,13 +964,16 @@ impl SearchView {
                     });
                 });
                 let links = self.link_handler(cx);
-                let el = message_row_linked(
+                let hooks =
+                    Self::block_kit_hooks_for(kit_surface, &hit.channel, &hit.message, window, cx);
+                let el = message_row_linked_with_kit(
                     &self.fixtures,
                     Some(&hit.channel),
                     &hit.message,
                     Some(&handler),
                     Some(&links),
                     None,
+                    hooks,
                     cx,
                 )
                 .into_any_element();
@@ -1056,6 +1113,7 @@ impl SearchView {
                         })
                         .child(
                             div()
+                                .debug_selector(move || format!("search-hit-header-{ix}"))
                                 .text_xs()
                                 .text_color(muted)
                                 .font_weight(FontWeight::SEMIBOLD)
@@ -1306,7 +1364,7 @@ impl SearchView {
         )
     }
 
-    fn render_local_messages(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_local_messages(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let banner = self.semantic_status_banner(cx);
         if self.local_results.is_empty() {
             return v_flex()
@@ -1316,13 +1374,14 @@ impl SearchView {
                 .child(self.empty_state(cx))
                 .into_any_element();
         }
+        let kit_surface = self.ensure_block_kit(cx);
         let theme = cx.theme();
         let (muted, border) = (theme.muted_foreground, theme.border);
         let hits: Vec<_> = self
             .local_results
             .iter()
             .enumerate()
-            .map(|(ix, hit)| self.local_message_hit_row(ix, hit, cx))
+            .map(|(ix, hit)| self.local_message_hit_row(ix, hit, &kit_surface, window, cx))
             .collect();
         v_flex()
             .flex_1()
@@ -1366,10 +1425,11 @@ impl SearchView {
             .into_any_element()
     }
 
-    fn render_remote_messages(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_remote_messages(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if self.remote_messages.is_empty() {
             return self.empty_state(cx).into_any_element();
         }
+        let kit_surface = self.ensure_block_kit(cx);
         let hits: Vec<_> = self
             .remote_messages
             .iter()
@@ -1380,6 +1440,8 @@ impl SearchView {
                     &hit.channel,
                     hit.channel_name.as_deref(),
                     &hit.message,
+                    &kit_surface,
+                    window,
                     cx,
                 )
             })
@@ -1884,17 +1946,18 @@ impl SearchView {
 }
 
 impl Render for SearchView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tab = self.tab;
         let _perf = crate::perf::RenderTimer::start("SearchView", move || format!("tab={tab:?}"));
         self.ensure_tab_caches();
+        self.reset_block_kit_if_stale(cx);
         let header = self.header(cx);
         let body = match (self.tab, self.source) {
             (SearchTab::Channels, _) => self.render_channels(cx),
             (SearchTab::People, _) => self.render_people(cx),
             (SearchTab::Dms, _) => self.render_dms(cx),
-            (SearchTab::Messages, SearchSource::Local) => self.render_local_messages(cx),
-            (SearchTab::Messages, SearchSource::Remote) => self.render_remote_messages(cx),
+            (SearchTab::Messages, SearchSource::Local) => self.render_local_messages(window, cx),
+            (SearchTab::Messages, SearchSource::Remote) => self.render_remote_messages(window, cx),
             (SearchTab::Transcripts, _) => self.render_transcripts(cx),
             (SearchTab::Files, _) => self.render_files(cx),
         };

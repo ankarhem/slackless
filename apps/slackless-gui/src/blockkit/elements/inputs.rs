@@ -144,6 +144,7 @@ pub(in crate::blockkit) fn file_input_element(
                             format!("{} selected", chosen.len())
                         })
                         .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
                             let rx = cx.prompt_for_paths(gpui_kit::gpui::PathPromptOptions {
                                 files: true,
                                 directories: false,
@@ -172,6 +173,7 @@ pub(in crate::blockkit) fn file_input_element(
                             .with_size(Size::XSmall)
                             .icon(IconName::X)
                             .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
                                 if let Some(kit) = &kit_clear {
                                     kit.update(cx, |state, cx| {
                                         state.files.remove(&key_clear);
@@ -248,6 +250,7 @@ pub(in crate::blockkit) fn text_input(
                 cx,
             )
             .on_click(move |_, window, cx| {
+                cx.stop_propagation();
                 let val = input_c.value(cx).to_string();
                 if validate_text_input(&element_c, &val).is_some() {
                     return;
@@ -280,11 +283,20 @@ pub(in crate::blockkit) fn text_input(
                     .child(
                         input
                             .render_box(cx)
+                            .id(SharedString::from(format!("bk-input-{key}")))
+                            .debug_selector({
+                                let key = key.to_owned();
+                                move || format!("bk-input-{key}")
+                            })
                             .flex_1()
                             .min_w_0()
                             .when(error.is_some() || has_block_error, |el| {
                                 el.border_color(danger)
-                            }),
+                            })
+                            .on_mouse_down(gpui_kit::gpui::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(|_, _, cx| cx.stop_propagation()),
                     )
                     .children(apply_btn),
             )

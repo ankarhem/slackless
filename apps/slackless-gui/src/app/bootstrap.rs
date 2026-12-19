@@ -786,15 +786,14 @@ fn wire_feature_view_subscriptions(
                     }
                 }
                 DraftsEvent::SendNow(entry) => this.deliver(entry.clone(), window, cx),
+                DraftsEvent::EditScheduled(entry) => {
+                    this.edit_scheduled_message(entry.clone(), window, cx);
+                }
+                DraftsEvent::RescheduleScheduled(entry) => {
+                    this.reschedule_scheduled_message(entry.clone(), window, cx);
+                }
                 DraftsEvent::CancelScheduled(entry) => {
-                    if let Some(id) = entry.id.clone()
-                        && let Some(bridge) = this.workspace_bridge(entry.workspace)
-                    {
-                        bridge.send(MessagingCommand::DeleteScheduledMessage {
-                            channel: entry.channel.clone(),
-                            scheduled_message_id: id,
-                        });
-                    }
+                    this.cancel_scheduled(entry);
                 }
                 DraftsEvent::Deleted { workspace, channel } => {
                     let count = this.drafts.read(cx).draft_count_for(this.workspace);
@@ -2670,6 +2669,7 @@ impl App {
                 image_viewer: None,
                 _viewer_sub: None,
                 drafts,
+                in_flight_schedules: Vec::new(),
                 later,
                 threads,
                 unreads,

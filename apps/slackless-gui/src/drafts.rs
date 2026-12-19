@@ -167,6 +167,10 @@ pub enum DraftsEvent {
     },
     /// Deliver a scheduled message now (already removed from the schedule).
     SendNow(Entry),
+    /// Edit a pending scheduled message (kept in the schedule until saved).
+    EditScheduled(Entry),
+    /// Reschedule a pending scheduled message (kept in the schedule until confirmed).
+    RescheduleScheduled(Entry),
     /// Cancel a pending scheduled message (already removed from the schedule).
     CancelScheduled(Entry),
     /// A saved draft was deleted from the Drafts tab.
@@ -319,10 +323,133 @@ impl DraftsView {
             .collect()
     }
 
+    /// If an earlier optimistic scheduled entry at `(workspace, channel, post_at)` was already
+    /// canceled or sent-now before Slack confirmed it, consume that FIFO marker and immediately
+    /// emit `DraftsEvent::CancelScheduled` carrying `id` so Slack deletes it. Returns `true` when
+    /// `id` belonged to a canceled optimistic request.
+    pub fn consume_canceled_optimistic(
+        &mut self,
+        workspace: usize,
+        channel: &ChannelId,
+        post_at: u64,
+        id: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(pos) = self
+            .canceled_optimistic
+            .iter()
+            .position(|(ws, ch, at)| *ws == workspace && ch == channel && *at == post_at)
+        {
+            self.canceled_optimistic.remove(pos);
+            cx.emit(DraftsEvent::CancelScheduled(Entry {
+                id: Some(id.to_owned()),
+                workspace,
+                channel: channel.clone(),
+                thread_ts: None,
+                label: String::new(),
+                text: String::new(),
+                at: post_at,
+            }));
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Discard one matching FIFO `canceled_optimistic` marker without emitting
+    /// `DraftsEvent::CancelScheduled` (used when `App::in_flight_schedules` has already handled
+    /// deleting or dropping the canceled optimistic request).
+    pub fn discard_canceled_optimistic(
+        &mut self,
+        workspace: usize,
+        channel: &ChannelId,
+        post_at: u64,
+    ) -> bool {
+        if let Some(pos) = self
+            .canceled_optimistic
+            .iter()
+            .position(|(ws, ch, at)| *ws == workspace && ch == channel && *at == post_at)
+        {
+            self.canceled_optimistic.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Stamp `id` onto an optimistic (`id: None`) scheduled entry without checking
+    /// `canceled_optimistic` (used when `App::in_flight_schedules` has already resolved FIFO
+    /// ordering across regular schedules, cancellations, and replacements).
+    pub fn confirm_optimistic_entry(
+        &mut self,
+        target: &Entry,
+        id: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let pos = self
+            .scheduled
+            .iter()
+            .position(|e| {
+                e.workspace == target.workspace
+                    && e.channel == target.channel
+                    && e.id.is_none()
+                    && e.at == target.at
+                    && e.thread_ts == target.thread_ts
+                    && e.text == target.text
+            })
+            .or_else(|| {
+                self.scheduled.iter().position(|e| {
+                    e.workspace == target.workspace
+                        && e.channel == target.channel
+                        && e.id.is_none()
+                        && e.at == target.at
+                })
+            });
+        if let Some(pos) = pos {
+            self.scheduled[pos].id = Some(id);
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Remove ONLY the single unconfirmed local optimistic scheduled entry (`id.is_none()`)
+    /// matching `target`, leaving any other concurrently in-flight scheduled entries untouched.
+    pub fn drop_one_pending_scheduled(&mut self, target: &Entry, cx: &mut Context<Self>) -> bool {
+        let pos = self
+            .scheduled
+            .iter()
+            .position(|e| {
+                e.workspace == target.workspace
+                    && e.channel == target.channel
+                    && e.id.is_none()
+                    && e.at == target.at
+                    && e.thread_ts == target.thread_ts
+                    && e.text == target.text
+            })
+            .or_else(|| {
+                self.scheduled.iter().position(|e| {
+                    e.workspace == target.workspace
+                        && e.channel == target.channel
+                        && e.id.is_none()
+                        && e.at == target.at
+                })
+            });
+        if let Some(pos) = pos {
+            self.scheduled.remove(pos);
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Attach Slack's authoritative `scheduled_message_id` to an optimistic local scheduled entry
     /// once `Event::MessageScheduled` confirms it, so immediate Cancel / Send now reaches Slack.
-    /// If the user already canceled or sent-now that optimistic entry before confirmation arrived,
-    /// immediately emit `DraftsEvent::CancelScheduled` with the confirmed id so Slack deletes it.
+    /// Checks `canceled_optimistic` first (FIFO order) so a canceled earlier request at the same
+    /// `(workspace, channel, post_at)` is deleted rather than inverting IDs with a newer entry.
     pub fn confirm_scheduled(
         &mut self,
         workspace: usize,
@@ -331,28 +458,13 @@ impl DraftsView {
         id: String,
         cx: &mut Context<Self>,
     ) {
+        if self.consume_canceled_optimistic(workspace, channel, post_at, &id, cx) {
+            return;
+        }
         if let Some(entry) = self.scheduled.iter_mut().find(|e| {
             e.workspace == workspace && e.channel == *channel && e.id.is_none() && e.at == post_at
         }) {
             entry.id = Some(id);
-            cx.notify();
-            return;
-        }
-        if let Some(pos) = self
-            .canceled_optimistic
-            .iter()
-            .position(|(ws, ch, at)| *ws == workspace && ch == channel && *at == post_at)
-        {
-            self.canceled_optimistic.remove(pos);
-            cx.emit(DraftsEvent::CancelScheduled(Entry {
-                id: Some(id),
-                workspace,
-                channel: channel.clone(),
-                thread_ts: None,
-                label: String::new(),
-                text: String::new(),
-                at: post_at,
-            }));
             cx.notify();
         }
     }
@@ -467,6 +579,61 @@ impl DraftsView {
         }
     }
 
+    fn find_matching_scheduled_pos(
+        &self,
+        workspace: usize,
+        channel: &ChannelId,
+        at: u64,
+        id: Option<&str>,
+        thread_ts: Option<&slackless_core::types::Ts>,
+        text: &str,
+    ) -> Option<usize> {
+        self.scheduled
+            .iter()
+            .position(|e| {
+                e.workspace == workspace
+                    && e.channel == *channel
+                    && e.at == at
+                    && e.id.as_deref() == id
+                    && e.thread_ts.as_ref() == thread_ts
+                    && e.text == text
+            })
+            .or_else(|| {
+                if let Some(target_id) = id {
+                    // Slack's `scheduled_message_id` uniquely identifies a confirmed entry in its
+                    // workspace/channel even if a remote refresh normalized its text.
+                    self.scheduled.iter().position(|e| {
+                        e.workspace == workspace
+                            && e.channel == *channel
+                            && e.id.as_deref() == Some(target_id)
+                    })
+                } else {
+                    // If an optimistic entry (`id: None`) was confirmed by Slack before the click
+                    // arrived, locate it by its remaining identity fields.
+                    self.scheduled.iter().position(|e| {
+                        e.workspace == workspace
+                            && e.channel == *channel
+                            && e.at == at
+                            && e.thread_ts.as_ref() == thread_ts
+                            && e.text == text
+                    })
+                }
+            })
+    }
+
+    /// Whether a scheduled entry matching `target` is still pending in `DraftsView`.
+    pub fn has_matching_scheduled(&self, target: &Entry) -> bool {
+        self.find_matching_scheduled_pos(
+            target.workspace,
+            &target.channel,
+            target.at,
+            target.id.as_deref(),
+            target.thread_ts.as_ref(),
+            &target.text,
+        )
+        .is_some()
+    }
+
     /// Remove and return the scheduled entry matching its identity so stale `Vec` indices from an
     /// earlier frame can never send or cancel the wrong message after list mutations.
     #[allow(clippy::too_many_arguments)]
@@ -480,30 +647,7 @@ impl DraftsView {
         text: &str,
         cx: &mut Context<Self>,
     ) -> Option<Entry> {
-        let pos = self
-            .scheduled
-            .iter()
-            .position(|e| {
-                e.workspace == workspace
-                    && e.channel == *channel
-                    && e.at == at
-                    && e.id.as_deref() == id
-                    && e.thread_ts.as_ref() == thread_ts
-                    && e.text == text
-            })
-            .or_else(|| {
-                // If an optimistic entry (`id: None`) was confirmed by Slack before the click
-                // arrived, locate it by its remaining identity fields.
-                id.is_none().then(|| {
-                    self.scheduled.iter().position(|e| {
-                        e.workspace == workspace
-                            && e.channel == *channel
-                            && e.at == at
-                            && e.thread_ts.as_ref() == thread_ts
-                            && e.text == text
-                    })
-                })?
-            })?;
+        let pos = self.find_matching_scheduled_pos(workspace, channel, at, id, thread_ts, text)?;
         let entry = self.scheduled.remove(pos);
         if entry.id.is_none() {
             if self.canceled_optimistic.len() >= 64 {
@@ -514,6 +658,28 @@ impl DraftsView {
         }
         cx.notify();
         Some(entry)
+    }
+
+    /// Replace a matching scheduled entry with `replacement` (re-sorted earliest-first) ONLY when
+    /// `target` is still present, returning the removed original entry if found (carrying any
+    /// confirmed `scheduled_message_id` even if `target` was captured before confirmation arrived).
+    pub fn replace_scheduled_entry(
+        &mut self,
+        target: &Entry,
+        replacement: Entry,
+        cx: &mut Context<Self>,
+    ) -> Option<Entry> {
+        let removed = self.take_matching_scheduled(
+            target.workspace,
+            &target.channel,
+            target.at,
+            target.id.as_deref(),
+            target.thread_ts.as_ref(),
+            &target.text,
+            cx,
+        )?;
+        self.schedule(replacement, cx);
+        Some(removed)
     }
 
     fn send_scheduled_now(&mut self, target: &Entry, cx: &mut Context<Self>) -> bool {
@@ -742,10 +908,37 @@ impl Render for DraftsView {
                         )
                     }
                     DraftsTab::Scheduled => {
+                        let entry_for_edit = entry.clone();
+                        let entry_for_reschedule = entry.clone();
                         let entry_for_send = entry.clone();
                         let entry_for_cancel = entry.clone();
                         h_flex()
+                            .flex_none()
                             .gap_1()
+                            .child(
+                                Button::new(("drafts-sched-edit", ix))
+                                    .debug_selector(|| format!("drafts-sched-edit-{ix}"))
+                                    .ghost()
+                                    .with_size(Size::Small)
+                                    .label("Edit")
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.stop_propagation();
+                                        cx.emit(DraftsEvent::EditScheduled(entry_for_edit.clone()));
+                                    })),
+                            )
+                            .child(
+                                Button::new(("drafts-sched-reschedule", ix))
+                                    .debug_selector(|| format!("drafts-sched-reschedule-{ix}"))
+                                    .ghost()
+                                    .with_size(Size::Small)
+                                    .label("Reschedule")
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.stop_propagation();
+                                        cx.emit(DraftsEvent::RescheduleScheduled(
+                                            entry_for_reschedule.clone(),
+                                        ));
+                                    })),
+                            )
                             .child(
                                 Button::new(("scheduled-send", ix))
                                     .debug_selector(|| format!("scheduled-send-{ix}"))
@@ -1099,6 +1292,12 @@ mod tests {
         cx.update(|cx| {
             cx.subscribe(&view, move |_, event, _| match event {
                 DraftsEvent::SendNow(e) => events_sub.borrow_mut().push(format!("send:{}", e.text)),
+                DraftsEvent::EditScheduled(e) => {
+                    events_sub.borrow_mut().push(format!("edit:{}", e.text))
+                }
+                DraftsEvent::RescheduleScheduled(e) => events_sub
+                    .borrow_mut()
+                    .push(format!("reschedule:{}", e.text)),
                 DraftsEvent::CancelScheduled(e) => {
                     events_sub.borrow_mut().push(format!("cancel:{}", e.text))
                 }
@@ -1562,6 +1761,205 @@ mod tests {
                 "open:0:C0SECOND:".to_owned(),
                 "close".to_owned(),
             ]
+        );
+    }
+
+    #[gpui::test]
+    fn drafts_view_scheduled_edit_and_reschedule_buttons_emit_events_and_replace_entry(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = mounted.clone();
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(String, Entry)>::new()));
+        let events_sub = events.clone();
+        let (_root, vcx) = cx.add_window_view(|window, cx| {
+            let view = DraftsView::new(cx);
+            cx.subscribe(&view, move |_, _, event, _| match event {
+                DraftsEvent::EditScheduled(entry) => {
+                    events_sub
+                        .borrow_mut()
+                        .push(("edit".to_owned(), entry.clone()));
+                }
+                DraftsEvent::RescheduleScheduled(entry) => {
+                    events_sub
+                        .borrow_mut()
+                        .push(("reschedule".to_owned(), entry.clone()));
+                }
+                _ => {}
+            })
+            .detach();
+            *slot.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let view = mounted.borrow_mut().take().expect("DraftsView mounted");
+        let ch = ChannelId::from("C0SCHED");
+        let root_ts = slackless_core::types::Ts::from("1760000100.000100");
+        let initial = Entry {
+            id: Some("Q_BTN_1".to_owned()),
+            workspace: 0,
+            channel: ch.clone(),
+            thread_ts: Some(root_ts.clone()),
+            label: "# general".into(),
+            text: "scheduled hello".into(),
+            at: now_secs() + 3_600,
+        };
+        let later_entry = Entry {
+            id: Some("Q_BTN_2".to_owned()),
+            workspace: 0,
+            channel: ch.clone(),
+            thread_ts: None,
+            label: "# general".into(),
+            text: "scheduled later".into(),
+            at: now_secs() + 7_200,
+        };
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.schedule(initial.clone(), cx);
+                v.schedule(later_entry.clone(), cx);
+                v.show(DraftsTab::Scheduled, cx);
+            });
+            let _ = window.draw(cx);
+        });
+
+        let edit_pt = vcx
+            .debug_bounds("drafts-sched-edit-0")
+            .expect("Edit button on scheduled row 0")
+            .center();
+        vcx.simulate_click(edit_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+
+        let resched_pt = vcx
+            .debug_bounds("drafts-sched-reschedule-0")
+            .expect("Reschedule button on scheduled row 0")
+            .center();
+        vcx.simulate_click(resched_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+
+        assert_eq!(
+            *events.borrow(),
+            vec![
+                ("edit".to_owned(), initial.clone()),
+                ("reschedule".to_owned(), initial.clone()),
+            ],
+            "clicking Edit and Reschedule must emit EditScheduled and RescheduleScheduled"
+        );
+        // Clicking Edit / Reschedule keeps the entry intact until confirmed.
+        vcx.read(|cx| {
+            assert_eq!(view.read(cx).scheduled_count(), 2);
+        });
+
+        // `replace_scheduled_entry` replaces the matching entry and keeps scheduled order sorted.
+        let replacement = Entry {
+            id: None,
+            workspace: 0,
+            channel: ch,
+            thread_ts: Some(root_ts),
+            label: "# general".into(),
+            text: "scheduled updated".into(),
+            at: now_secs() + 10_800,
+        };
+        let removed = vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.replace_scheduled_entry(&initial, replacement.clone(), cx)
+            })
+        });
+        assert_eq!(removed, Some(initial.clone()));
+        vcx.read(|cx| {
+            let texts: Vec<&str> = view
+                .read(cx)
+                .scheduled
+                .iter()
+                .map(|e| e.text.as_str())
+                .collect();
+            assert_eq!(texts, vec!["scheduled later", "scheduled updated"]);
+        });
+
+        // `replace_scheduled_entry` must NOT insert a phantom replacement when `target` is absent.
+        let phantom = vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                assert!(!v.has_matching_scheduled(&initial));
+                v.replace_scheduled_entry(
+                    &initial,
+                    Entry {
+                        text: "phantom entry".into(),
+                        ..replacement.clone()
+                    },
+                    cx,
+                )
+            })
+        });
+        assert_eq!(phantom, None);
+        vcx.read(|cx| {
+            let texts: Vec<&str> = view
+                .read(cx)
+                .scheduled
+                .iter()
+                .map(|e| e.text.as_str())
+                .collect();
+            assert_eq!(texts, vec!["scheduled later", "scheduled updated"]);
+        });
+    }
+
+    #[gpui::test]
+    fn confirm_scheduled_honors_fifo_order_when_canceled_optimistic_shares_slot(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let view = cx.update(DraftsView::new);
+        let c1 = ChannelId::from("C0FIFO");
+        let canceled_ids = std::rc::Rc::new(std::cell::RefCell::new(Vec::<Option<String>>::new()));
+        let canceled_sub = canceled_ids.clone();
+        cx.update(|cx| {
+            cx.subscribe(&view, move |_, event, _| {
+                if let DraftsEvent::CancelScheduled(entry) = event {
+                    canceled_sub.borrow_mut().push(entry.id.clone());
+                }
+            })
+            .detach();
+        });
+
+        let first = Entry {
+            id: None,
+            workspace: 0,
+            channel: c1.clone(),
+            thread_ts: None,
+            label: "# general".into(),
+            text: "first (canceled)".into(),
+            at: 20_000,
+        };
+        let second = Entry {
+            id: None,
+            workspace: 0,
+            channel: c1.clone(),
+            thread_ts: None,
+            label: "# general".into(),
+            text: "second (live)".into(),
+            at: 20_000,
+        };
+
+        // Schedule first, cancel it before confirmation, then schedule second at the same slot.
+        view.update(cx, |v, cx| {
+            v.schedule(first.clone(), cx);
+            assert!(v.cancel_scheduled_entry(&first, cx));
+            v.schedule(second.clone(), cx);
+            // First confirmation belongs to the earlier canceled request (FIFO) -> must emit
+            // CancelScheduled("Q_FIRST") and leave `second` unconfirmed (`id: None`).
+            v.confirm_scheduled(0, &c1, 20_000, "Q_FIRST".to_owned(), cx);
+            assert_eq!(v.scheduled.len(), 1);
+            assert_eq!(v.scheduled[0].text, "second (live)");
+            assert_eq!(v.scheduled[0].id, None);
+            // Second confirmation attaches to `second` without emitting another cancel.
+            v.confirm_scheduled(0, &c1, 20_000, "Q_SECOND".to_owned(), cx);
+            assert_eq!(v.scheduled.len(), 1);
+            assert_eq!(v.scheduled[0].id.as_deref(), Some("Q_SECOND"));
+        });
+        assert_eq!(
+            *canceled_ids.borrow(),
+            vec![None, Some("Q_FIRST".to_owned())],
+            "FIFO cancel must delete Q_FIRST and keep Q_SECOND attached to the newer entry"
         );
     }
 }

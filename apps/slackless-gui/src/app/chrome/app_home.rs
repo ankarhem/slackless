@@ -450,7 +450,7 @@ impl App {
     }
 
     /// Compact, subtle strip right above the composer listing any messages scheduled for the
-    /// active conversation, with inline `Send now` and `Cancel` actions.
+    /// active conversation, with inline `Edit`, `Reschedule`, `Send now`, and `Cancel` actions.
     pub(in crate::app) fn scheduled_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
         let items = self
             .drafts
@@ -476,6 +476,8 @@ impl App {
                 .filter(|l| !l.is_empty())
                 .collect::<Vec<_>>()
                 .join(" ");
+            let edit_entry = entry.clone();
+            let reschedule_entry = entry.clone();
             let send_entry = entry.clone();
             let cancel_entry = entry;
             h_flex()
@@ -519,6 +521,30 @@ impl App {
                         .flex_none()
                         .items_center()
                         .gap_1()
+                        .child(
+                            Button::new(("chat-sched-edit", row_ix))
+                                .debug_selector(|| format!("chat-sched-edit-{row_ix}"))
+                                .ghost()
+                                .with_size(Size::XSmall)
+                                .label("Edit")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.edit_scheduled_message(edit_entry.clone(), window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new(("chat-sched-reschedule", row_ix))
+                                .debug_selector(|| format!("chat-sched-reschedule-{row_ix}"))
+                                .ghost()
+                                .with_size(Size::XSmall)
+                                .label("Reschedule")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.reschedule_scheduled_message(
+                                        reschedule_entry.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
                         .child(
                             Button::new(("chat-sched-send", row_ix))
                                 .outline()

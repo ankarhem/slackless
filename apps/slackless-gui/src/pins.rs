@@ -17,7 +17,7 @@ use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    AnyElement, App, Div, FontWeight, InteractiveElement as _, IntoElement as _,
+    AnyElement, App, Div, Entity, FontWeight, InteractiveElement as _, IntoElement as _,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
     px,
 };
@@ -26,8 +26,12 @@ use slackless_core::types::{ChannelId, Message};
 use crate::actions::{
     ActionHandler, ActionSet, HoverOverlay, MenuOrigin, MessageAction, actions_menu, hover_toolbar,
 };
+use crate::blockkit::BlockKitState;
 use crate::fixtures::Fixtures;
-use crate::messages::{LinkHandler, LinkTarget, message_row_in_thread};
+use crate::messages::{
+    BlockKitHooks, LinkHandler, LinkTarget, MessageSuggestHandler, message_row_in_thread_with_kit,
+    message_suggest_handler,
+};
 use crate::tab_views::{Loaded, state_line};
 
 /// At most this many fixture pins per conversation.
@@ -65,6 +69,33 @@ pub fn pinned<'a>(fixtures: &'a Fixtures, channel: &ChannelId) -> Vec<&'a Messag
 /// pinned message row.
 pub type PinActionHandler = Rc<dyn Fn(Message, MessageAction, &mut Window, &mut App)>;
 
+/// Optional interactive [`BlockKitState`] and Block Kit callbacks for [`pins_panel_with_kit`].
+#[derive(Clone, Default)]
+pub struct PinsBlockKit<'a> {
+    pub kit: Option<&'a Entity<BlockKitState>>,
+    pub on_suggest: Option<MessageSuggestHandler>,
+    pub on_workflow_details: Option<crate::blockkit::WorkflowDetailsHandler>,
+    pub on_call_refresh: Option<crate::blockkit::CallRefreshHandler>,
+}
+
+/// Lazily prepare Block Kit input widgets for any pinned message that requires them
+/// (`crate::blockkit::needs_prepare_inputs`), preserving O(1) skipping for plain messages.
+pub fn prepare_pin_inputs(
+    kit: &Entity<BlockKitState>,
+    pins: Option<&Loaded<Message>>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Some(Ok(messages)) = pins else {
+        return;
+    };
+    for message in messages {
+        if crate::blockkit::needs_prepare_inputs(message) {
+            crate::blockkit::prepare_inputs(kit, message, window, cx);
+        }
+    }
+}
+
 fn pin_jump_url(fixtures: &Fixtures, channel: &ChannelId, message: &Message) -> Option<String> {
     if let Some(url) = message
         .permalink
@@ -100,6 +131,7 @@ fn pin_jump_url(fixtures: &Fixtures, channel: &ChannelId, message: &Message) -> 
 
 /// The pinned-messages panel for `channel` titled `label`: the pinned messages (oldest first) once
 /// loaded, else a loading or error line; `on_close` closes it.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn pins_panel(
     fixtures: &Arc<Fixtures>,
@@ -109,6 +141,33 @@ pub fn pins_panel(
     on_close: impl Fn(&mut Window, &mut App) + 'static,
     on_action: Option<PinActionHandler>,
     on_link: Option<LinkHandler>,
+    cx: &App,
+) -> Div {
+    pins_panel_with_kit(
+        fixtures,
+        channel,
+        pins,
+        label,
+        on_close,
+        on_action,
+        on_link,
+        PinsBlockKit::default(),
+        cx,
+    )
+}
+
+/// [`pins_panel`] with interactive [`BlockKitState`] and Block Kit callbacks (`on_suggest`,
+/// `on_workflow_details`, `on_call_refresh`).
+#[allow(clippy::too_many_arguments)]
+pub fn pins_panel_with_kit(
+    fixtures: &Arc<Fixtures>,
+    channel: &ChannelId,
+    pins: Option<&Loaded<Message>>,
+    label: &str,
+    on_close: impl Fn(&mut Window, &mut App) + 'static,
+    on_action: Option<PinActionHandler>,
+    on_link: Option<LinkHandler>,
+    block_kit: PinsBlockKit<'_>,
     cx: &App,
 ) -> Div {
     let theme = cx.theme();
@@ -160,13 +219,24 @@ pub fn pins_panel(
                     action_cb(unpin_msg.clone(), MessageAction::TogglePin, window, cx);
                 })
         });
-        let row_body = message_row_in_thread(
+        let on_suggest = block_kit
+            .on_suggest
+            .as_ref()
+            .map(|cb| message_suggest_handler(channel, message, cb));
+        let hooks = BlockKitHooks {
+            kit: block_kit.kit,
+            on_suggest,
+            on_workflow_details: block_kit.on_workflow_details.clone(),
+            on_call_refresh: block_kit.on_call_refresh.clone(),
+        };
+        let row_body = message_row_in_thread_with_kit(
             fixtures,
             Some(channel),
             message,
             handler.as_ref(),
             on_link.as_ref(),
             None,
+            hooks,
             cx,
         );
         let body_el: AnyElement = if let Some(handler) = handler {
@@ -822,5 +892,183 @@ mod tests {
             "clicking hover toolbar quick reaction on pin row must emit MessageAction::React (count={})",
             actions.borrow().len()
         );
+    }
+
+    #[gpui_kit::gpui::test]
+    fn pins_panel_with_kit_persists_block_kit_state_and_invokes_callbacks(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{AppContext as _, Context, IntoElement, Modifiers, Render, Subscription};
+        use slackless_core::types::Ts;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let fixtures = Arc::new(crate::fixtures::load());
+        let pin_ch = ChannelId::from("C0OPS");
+        let ts = Ts::from("1700000600.000100");
+        let msg: Message = serde_json::from_str(
+            r#"{
+              "ts": "1700000600.000100",
+              "user": "U0ALICE",
+              "text": "Interactive pinned runbook",
+              "blocks": [
+                {
+                  "type": "actions",
+                  "block_id": "act_blk",
+                  "elements": [{
+                    "type": "checkboxes",
+                    "action_id": "chk1",
+                    "options": [{
+                      "text": { "type": "plain_text", "text": "Verified" },
+                      "value": "verified"
+                    }]
+                  }]
+                },
+                {
+                  "type": "input",
+                  "block_id": "b_ext",
+                  "label": { "type": "plain_text", "text": "Service" },
+                  "element": {
+                    "type": "external_select",
+                    "action_id": "a_ext",
+                    "placeholder": { "type": "plain_text", "text": "Pick service" }
+                  }
+                },
+                {
+                  "type": "context",
+                  "elements": [{
+                    "type": "workflow",
+                    "title": "Rollback",
+                    "trigger": {
+                      "id": "Ft09PINS",
+                      "url": "https://slack.com/shortcuts/Ft09PINS/xyz"
+                    }
+                  }]
+                }
+              ]
+            }"#,
+        )
+        .expect("parse interactive pinned message");
+
+        let block_actions: Rc<RefCell<Vec<serde_json::Value>>> = Rc::new(RefCell::new(Vec::new()));
+        let block_actions_in = Rc::clone(&block_actions);
+        let on_action: PinActionHandler = Rc::new(move |_, act, _, _| {
+            if let MessageAction::BlockAction { action, .. } = act {
+                block_actions_in.borrow_mut().push(action);
+            }
+        });
+        let suggests: Rc<RefCell<Vec<(ChannelId, Ts, String)>>> = Rc::new(RefCell::new(Vec::new()));
+        let suggests_in = Rc::clone(&suggests);
+        let on_suggest: MessageSuggestHandler = Rc::new(move |ev, _| {
+            suggests_in
+                .borrow_mut()
+                .push((ev.channel, ev.message_ts, ev.request.action_id));
+        });
+        let wf_reqs: Rc<RefCell<Vec<crate::blockkit::WorkflowDetailsRequest>>> =
+            Rc::new(RefCell::new(Vec::new()));
+        let wf_in = Rc::clone(&wf_reqs);
+        let on_wf: crate::blockkit::WorkflowDetailsHandler = Rc::new(move |req, _, _| {
+            wf_in.borrow_mut().push(req);
+        });
+
+        struct Host {
+            fixtures: Arc<Fixtures>,
+            channel: ChannelId,
+            pins: Loaded<Message>,
+            kit: Entity<BlockKitState>,
+            on_action: PinActionHandler,
+            on_suggest: MessageSuggestHandler,
+            on_wf: crate::blockkit::WorkflowDetailsHandler,
+            _observe: Subscription,
+        }
+        impl Render for Host {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                prepare_pin_inputs(&self.kit, Some(&self.pins), window, cx);
+                pins_panel_with_kit(
+                    &self.fixtures,
+                    &self.channel,
+                    Some(&self.pins),
+                    "#ops",
+                    |_, _| {},
+                    Some(Rc::clone(&self.on_action)),
+                    None,
+                    PinsBlockKit {
+                        kit: Some(&self.kit),
+                        on_suggest: Some(Rc::clone(&self.on_suggest)),
+                        on_workflow_details: Some(Rc::clone(&self.on_wf)),
+                        on_call_refresh: None,
+                    },
+                    cx,
+                )
+            }
+        }
+
+        let fx_in = fixtures.clone();
+        let ch_in = pin_ch.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let host = cx.new(|cx| {
+                let kit = cx.new(|_| BlockKitState::default());
+                let observe = cx.observe(&kit, |_, _, cx| cx.notify());
+                Host {
+                    fixtures: fx_in,
+                    channel: ch_in,
+                    pins: Ok(vec![msg]),
+                    kit,
+                    on_action,
+                    on_suggest,
+                    on_wf,
+                    _observe: observe,
+                }
+            });
+            gpui_kit::base::Root::new(host, window, cx)
+        });
+        vcx.run_until_parked();
+
+        // 1. Clicking checkbox twice toggles persisted BlockKitState: checked then unchecked.
+        let chk_pt = vcx
+            .debug_bounds("bk-1700000600.000100/act_blk/chk1-verified")
+            .expect("checkbox rendered in pins panel")
+            .center();
+        vcx.simulate_click(chk_pt, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.simulate_click(chk_pt, Modifiers::default());
+        vcx.run_until_parked();
+        {
+            let fired = block_actions.borrow();
+            assert_eq!(fired.len(), 2);
+            assert_eq!(
+                fired[0]["selected_options"].as_array().map(Vec::len),
+                Some(1)
+            );
+            assert_eq!(
+                fired[1]["selected_options"].as_array().map(Vec::len),
+                Some(0)
+            );
+        }
+
+        // 2. External select search button forwards suggestions with channel and ts.
+        let ext_pt = vcx
+            .debug_bounds("bk-ext-load-1700000600.000100/b_ext/a_ext")
+            .expect("external_select button rendered in pins panel")
+            .center();
+        vcx.simulate_click(ext_pt, Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(
+            suggests.borrow().as_slice(),
+            &[(pin_ch, ts, "a_ext".to_owned())]
+        );
+
+        // 3. Workflow chip info button invokes on_workflow_details (block ix=2, element n=0 -> 38).
+        let wf_pt = vcx
+            .debug_bounds("bk-wf-info-1700000600.000100-38")
+            .expect("workflow info button rendered in pins panel")
+            .center();
+        vcx.simulate_click(wf_pt, Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(wf_reqs.borrow().len(), 1);
+        assert_eq!(wf_reqs.borrow()[0].trigger_id.as_deref(), Some("Ft09PINS"));
     }
 }

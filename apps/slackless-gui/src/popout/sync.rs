@@ -1,9 +1,11 @@
 //! Store reload, revision watching, fixture seeding, and huddle thread synchronization for
 //! popped-out secondary windows.
 
-use gpui_kit::gpui::{App, Context};
+use std::collections::HashMap;
+
+use gpui_kit::gpui::{App, Context, px};
 use slackless_core::MessagingCommand;
-use slackless_core::types::Message;
+use slackless_core::types::{Message, Ts};
 
 use crate::fixtures::Fixtures;
 
@@ -98,21 +100,64 @@ impl PopoutWindow {
         self.apply_refreshed_messages(fresh, cx);
     }
 
+    /// Whether the virtualized message list viewport is currently at or near the bottom tail so
+    /// newly arriving live messages should auto-follow to the end.
+    pub(super) fn is_scrolled_near_bottom(&self) -> bool {
+        const NEAR_BOTTOM_PX: f32 = 48.;
+        let count = self.list_state.item_count();
+        if count == 0 {
+            return true;
+        }
+        // `scroll_to_end()` parks the logical anchor at `item_count` until the next layout pass.
+        if self.list_state.logical_scroll_top().item_ix >= count {
+            return true;
+        }
+        let viewport = self.list_state.viewport_bounds();
+        if viewport.size.height <= px(0.) {
+            return false;
+        }
+        let Some(last_bounds) = self.list_state.bounds_for_item(count - 1) else {
+            return false;
+        };
+        let remaining_px = self.list_state.max_offset_for_scrollbar().y
+            + self.list_state.scroll_px_offset_for_scrollbar().y;
+        last_bounds.bottom() - viewport.bottom() <= px(NEAR_BOTTOM_PX)
+            && remaining_px <= px(NEAR_BOTTOM_PX)
+    }
+
     pub(super) fn apply_refreshed_messages(&mut self, fresh: Vec<Message>, cx: &mut Context<Self>) {
         // Compare full message equality so remote edits, reactions, and pins always refresh.
         if fresh == self.messages {
             return;
         }
+        // Record timestamps whose message payload mutated in place (edit, reaction, pin, reply
+        // count) so unchanged-identity virtualized rows drop stale cached heights.
+        let prev_by_ts: HashMap<&Ts, &Message> = self.messages.iter().map(|m| (&m.ts, m)).collect();
+        let mut changed_ts: Vec<Ts> = Vec::new();
+        for msg in &fresh {
+            if let Some(old) = prev_by_ts.get(&msg.ts)
+                && *old != msg
+            {
+                changed_ts.push(msg.ts.clone());
+            }
+        }
+        let was_empty = self.messages.is_empty();
+        let was_at_bottom = was_empty || self.is_scrolled_near_bottom();
         // Only scroll to bottom when a newer message arrived at the tail (never when the last
-        // message was deleted).
+        // message was deleted) and the reader was already at/near the bottom.
         let appended = match (self.messages.last(), fresh.last()) {
             (None, Some(_)) => true,
             (Some(old_last), Some(new_last)) => new_last.ts > old_last.ts,
             _ => false,
         };
         self.messages = fresh;
-        if appended {
-            self.scroll.scroll_to_bottom();
+        let show_deleted = crate::preferences::display_prefs(cx).show_deleted_messages;
+        self.sync_rows(show_deleted, was_empty);
+        for ts in &changed_ts {
+            self.invalidate_row_for_ts(ts);
+        }
+        if appended && was_at_bottom && !self.rows.is_empty() {
+            self.list_state.scroll_to_end();
         }
         cx.notify();
     }

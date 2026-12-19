@@ -136,16 +136,14 @@ impl App {
                 scheduled_message_id,
                 post_at,
             } => {
-                self.drafts.update(cx, |drafts, cx| {
-                    drafts.confirm_scheduled(
-                        ws_index,
-                        channel,
-                        *post_at,
-                        scheduled_message_id.clone(),
-                        cx,
-                    );
-                });
-                cx.notify();
+                self.on_message_scheduled(
+                    ws_index,
+                    channel,
+                    scheduled_message_id,
+                    *post_at,
+                    window,
+                    cx,
+                );
             }
             Event::ScheduledMessagesLoaded(Ok(list)) => {
                 let entries: Vec<Entry> = list
@@ -187,10 +185,14 @@ impl App {
             Event::Error(error) => {
                 tracing::warn!(workspace = %slot.team.id, error = %error, "background workspace core error");
                 if error.starts_with("chat.scheduleMessage:") {
-                    self.drafts
-                        .update(cx, |drafts, cx| drafts.drop_pending_scheduled(ws_index, cx));
+                    let had_replacement = self.on_schedule_message_error(ws_index, cx);
+                    if had_replacement
+                        && let Some(title) = super::core::user_facing_error_title(error)
+                    {
+                        notify(title, error.clone(), window, cx);
+                    }
                 } else if error.starts_with("chat.deleteScheduledMessage:")
-                    && let Some(bridge) = slot.bridge.as_ref()
+                    && let Some(bridge) = self.workspace_bridge(ws_index)
                 {
                     bridge.send(MessagingCommand::LoadScheduledMessages);
                 }

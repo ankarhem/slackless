@@ -32,9 +32,13 @@ use slackless_core::types::{
 
 use crate::actions::{self, ActionHandler, ActionSet, MenuOrigin};
 use crate::avatars::conversation_avatar;
+use crate::blockkit::BlockKitState;
 use crate::composer::Composer;
 use crate::fixtures::Fixtures;
-use crate::messages::{BodyCache, LinkHandler, message_row_in_thread_cached, same_group};
+use crate::messages::{
+    BodyCache, LinkHandler, MessageSuggestHandler, message_row_in_thread_cached,
+    message_suggest_handler, same_group,
+};
 use crate::threads_view::{ThreadsEvent, ThreadsFilter, ThreadsView};
 
 /// How many latest replies a collapsed card shows, matching Slack's Threads view.
@@ -648,6 +652,10 @@ pub(crate) fn build_thread_rows(
 struct ThreadMsgRenderArgs<'a> {
     fixtures: &'a Arc<Fixtures>,
     body_cache: &'a RefCell<BodyCache>,
+    kit: &'a Entity<BlockKitState>,
+    on_block_suggestions: Option<&'a MessageSuggestHandler>,
+    on_workflow_details: Option<&'a crate::blockkit::WorkflowDetailsHandler>,
+    on_call_refresh: Option<&'a crate::blockkit::CallRefreshHandler>,
     card: &'a ThreadCard,
     msg: &'a Rc<Message>,
     key: String,
@@ -670,6 +678,10 @@ fn render_thread_message(
     let ThreadMsgRenderArgs {
         fixtures,
         body_cache,
+        kit,
+        on_block_suggestions,
+        on_workflow_details,
+        on_call_refresh,
         card,
         msg,
         key,
@@ -750,17 +762,18 @@ fn render_thread_message(
         pinned: msg.pinned_to.contains(&card.channel),
         in_thread: msg.ts != card.thread_ts,
     };
+    let on_suggest = on_block_suggestions.map(|cb| message_suggest_handler(&card.channel, msg, cb));
     let row_body = message_row_in_thread_cached(
         fixtures,
         Some(&card.channel),
         msg,
         body_cache,
-        None,
+        Some(kit),
         Some(&handler),
         Some(links),
-        None,
-        None,
-        None,
+        on_suggest,
+        on_workflow_details.cloned(),
+        on_call_refresh.cloned(),
         grouped,
         cx,
     );
@@ -808,6 +821,10 @@ fn render_thread_message(
 pub(crate) struct ThreadRowRenderArgs<'a> {
     pub fixtures: &'a Arc<Fixtures>,
     pub body_cache: &'a RefCell<BodyCache>,
+    pub kit: &'a Entity<BlockKitState>,
+    pub on_block_suggestions: Option<&'a MessageSuggestHandler>,
+    pub on_workflow_details: Option<&'a crate::blockkit::WorkflowDetailsHandler>,
+    pub on_call_refresh: Option<&'a crate::blockkit::CallRefreshHandler>,
     pub cards: &'a [ThreadCard],
     pub participant_summaries: &'a [SharedString],
     pub row: &'a ThreadRow,
@@ -828,6 +845,10 @@ pub(crate) fn render_thread_row(
     let ThreadRowRenderArgs {
         fixtures,
         body_cache,
+        kit,
+        on_block_suggestions,
+        on_workflow_details,
+        on_call_refresh,
         cards,
         participant_summaries,
         row,
@@ -1034,6 +1055,10 @@ pub(crate) fn render_thread_row(
                 ThreadMsgRenderArgs {
                     fixtures,
                     body_cache,
+                    kit,
+                    on_block_suggestions,
+                    on_workflow_details,
+                    on_call_refresh,
                     card,
                     msg: message,
                     key,
@@ -1158,6 +1183,10 @@ pub(crate) fn render_thread_row(
                 ThreadMsgRenderArgs {
                     fixtures,
                     body_cache,
+                    kit,
+                    on_block_suggestions,
+                    on_workflow_details,
+                    on_call_refresh,
                     card,
                     msg: message,
                     key,

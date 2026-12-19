@@ -708,6 +708,70 @@ pub fn message_row(
     message_row_linked(fixtures, None, message, handler, None, None, cx)
 }
 
+/// Optional interactive [`BlockKitState`] and Block Kit callbacks passed to shared message row
+/// renderers (`UnreadsView`, `ThreadsView`, `Pins`, `SearchView`, etc.).
+#[derive(Clone, Default)]
+pub struct BlockKitHooks<'a> {
+    pub kit: Option<&'a Entity<BlockKitState>>,
+    pub on_suggest: Option<crate::blockkit::SuggestHandler>,
+    pub on_workflow_details: Option<crate::blockkit::WorkflowDetailsHandler>,
+    pub on_call_refresh: Option<crate::blockkit::CallRefreshHandler>,
+}
+
+/// Payload forwarded when a Block Kit `external_select` / legacy external attachment menu on a
+/// secondary message surface requests live `blocks.suggestions` / `chat.attachmentSuggestion`
+/// options.
+pub struct MessageBlockSuggestions {
+    pub channel: ChannelId,
+    pub message_ts: Ts,
+    pub bot: slackless_core::types::BotId,
+    pub app_id: String,
+    pub team: Option<slackless_core::types::TeamId>,
+    pub is_ephemeral: bool,
+    pub request: crate::blockkit::SuggestRequest,
+}
+
+/// Callback invoked when an `external_select` / legacy external menu on a shared message surface
+/// requests live option suggestions.
+pub type MessageSuggestHandler = Rc<dyn Fn(MessageBlockSuggestions, &mut App)>;
+
+/// Build a [`crate::blockkit::SuggestHandler`] bound to `(channel, message)` that forwards
+/// `external_select` / legacy external attachment menu requests to `handler`.
+pub(crate) fn message_suggest_handler(
+    channel: &ChannelId,
+    message: &Message,
+    handler: &MessageSuggestHandler,
+) -> crate::blockkit::SuggestHandler {
+    let handler = Rc::clone(handler);
+    let channel = channel.clone();
+    let message_ts = message.ts.clone();
+    let bot = message
+        .bot_id
+        .clone()
+        .unwrap_or_else(|| slackless_core::types::BotId::from("B01"));
+    let app_id = message
+        .bot_profile
+        .as_ref()
+        .and_then(|p| p.app_id.clone())
+        .unwrap_or_default();
+    let team = message.bot_profile.as_ref().and_then(|p| p.team_id.clone());
+    let is_ephemeral = message.is_ephemeral;
+    Rc::new(move |request, cx| {
+        handler(
+            MessageBlockSuggestions {
+                channel: channel.clone(),
+                message_ts: message_ts.clone(),
+                bot: bot.clone(),
+                app_id: app_id.clone(),
+                team: team.clone(),
+                is_ephemeral,
+                request,
+            },
+            cx,
+        );
+    })
+}
+
 /// [`message_row`] with its text selectable and links routed through `links` (the thread
 /// panel: its events reach the root without a transcript). With a `handler` the reaction
 /// chips toggle and add reactions, as in the transcript; without one they are static. With
@@ -722,18 +786,43 @@ pub fn message_row_linked(
     grouped: Option<SharedString>,
     cx: &App,
 ) -> Div {
+    message_row_linked_with_kit(
+        fixtures,
+        channel,
+        message,
+        handler,
+        links,
+        grouped,
+        BlockKitHooks::default(),
+        cx,
+    )
+}
+
+/// [`message_row_linked`] with optional interactive [`BlockKitState`] and Block Kit callbacks
+/// (`on_suggest`, `on_workflow_details`, `on_call_refresh`).
+#[allow(clippy::too_many_arguments)]
+pub fn message_row_linked_with_kit(
+    fixtures: &Arc<Fixtures>,
+    channel: Option<&ChannelId>,
+    message: &Message,
+    handler: Option<&actions::ActionHandler>,
+    links: Option<&LinkHandler>,
+    grouped: Option<SharedString>,
+    hooks: BlockKitHooks<'_>,
+    cx: &App,
+) -> Div {
     message_row_for_surface(
         RowSurfaceSpec {
             fixtures,
             channel,
             message,
             cached: None,
-            kit: None,
+            kit: hooks.kit,
             handler,
             links,
-            on_suggest: None,
-            on_workflow_details: None,
-            on_call_refresh: None,
+            on_suggest: hooks.on_suggest,
+            on_workflow_details: hooks.on_workflow_details,
+            on_call_refresh: hooks.on_call_refresh,
             grouped,
             surface: crate::files::ImageSurface::Channel,
         },
@@ -752,18 +841,43 @@ pub fn message_row_in_thread(
     grouped: Option<SharedString>,
     cx: &App,
 ) -> Div {
+    message_row_in_thread_with_kit(
+        fixtures,
+        channel,
+        message,
+        handler,
+        links,
+        grouped,
+        BlockKitHooks::default(),
+        cx,
+    )
+}
+
+/// [`message_row_in_thread`] with optional interactive [`BlockKitState`] and Block Kit callbacks
+/// (`on_suggest`, `on_workflow_details`, `on_call_refresh`).
+#[allow(clippy::too_many_arguments)]
+pub fn message_row_in_thread_with_kit(
+    fixtures: &Arc<Fixtures>,
+    channel: Option<&ChannelId>,
+    message: &Message,
+    handler: Option<&actions::ActionHandler>,
+    links: Option<&LinkHandler>,
+    grouped: Option<SharedString>,
+    hooks: BlockKitHooks<'_>,
+    cx: &App,
+) -> Div {
     message_row_for_surface(
         RowSurfaceSpec {
             fixtures,
             channel,
             message,
             cached: None,
-            kit: None,
+            kit: hooks.kit,
             handler,
             links,
-            on_suggest: None,
-            on_workflow_details: None,
-            on_call_refresh: None,
+            on_suggest: hooks.on_suggest,
+            on_workflow_details: hooks.on_workflow_details,
+            on_call_refresh: hooks.on_call_refresh,
             grouped,
             surface: crate::files::ImageSurface::Thread,
         },
@@ -771,8 +885,11 @@ pub fn message_row_in_thread(
     )
 }
 
+/// Cached variant of [`message_row_linked_with_kit`] for virtualized message surfaces, with
+/// optional interactive [`BlockKitState`] and Block Kit callbacks (`on_suggest`,
+/// `on_workflow_details`, `on_call_refresh`).
 #[allow(clippy::too_many_arguments)]
-pub fn message_row_linked_cached(
+pub fn message_row_linked_cached_with_kit(
     fixtures: &Arc<Fixtures>,
     channel: Option<&ChannelId>,
     message: &Rc<Message>,
@@ -780,6 +897,7 @@ pub fn message_row_linked_cached(
     handler: Option<&actions::ActionHandler>,
     links: Option<&LinkHandler>,
     grouped: Option<SharedString>,
+    hooks: BlockKitHooks<'_>,
     cx: &App,
 ) -> Div {
     message_row_for_surface(
@@ -788,12 +906,12 @@ pub fn message_row_linked_cached(
             channel,
             message,
             cached: Some((message, bodies)),
-            kit: None,
+            kit: hooks.kit,
             handler,
             links,
-            on_suggest: None,
-            on_workflow_details: None,
-            on_call_refresh: None,
+            on_suggest: hooks.on_suggest,
+            on_workflow_details: hooks.on_workflow_details,
+            on_call_refresh: hooks.on_call_refresh,
             grouped,
             surface: crate::files::ImageSurface::Channel,
         },

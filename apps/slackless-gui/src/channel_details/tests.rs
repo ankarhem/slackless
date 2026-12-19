@@ -251,7 +251,7 @@ fn channel_details_clears_local_overrides_resets_vanished_filter_and_guards_info
         *slot.borrow_mut() = Some(entity.clone());
         gpui_kit::component::Root::new(entity, window, cx)
     });
-    let details = mounted.borrow_mut().take().unwrap();
+    let details = mounted.borrow_mut().take().expect("ChannelDetails");
 
     details.update(vcx, |d, cx| {
         d.open(
@@ -322,17 +322,14 @@ fn channel_details_clears_local_overrides_resets_vanished_filter_and_guards_info
     vcx.update(|window, cx| {
         let _ = window.draw(cx);
         assert!(
-            details
-                .read(cx)
-                .editing
-                .as_ref()
-                .is_some_and(|e| e.field == EditField::Name),
-            "clicking Edit on Channel name must open inline Name editor"
+            details.read(cx).editing.as_ref().is_some_and(
+                |e| e.field == EditField::Name && matches!(e.draft, EditDraft::SingleLine(_))
+            ),
+            "clicking Edit on Channel name must open single-line InputState Name editor"
         );
         details.update(cx, |d, cx| {
             if let Some(ed) = &d.editing {
-                ed.draft
-                    .update(cx, |s, cx| s.set_value("connect-v2", window, cx));
+                ed.draft.set_value("connect-v2", window, cx);
             }
             d.save_edit(cx);
         });
@@ -358,14 +355,14 @@ fn channel_details_clears_local_overrides_resets_vanished_filter_and_guards_info
             d.tab = DetailsTab::About;
             d.edit(EditField::Topic, window, cx);
             if let Some(ed) = &d.editing {
-                ed.draft
-                    .update(cx, |s, cx| s.set_value("Q4 launch", window, cx));
+                assert!(matches!(ed.draft, EditDraft::MultiLine(_)));
+                ed.draft.set_value("Q4 launch", window, cx);
             }
             d.save_edit(cx);
             d.edit(EditField::Description, window, cx);
             if let Some(ed) = &d.editing {
-                ed.draft
-                    .update(cx, |s, cx| s.set_value("Cross-org rollout", window, cx));
+                assert!(matches!(ed.draft, EditDraft::MultiLine(_)));
+                ed.draft.set_value("Cross-org rollout", window, cx);
             }
             d.save_edit(cx);
         });
@@ -418,7 +415,10 @@ fn channel_details_clears_local_overrides_resets_vanished_filter_and_guards_info
         vcx.debug_bounds("details-member-filter").is_some(),
         "external connect channel must render member org filter dropdown"
     );
-    let filter_pt = vcx.debug_bounds("details-member-filter").unwrap().center();
+    let filter_pt = vcx
+        .debug_bounds("details-member-filter")
+        .expect("details-member-filter")
+        .center();
     vcx.simulate_click(filter_pt, gpui::Modifiers::default());
     vcx.run_until_parked();
     vcx.simulate_keystrokes("escape");

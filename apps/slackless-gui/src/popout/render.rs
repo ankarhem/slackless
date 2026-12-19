@@ -11,19 +11,19 @@ use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    Anchor, App, Context, Edges, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
-    anchored, deferred, div, px,
+    Anchor, AnyElement, App, Context, Edges, FontWeight, InteractiveElement as _, IntoElement,
+    MouseButton, ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Window, anchored, deferred, div, list, px,
 };
-use slackless_core::types::{ChannelId, Message};
+use slackless_core::types::ChannelId;
 use slackless_core::{CollabCommand, WorkspaceCommand};
 
 use crate::actions::{self, ActionHandler, ActionSet, MenuOrigin};
 use crate::messages::{
-    LinkHandler, message_row_in_thread_cached, message_row_linked_cached, reply_bar, same_group,
+    LinkHandler, message_row_in_thread_cached, message_row_linked_cached_with_kit, reply_bar,
 };
 
-use super::{JumpHandler, PopoutKind, PopoutWindow};
+use super::{JumpHandler, PopoutKind, PopoutRow, PopoutWindow};
 
 impl PopoutWindow {
     pub(super) fn render_overlays(
@@ -154,87 +154,125 @@ impl PopoutWindow {
     }
 
     pub(super) fn render_messages_body(
-        &self,
-        channel: ChannelId,
-        on_jump: JumpHandler,
-        is_conversation: bool,
-        links: &LinkHandler,
+        &mut self,
+        links: LinkHandler,
         cx: &mut Context<Self>,
     ) -> gpui_kit::gpui::Stateful<gpui_kit::gpui::Div> {
+        let prefs = crate::preferences::display_prefs(cx);
+        self.ensure_rows_synced(prefs.show_deleted_messages);
+        self.quick_reactions = Rc::new(crate::preferences::active_quick_reactions(
+            &self.fixtures.quick_reactions,
+            cx,
+        ));
+        self.active_links = Some(links);
+        v_flex()
+            .id("popout-messages")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .on_scroll(|_, _, _| crate::perf::record_scroll_activity())
+            .child(
+                list(
+                    self.list_state.clone(),
+                    cx.processor(|this, ix, window, cx| this.render_message_row(ix, window, cx)),
+                )
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .py_3(),
+            )
+    }
+
+    fn render_message_row(
+        &mut self,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(row) = self.rows.get(ix).cloned() else {
+            return div().into_any_element();
+        };
+        let (channel, on_jump, is_conversation) = match &self.kind {
+            PopoutKind::Conversation { channel, on_jump } => {
+                (channel.clone(), on_jump.clone(), true)
+            }
+            PopoutKind::Thread {
+                channel, on_jump, ..
+            } => (channel.clone(), on_jump.clone(), false),
+            _ => return div().into_any_element(),
+        };
         let theme = cx.theme();
-        let (bg, hover_bg, saved_bg) = (
+        let (bg, ring, hover_bg, saved_bg, muted) = (
             theme.background,
+            theme.ring,
             theme.secondary.opacity(0.5),
             theme.warning.opacity(0.08),
+            theme.muted_foreground,
         );
-        let view = cx.entity();
         let prefs = crate::preferences::display_prefs(cx);
-        let mut rows: Vec<gpui_kit::gpui::AnyElement> = Vec::with_capacity(self.messages.len());
-        let mut prev_msg: Option<&Message> = None;
-        let editing = self
-            .editing
-            .as_ref()
-            .map(|(_, ts, input, _)| (ts.clone(), input.clone()));
-        for (ix, msg) in self.messages.iter().enumerate() {
-            let deleted_ghost = crate::messages::is_deleted_ghost(msg);
-            if deleted_ghost && !prefs.show_deleted_messages && msg.reply_count.unwrap_or(0) == 0 {
-                continue;
-            }
-            if let Some((edit_ts, edit_input)) = &editing
-                && *edit_ts == msg.ts
-            {
-                let edit_row = v_flex()
-                    .id(SharedString::from(format!("popout-edit-{ix}")))
-                    .mx_4()
-                    .my_1()
-                    .p_2p5()
-                    .gap_2()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(cx.theme().ring)
-                    .bg(bg)
-                    .child(Textarea::new(edit_input).appearance(false).bordered(false))
+        let view = cx.entity();
+
+        match row {
+            PopoutRow::Edit { index, ts } => {
+                let Some(edit_input) = self
+                    .editing
+                    .as_ref()
+                    .filter(|(_, edit_ts, _, _)| *edit_ts == ts)
+                    .map(|(_, _, input, _)| input.clone())
+                else {
+                    return div().into_any_element();
+                };
+                div()
+                    .pb_1()
                     .child(
-                        h_flex()
+                        v_flex()
+                            .id(SharedString::from(format!("popout-edit-{index}")))
+                            .mx_4()
+                            .my_1()
+                            .p_2p5()
                             .gap_2()
-                            .justify_end()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(ring)
+                            .bg(bg)
+                            .child(Textarea::new(&edit_input).appearance(false).bordered(false))
                             .child(
-                                Button::new("popout-edit-cancel")
-                                    .debug_selector(|| "popout-edit-cancel".to_owned())
-                                    .outline()
-                                    .with_size(Size::XSmall)
-                                    .label("Cancel")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.editing = None;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("popout-edit-save")
-                                    .debug_selector(|| "popout-edit-save".to_owned())
-                                    .primary()
-                                    .with_size(Size::XSmall)
-                                    .label("Save Changes")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.save_edit(cx);
-                                    })),
+                                h_flex()
+                                    .gap_2()
+                                    .justify_end()
+                                    .child(
+                                        Button::new("popout-edit-cancel")
+                                            .debug_selector(|| "popout-edit-cancel".to_owned())
+                                            .outline()
+                                            .with_size(Size::XSmall)
+                                            .label("Cancel")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.cancel_edit(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("popout-edit-save")
+                                            .debug_selector(|| "popout-edit-save".to_owned())
+                                            .primary()
+                                            .with_size(Size::XSmall)
+                                            .label("Save Changes")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.save_edit(cx);
+                                            })),
+                                    ),
                             ),
-                    );
-                rows.push(edit_row.into_any_element());
-                prev_msg = None;
-                continue;
+                    )
+                    .into_any_element()
             }
-            let deleted_expanded = !deleted_ghost
-                || (prefs.show_deleted_messages ^ self.toggled_deleted.contains(&msg.ts));
-            let deleted_toggle = deleted_ghost.then(|| {
+            PopoutRow::DeletedCollapsed { index, ts } => {
+                let Some(msg) = self.messages.get(index).filter(|m| m.ts == ts) else {
+                    return div().into_any_element();
+                };
                 let popout = view.downgrade();
                 let toggle_ts = msg.ts.clone();
-                Rc::new(move |_: &mut Window, cx: &mut App| {
+                let on_toggle = Rc::new(move |_: &mut Window, cx: &mut App| {
                     let _ = popout.update(cx, |win, cx| win.toggle_deleted(&toggle_ts, cx));
-                })
-            });
-            if let Some(on_toggle) = deleted_toggle.clone().filter(|_| !deleted_expanded) {
-                let ts = msg.ts.clone();
+                });
                 let author = crate::messages::author_name_with(
                     msg,
                     &self.fixtures,
@@ -242,82 +280,102 @@ impl PopoutWindow {
                 );
                 let stamp = crate::messages::format_clock_with(&msg.ts, prefs.clock_24h);
                 let gutter = if prefs.compact { 28. } else { 36. };
-                let collapsed = crate::messages::deleted_row(
-                    crate::messages::DeletedRow {
-                        key: format!("popout-deleted-collapsed-{}", msg.ts.as_str()),
-                        author,
-                        stamp,
-                        gutter,
-                        on_toggle,
-                    },
-                    cx,
-                )
-                .px_4()
-                .debug_selector(move || format!("popout-deleted-collapsed-{}", ts.as_str()));
-                rows.push(collapsed.into_any_element());
-                prev_msg = None;
-                continue;
+                let sel_ts = msg.ts.clone();
+                div()
+                    .pb_1()
+                    .child(
+                        crate::messages::deleted_row(
+                            crate::messages::DeletedRow {
+                                key: format!("popout-deleted-collapsed-{}", msg.ts.as_str()),
+                                author,
+                                stamp,
+                                gutter,
+                                on_toggle,
+                            },
+                            cx,
+                        )
+                        .px_4()
+                        .debug_selector(move || {
+                            format!("popout-deleted-collapsed-{}", sel_ts.as_str())
+                        }),
+                    )
+                    .into_any_element()
             }
-            let msg_group = SharedString::from(format!("popout-msg-{ix}"));
-            let key = format!("popout-row-{}", msg.ts.as_str());
-            let grouped = prev_msg
-                .filter(|prev| same_group(prev, msg))
-                .map(|_| msg_group.clone());
-            let is_saved = self.saved.contains(&msg.ts);
-            let view_for_action = view.clone();
-            let ch_for_action = channel.clone();
-            let msg_for_action = msg.clone();
-            let handler: ActionHandler = Rc::new(move |action, window, cx| {
-                let ch = ch_for_action.clone();
-                let m = msg_for_action.clone();
-                view_for_action.update(cx, |this, cx| {
-                    this.handle_message_action(ch, m, action, window, cx);
+            PopoutRow::Message {
+                index,
+                ts,
+                grouped,
+                deleted_expanded,
+            } => {
+                let Some(msg) = self.messages.get(index).filter(|m| m.ts == ts) else {
+                    return div().into_any_element();
+                };
+                let msg_group = SharedString::from(format!("popout-msg-{index}"));
+                let key = format!("popout-row-{}", msg.ts.as_str());
+                let grouped_arg = grouped.then(|| msg_group.clone());
+                let is_saved = self.saved.contains(&msg.ts);
+                let view_for_action = view.clone();
+                let ch_for_action = channel.clone();
+                let msg_for_action = msg.clone();
+                let handler: ActionHandler = Rc::new(move |action, window, cx| {
+                    let ch = ch_for_action.clone();
+                    let m = msg_for_action.clone();
+                    view_for_action.update(cx, |this, cx| {
+                        this.handle_message_action(ch, m, action, window, cx);
+                    });
                 });
-            });
-            let set = ActionSet {
-                own: msg.user.as_ref() == Some(&self.fixtures.self_user),
-                reply: is_conversation,
-                saved: is_saved,
-                pinned: msg.pinned_to.contains(&channel),
-                in_thread: !is_conversation
-                    && matches!(&self.kind, PopoutKind::Thread { thread_ts, .. } if msg.ts != *thread_ts),
-            };
-            let rc_msg = self.cached_message_rc(msg);
-            let row_body = if is_conversation {
-                message_row_linked_cached(
-                    &self.fixtures,
-                    Some(&channel),
-                    &rc_msg,
-                    &self.body_cache,
-                    Some(&handler),
-                    Some(links),
-                    grouped,
-                    cx,
-                )
-            } else {
-                message_row_in_thread_cached(
-                    &self.fixtures,
-                    Some(&channel),
-                    &rc_msg,
-                    &self.body_cache,
-                    None,
-                    Some(&handler),
-                    Some(links),
-                    None,
-                    None,
-                    None,
-                    grouped,
-                    cx,
-                )
-            };
-            let row_body = match deleted_toggle {
-                Some(on_toggle) => {
+                let set = ActionSet {
+                    own: msg.user.as_ref() == Some(&self.fixtures.self_user),
+                    reply: is_conversation,
+                    saved: is_saved,
+                    pinned: msg.pinned_to.contains(&channel),
+                    in_thread: !is_conversation
+                        && matches!(&self.kind, PopoutKind::Thread { thread_ts, .. } if msg.ts != *thread_ts),
+                };
+                if crate::blockkit::needs_prepare_inputs(msg) {
+                    crate::blockkit::prepare_inputs(&self.kit, msg, window, cx);
+                }
+                let rc_msg = self.cached_message_rc(msg);
+                let hooks = self.block_kit_hooks();
+                let row_body = if is_conversation {
+                    message_row_linked_cached_with_kit(
+                        &self.fixtures,
+                        Some(&channel),
+                        &rc_msg,
+                        &self.body_cache,
+                        Some(&handler),
+                        self.active_links.as_ref(),
+                        grouped_arg,
+                        hooks,
+                        cx,
+                    )
+                } else {
+                    message_row_in_thread_cached(
+                        &self.fixtures,
+                        Some(&channel),
+                        &rc_msg,
+                        &self.body_cache,
+                        hooks.kit,
+                        Some(&handler),
+                        self.active_links.as_ref(),
+                        hooks.on_suggest,
+                        hooks.on_workflow_details,
+                        hooks.on_call_refresh,
+                        grouped_arg,
+                        cx,
+                    )
+                };
+                let row_body = if deleted_expanded {
+                    let popout = view.downgrade();
+                    let toggle_ts = msg.ts.clone();
+                    let on_toggle = Rc::new(move |_: &mut Window, cx: &mut App| {
+                        let _ = popout.update(cx, |win, cx| win.toggle_deleted(&toggle_ts, cx));
+                    });
                     let text_inset = if prefs.compact { 36. } else { 48. };
-                    let muted = cx.theme().muted_foreground;
-                    let ts = msg.ts.clone();
+                    let sel_ts = msg.ts.clone();
                     v_flex()
                         .min_w_0()
-                        .debug_selector(move || format!("popout-deleted-{}", ts.as_str()))
+                        .debug_selector(move || format!("popout-deleted-{}", sel_ts.as_str()))
                         .child(div().opacity(0.65).child(row_body))
                         .child(
                             h_flex()
@@ -334,85 +392,74 @@ impl PopoutWindow {
                                     cx,
                                 )),
                         )
-                }
-                None => row_body,
-            };
-            let reply_bar_el = if is_conversation {
-                let jump = on_jump.clone();
-                let ch = channel.clone();
-                let ts = msg.ts.clone();
-                reply_bar(
-                    &self.fixtures,
-                    msg,
-                    ("popout-thread-chip", ix),
-                    msg_group.clone(),
-                    move |_, cx| jump(ch.clone(), Some(ts.clone()), true, cx),
-                    cx,
-                )
-                .map(|bar| div().pl(px(48.)).child(bar))
-            } else {
-                None
-            };
-            let quick =
-                crate::preferences::active_quick_reactions(&self.fixtures.quick_reactions, cx);
-            let hover_fixtures = self.fixtures.clone();
-            let menu_handler = handler.clone();
-            let row_key = key.clone();
-            let keep_inside = ix == 0;
-            let item = actions::HoverOverlay::new(SharedString::from(key), move |hover, _, cx| {
-                let revealed = hover.revealed(cx);
-                v_flex()
-                    .id(SharedString::from(row_key.clone()))
-                    .group(msg_group)
-                    .relative()
-                    .px_4()
-                    .py_0p5()
-                    .when(is_saved, |row| {
-                        row.bg(saved_bg).child(actions::saved_banner(cx))
-                    })
-                    .when(!is_saved && revealed, |row| row.bg(hover_bg))
-                    .child(row_body)
-                    .children(reply_bar_el)
-                    .when(revealed, |row| {
-                        row.child(
-                            actions::hover_toolbar(
-                                &row_key,
-                                &quick,
-                                &hover_fixtures,
-                                set,
-                                &handler,
-                                &hover,
-                                cx,
-                            )
-                            .when(keep_inside, |bar| bar.top(px(3.))),
-                        )
-                    })
-                    .on_hover(hover.host_on_hover())
-                    .context_menu(move |menu, window, cx| {
-                        actions::actions_menu(
-                            menu,
-                            set,
-                            &menu_handler,
-                            MenuOrigin::Context,
-                            window,
-                            cx,
-                        )
-                    })
-                    .into_any_element()
-            });
-            rows.push(item.into_any_element());
-            prev_msg = Some(msg);
+                } else {
+                    row_body
+                };
+                let reply_bar_el = if is_conversation {
+                    let ch = channel.clone();
+                    let msg_ts = msg.ts.clone();
+                    reply_bar(
+                        &self.fixtures,
+                        msg,
+                        ("popout-thread-chip", index),
+                        msg_group.clone(),
+                        move |_, cx| on_jump(ch.clone(), Some(msg_ts.clone()), true, cx),
+                        cx,
+                    )
+                    .map(|bar| div().pl(px(48.)).child(bar))
+                } else {
+                    None
+                };
+                let quick = Rc::clone(&self.quick_reactions);
+                let hover_fixtures = self.fixtures.clone();
+                let menu_handler = handler.clone();
+                let row_key = key.clone();
+                let keep_inside = ix == 0;
+                let item =
+                    actions::HoverOverlay::new(SharedString::from(key), move |hover, _, cx| {
+                        let revealed = hover.revealed(cx);
+                        v_flex()
+                            .id(SharedString::from(row_key.clone()))
+                            .group(msg_group)
+                            .relative()
+                            .px_4()
+                            .py_0p5()
+                            .when(is_saved, |row| {
+                                row.bg(saved_bg).child(actions::saved_banner(cx))
+                            })
+                            .when(!is_saved && revealed, |row| row.bg(hover_bg))
+                            .child(row_body)
+                            .children(reply_bar_el)
+                            .when(revealed, |row| {
+                                row.child(
+                                    actions::hover_toolbar(
+                                        &row_key,
+                                        quick.as_slice(),
+                                        &hover_fixtures,
+                                        set,
+                                        &handler,
+                                        &hover,
+                                        cx,
+                                    )
+                                    .when(keep_inside, |bar| bar.top(px(3.))),
+                                )
+                            })
+                            .on_hover(hover.host_on_hover())
+                            .context_menu(move |menu, window, cx| {
+                                actions::actions_menu(
+                                    menu,
+                                    set,
+                                    &menu_handler,
+                                    MenuOrigin::Context,
+                                    window,
+                                    cx,
+                                )
+                            })
+                            .into_any_element()
+                    });
+                div().pb_1().child(item).into_any_element()
+            }
         }
-        v_flex()
-            .id("popout-messages")
-            .flex_1()
-            .min_h_0()
-            .py_3()
-            .gap_1()
-            .overflow_y_scroll()
-            .on_scroll(|_, _, _| crate::perf::record_scroll_activity())
-            .track_scroll(&self.scroll)
-            .children(rows)
     }
 
     pub(super) fn render_activity_body(

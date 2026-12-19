@@ -72,6 +72,15 @@ pub struct SectionPrefs {
     pub collapsed: Option<HashSet<String>>,
 }
 
+/// Bounded synchronous read of a channel's newest stored messages alongside its persisted
+/// contiguous floor state and whether older contiguous rows exist in SQLite before the slice.
+#[derive(Clone, Debug)]
+pub struct HistorySlice {
+    pub messages: Vec<Message>,
+    pub floor: HistoryFloorState,
+    pub has_older: bool,
+}
+
 /// Newest messages of a conversation the message list loads on scroll-back / live refresh
 /// (older pages load seamlessly on scroll-up via `prepend_history`).
 const HISTORY_LIMIT: usize = 200;
@@ -739,6 +748,7 @@ impl CoreBridge {
     /// frame-0 seeding (bounded to `INITIAL_HISTORY_LIMIT` so cold launch stays sub-millisecond).
     /// Locally preserved deleted messages are always included (tagged with [`DELETED_EXTRA_KEY`])
     /// so the UI can render either a minimal clickable row or the expanded message.
+    #[cfg(test)]
     pub fn history_sync(&self, channel: &ChannelId) -> Vec<Message> {
         self.history_sync_with_floor(channel).0
     }
@@ -749,29 +759,51 @@ impl CoreBridge {
         &self,
         channel: &ChannelId,
     ) -> (Vec<Message>, Option<HistoryFloorState>) {
-        let Some(session) = self.session.as_ref() else {
-            return (Vec::new(), None);
-        };
-        let Some(store) = self.read_store().and_then(|s| s.lock().ok()) else {
-            return (Vec::new(), None);
-        };
-        let state = store
+        match self.history_sync_tail(channel, INITIAL_HISTORY_LIMIT) {
+            Some(slice) => (slice.messages, Some(slice.floor)),
+            None => (Vec::new(), None),
+        }
+    }
+
+    /// Synchronous bounded read of `channel`'s newest `limit` stored messages (oldest-first)
+    /// alongside its persisted contiguous floor state and whether older contiguous rows exist in
+    /// SQLite before the returned tail.
+    ///
+    /// Used on cold channel switches with a viewport-sized `limit` (e.g. 20) to eliminate
+    /// UI-thread JSON-deserialization stalls while async [`Self::history_with_floor`] fills the
+    /// full `HISTORY_LIMIT` window off the UI thread.
+    pub fn history_sync_tail(&self, channel: &ChannelId, limit: usize) -> Option<HistorySlice> {
+        let session = self.session.as_ref()?;
+        let store = self.read_store()?.lock().ok()?;
+        let floor = store
             .history_floor_state(&session.team_id, channel)
             .ok()
-            .flatten();
-        if state.is_none() {
-            return (Vec::new(), None);
+            .flatten()?;
+        if limit == 0 {
+            let has_older = store
+                .contiguous_channel_history(&session.team_id, channel, None, 1)
+                .is_ok_and(|rows| !rows.is_empty());
+            return Some(HistorySlice {
+                messages: Vec::new(),
+                floor,
+                has_older,
+            });
         }
-        let rows = match store.contiguous_channel_history(
-            &session.team_id,
-            channel,
-            None,
-            INITIAL_HISTORY_LIMIT,
-        ) {
-            Ok(rows) => rows.into_iter().map(row_to_message).collect(),
-            Err(_) => Vec::new(),
-        };
-        (rows, state)
+        let probe = limit.saturating_add(1);
+        let mut rows = store
+            .contiguous_channel_history(&session.team_id, channel, None, probe)
+            .unwrap_or_default();
+        let has_older = rows.len() > limit;
+        if has_older {
+            let drop_n = rows.len() - limit;
+            rows.drain(..drop_n);
+        }
+        let messages = rows.into_iter().map(row_to_message).collect();
+        Some(HistorySlice {
+            messages,
+            floor,
+            has_older,
+        })
     }
 
     /// Synchronous read of all persisted V13 outbox items for this workspace (FIFO order).
@@ -1920,5 +1952,65 @@ mod tests {
                 .read_local_raw_async(crate::later::LATER_TODOS_LOCAL_KEY)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn history_sync_tail_caps_rows_and_tracks_has_older_in_oldest_first_order() {
+        let bridge = memory_bridge();
+        let team = bridge.team_id().expect("team id").clone();
+        let ch = ChannelId::from("C0COLD");
+        {
+            let mut store = bridge.store().expect("store").lock().expect("store lock");
+            for i in 1..=35u32 {
+                let msg = Message {
+                    ts: Ts::from(format!("1700000{i:03}.000100")),
+                    text: format!("msg {i}"),
+                    ..Default::default()
+                };
+                store.upsert_message(&team, &ch, &msg).expect("upsert");
+            }
+        }
+
+        // Bounded cold-switch tail: returns the newest 20 in oldest-first order with has_older=true.
+        let tail = bridge.history_sync_tail(&ch, 20).expect("cold tail slice");
+        assert_eq!(tail.messages.len(), 20);
+        assert!(tail.has_older);
+        assert_eq!(tail.floor.floor, Ts::from("1700000001.000100"));
+        assert_eq!(tail.messages[0].ts, Ts::from("1700000016.000100"));
+        assert_eq!(tail.messages[19].ts, Ts::from("1700000035.000100"));
+        assert!(
+            tail.messages.windows(2).all(|pair| pair[0].ts < pair[1].ts),
+            "history_sync_tail must preserve oldest-first ordering"
+        );
+
+        // Exact boundary (limit == total): has_older must be false.
+        let exact = bridge.history_sync_tail(&ch, 35).expect("exact tail slice");
+        assert_eq!(exact.messages.len(), 35);
+        assert!(!exact.has_older);
+        assert_eq!(exact.messages[0].ts, Ts::from("1700000001.000100"));
+        assert_eq!(exact.messages[34].ts, Ts::from("1700000035.000100"));
+
+        // Limit above total: returns all rows with has_older=false.
+        let full = bridge.history_sync_tail(&ch, 80).expect("full tail slice");
+        assert_eq!(full.messages.len(), 35);
+        assert!(!full.has_older);
+
+        // Zero limit probes has_older without returning messages.
+        let zero = bridge
+            .history_sync_tail(&ch, 0)
+            .expect("zero-limit tail slice");
+        assert!(zero.messages.is_empty());
+        assert!(zero.has_older);
+
+        // `history_sync` delegates to `INITIAL_HISTORY_LIMIT` (80) and returns all 35 rows.
+        assert_eq!(bridge.history_sync(&ch).len(), 35);
+
+        // Unseeded channel (no floor) and offline bridge both return None.
+        assert!(
+            bridge
+                .history_sync_tail(&ChannelId::from("C0EMPTY"), 20)
+                .is_none()
+        );
+        assert!(CoreBridge::offline().history_sync_tail(&ch, 20).is_none());
     }
 }

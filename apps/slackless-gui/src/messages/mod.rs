@@ -66,10 +66,13 @@ pub(crate) use render::{
 use rows::transcript_row;
 #[cfg(test)]
 pub(crate) use rows::{AuthorBadge, app_badge_label, classify_author_badge};
-pub(crate) use rows::{author_name_with, editing_avatar, reply_bar, same_group};
 pub use rows::{
-    message_row, message_row_in_thread, message_row_in_thread_cached, message_row_linked,
-    message_row_linked_cached,
+    BlockKitHooks, MessageBlockSuggestions, MessageSuggestHandler, message_row,
+    message_row_in_thread, message_row_in_thread_cached, message_row_in_thread_with_kit,
+    message_row_linked_cached_with_kit, message_row_linked_with_kit,
+};
+pub(crate) use rows::{
+    author_name_with, editing_avatar, message_suggest_handler, reply_bar, same_group,
 };
 pub(crate) use selectable::{SelectionPaneId, with_selection_pane};
 pub use shell::Jump;

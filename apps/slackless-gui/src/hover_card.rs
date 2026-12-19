@@ -155,25 +155,50 @@ pub(crate) struct LinkLifecycle {
     pub grace: Option<Task<()>>,
 }
 
+/// Member hover card width in logical pixels.
+const CARD_WIDTH: f32 = 340.;
+/// Viewport margin used when clamping / right-aligning hover card anchors.
+const VIEWPORT_MARGIN: f32 = 8.;
+
 /// Where the card anchors for a trigger: above one in the lower half of the viewport (the
 /// card's bottom edge at the trigger), below one in the upper half, with Slack's small gap.
+/// Flips to right-alignment when anchoring at `trigger.origin.x` would overflow the viewport's
+/// right edge (e.g. mentions inside the right-hand thread pane).
 pub(crate) fn anchor_for(
     trigger: &Bounds<Pixels>,
     viewport: Size<Pixels>,
 ) -> (Anchor, Point<Pixels>) {
     /// The gap between trigger and card.
     const GAP: f32 = 4.;
+    let margin = px(VIEWPORT_MARGIN);
+    let max_y = (viewport.height - margin).max(margin);
     let middle = trigger.origin.y + trigger.size.height / 2.;
-    if middle > viewport.height / 2. {
-        (
-            Anchor::BottomLeft,
-            point(trigger.origin.x, trigger.origin.y - px(GAP)),
-        )
+    let open_above = middle > viewport.height / 2.;
+    let y = if open_above {
+        (trigger.origin.y - px(GAP)).clamp(margin, max_y)
     } else {
-        (
-            Anchor::TopLeft,
-            point(trigger.origin.x, trigger.bottom() + px(GAP)),
-        )
+        (trigger.bottom() + px(GAP)).clamp(margin, max_y)
+    };
+    let right_overflow = trigger.origin.x + px(CARD_WIDTH + VIEWPORT_MARGIN) > viewport.width;
+    let fits_right_aligned = trigger.right() >= px(CARD_WIDTH + VIEWPORT_MARGIN);
+    if right_overflow && fits_right_aligned {
+        let max_x = (viewport.width - margin).max(margin);
+        let x = trigger.right().clamp(margin, max_x);
+        let anchor = if open_above {
+            Anchor::BottomRight
+        } else {
+            Anchor::TopRight
+        };
+        (anchor, point(x, y))
+    } else {
+        let max_x = (viewport.width - px(CARD_WIDTH + VIEWPORT_MARGIN)).max(margin);
+        let x = trigger.origin.x.min(max_x).max(margin);
+        let anchor = if open_above {
+            Anchor::BottomLeft
+        } else {
+            Anchor::TopLeft
+        };
+        (anchor, point(x, y))
     }
 }
 
@@ -181,17 +206,22 @@ pub(crate) fn anchor_for(
 /// Slack desktop), flipping below only when too close to the top of the viewport.
 pub(crate) fn link_anchor_for(trigger: &Bounds<Pixels>) -> (Anchor, Point<Pixels>) {
     const GAP: f32 = 6.;
+    let margin = px(VIEWPORT_MARGIN);
+    let x = trigger.origin.x.max(margin);
     if trigger.origin.y > px(130.) {
-        (
-            Anchor::BottomLeft,
-            point(trigger.origin.x, trigger.origin.y - px(GAP)),
-        )
+        (Anchor::BottomLeft, point(x, trigger.origin.y - px(GAP)))
     } else {
         (
             Anchor::TopLeft,
-            point(trigger.origin.x, trigger.bottom() + px(GAP)),
+            point(x, (trigger.bottom() + px(GAP)).max(margin)),
         )
     }
+}
+
+/// Whether `url` is a valid, safe URL with an allowed protocol scheme (`https`, `http`, `mailto`,
+/// `slack`) and may be opened directly from the link hover card.
+pub(crate) fn is_safe_link_url(url: &str) -> bool {
+    crate::profile::safe_profile_url(url).is_some()
 }
 
 // ---------------------------------------------------------------------------
@@ -211,10 +241,16 @@ pub(crate) struct Profile {
     pub status: Option<Status>,
     /// `4:12 PM local time` on the user's clock, when their zone is known.
     pub local_time: Option<String>,
+    /// Optional relative offset (`"2 hours ahead"`, `"5h 30m ahead"`), when different from local.
+    pub local_time_relative: Option<String>,
     /// The signed-in user ("Set a status" instead of "Message").
     pub is_self: bool,
     /// Bot or app user (`F-COLLAB-495`).
     pub is_bot: bool,
+    /// Deactivated workspace account (`user.deleted`).
+    pub is_deleted: bool,
+    /// False while the user record has not yet resolved in `fixtures`.
+    pub is_resolved: bool,
     /// Another, undeleted member with a resolved record: the "Message" button.
     pub can_message: bool,
     /// True when the member belongs to an external Slack Connect organization (`F-COLLAB-800`).
@@ -231,15 +267,22 @@ pub(crate) type Status = DerivedStatus;
 /// (`status_expiration` respected, like the author line's emoji) and the workspace's presence map.
 pub(crate) fn derive(fixtures: &Fixtures, self_state: &SelfState, user_id: &UserId) -> Profile {
     let derived = derive_user_profile(fixtures, self_state, user_id, None);
+    let (local_time, local_time_relative) = match derived.local_time {
+        Some((time, rel)) => (Some(time), rel),
+        None => (None, None),
+    };
     Profile {
         name: derived.name,
         pronouns: derived.pronouns,
         title: derived.title,
         active: derived.active,
         status: derived.status,
-        local_time: derived.local_time.map(|(time, _)| time),
+        local_time,
+        local_time_relative,
         is_self: derived.is_self,
         is_bot: derived.is_bot,
+        is_deleted: derived.is_deleted,
+        is_resolved: derived.is_resolved,
         can_message: derived.can_message,
         is_external: derived.is_external,
         external_team: derived.external_team,
@@ -296,7 +339,9 @@ pub(crate) fn card(
         56.,
         popover,
     );
-    let presence = if profile.is_external {
+    let presence = if profile.is_deleted || profile.is_bot || !profile.is_resolved {
+        None
+    } else if profile.is_external {
         Some(
             div()
                 .flex_none()
@@ -414,6 +459,24 @@ pub(crate) fn card(
         .gap_0p5()
         .child(name_row)
         .children(external_badge)
+        .when(profile.is_deleted, |col| {
+            col.child(
+                div()
+                    .debug_selector(|| "member-hover-deactivated".to_owned())
+                    .text_xs()
+                    .text_color(muted)
+                    .child("Deactivated account"),
+            )
+        })
+        .when(!profile.is_resolved, |col| {
+            col.child(
+                div()
+                    .debug_selector(|| "member-hover-resolving".to_owned())
+                    .text_xs()
+                    .text_color(muted)
+                    .child("Loading profile\u{2026}"),
+            )
+        })
         .children(profile.title.map(|title| {
             div()
                 .min_w_0()
@@ -433,6 +496,8 @@ pub(crate) fn card(
                 .child("View full profile")
                 .on_click(move |_, window, cx| open_profile(window, cx)),
         );
+    let local_time_relative = profile.local_time_relative;
+    let is_self = profile.is_self;
     let details = (profile.status.is_some() || profile.local_time.is_some() || profile.is_external)
         .then(|| {
             v_flex()
@@ -447,36 +512,75 @@ pub(crate) fn card(
                 })
                 .children(profile.status.map(|status| {
                     let emoji = status.emoji.trim().trim_matches(':').trim();
-                    h_flex()
-                        .debug_selector(|| "member-hover-status-row".to_owned())
-                        .items_center()
-                        .gap_1p5()
-                        .when(!emoji.is_empty(), |row| {
-                            row.child(
+                    let status_meta = match (
+                        status.source.badge_label(),
+                        status
+                            .expiration
+                            .map(|ts| format!("Until {}", crate::messages::clock(ts, None))),
+                    ) {
+                        (Some(src), Some(exp)) => Some(format!("{src} \u{b7} {exp}")),
+                        (Some(src), None) => Some(src.to_owned()),
+                        (None, Some(exp)) => Some(exp),
+                        (None, None) => None,
+                    };
+                    v_flex()
+                        .gap_0p5()
+                        .child(
+                            h_flex()
+                                .debug_selector(|| "member-hover-status-row".to_owned())
+                                .items_center()
+                                .gap_1p5()
+                                .when(!emoji.is_empty(), |row| {
+                                    let glyph = if is_self {
+                                        crate::status::resolve_status_emoji(emoji, fixtures)
+                                            .element(px(20.))
+                                    } else {
+                                        crate::emoji::emoji_element(emoji, fixtures, px(20.))
+                                    };
+                                    row.child(
+                                        div()
+                                            .debug_selector(|| {
+                                                "member-hover-status-emoji".to_owned()
+                                            })
+                                            .flex_none()
+                                            .child(glyph),
+                                    )
+                                })
+                                .when(!status.text.is_empty(), |row| {
+                                    row.child(
+                                        div()
+                                            .debug_selector(|| {
+                                                "member-hover-status-text".to_owned()
+                                            })
+                                            .min_w_0()
+                                            .flex_1()
+                                            .truncate()
+                                            .text_size(px(13.))
+                                            .child(status.text),
+                                    )
+                                }),
+                        )
+                        .when_some(status_meta, |col, meta| {
+                            col.child(
                                 div()
-                                    .debug_selector(|| "member-hover-status-emoji".to_owned())
-                                    .flex_none()
-                                    .child(crate::emoji::emoji_element(emoji, fixtures, px(20.))),
-                            )
-                        })
-                        .when(!status.text.is_empty(), |row| {
-                            row.child(
-                                div()
-                                    .debug_selector(|| "member-hover-status-text".to_owned())
-                                    .min_w_0()
-                                    .flex_1()
-                                    .truncate()
-                                    .text_size(px(13.))
-                                    .child(status.text),
+                                    .debug_selector(|| "member-hover-status-expiry".to_owned())
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(meta),
                             )
                         })
                 }))
                 .children(profile.local_time.map(|time| {
+                    let display = match local_time_relative {
+                        Some(rel) => format!("{time} \u{b7} {rel}"),
+                        None => time,
+                    };
                     h_flex()
+                        .debug_selector(|| "member-hover-local-time".to_owned())
                         .items_center()
                         .gap_1p5()
                         .child(Icon::new(IconName::Clock).text_color(muted).size(px(14.)))
-                        .child(div().text_size(px(13.)).child(time))
+                        .child(div().text_size(px(13.)).child(display))
                 }))
         });
     let action = if profile.is_self {
@@ -508,7 +612,7 @@ pub(crate) fn card(
     div()
         .id("member-hover-card")
         .block_mouse_except_scroll()
-        .w(px(340.))
+        .w(px(CARD_WIDTH))
         .rounded(px(8.))
         .border_1()
         .border_color(border)
@@ -551,13 +655,19 @@ fn wrappable_url(url: &str) -> String {
 /// buttons, and the full destination URL wrapped cleanly beneath.
 pub(crate) fn link_card(url: &SharedString, actions: &LinkCardActions, cx: &App) -> Stateful<Div> {
     let theme = cx.theme();
-    let (popover, border, fg) = (theme.popover, theme.border, theme.foreground);
+    let (popover, border, fg, muted) = (
+        theme.popover,
+        theme.border,
+        theme.foreground,
+        theme.muted_foreground,
+    );
     let (open, copy, hovered, dismiss) = (
         actions.open.clone(),
         actions.copy.clone(),
         actions.hovered.clone(),
         actions.dismiss.clone(),
     );
+    let open_allowed = is_safe_link_url(url.as_ref());
     let display_url = wrappable_url(url.as_ref());
     v_flex()
         .id("link-hover-card")
@@ -595,15 +705,30 @@ pub(crate) fn link_card(url: &SharedString, actions: &LinkCardActions, cx: &App)
                     h_flex()
                         .items_center()
                         .gap_1()
-                        .child(
-                            Button::new("link-hover-open")
-                                .debug_selector(|| "link-hover-open".to_owned())
-                                .ghost()
-                                .with_size(ButtonSize::XSmall)
-                                .icon(IconName::ExternalLink)
-                                .tooltip("Open link")
-                                .on_click(move |_, window, cx| open(window, cx)),
-                        )
+                        .when(open_allowed, |row| {
+                            row.child(
+                                Button::new("link-hover-open")
+                                    .debug_selector(|| "link-hover-open".to_owned())
+                                    .ghost()
+                                    .with_size(ButtonSize::XSmall)
+                                    .icon(IconName::ExternalLink)
+                                    .tooltip("Open link")
+                                    .on_click(move |_, window, cx| open(window, cx)),
+                            )
+                        })
+                        .when(!open_allowed, |row| {
+                            row.child(
+                                div()
+                                    .debug_selector(|| "link-hover-blocked".to_owned())
+                                    .px_1p5()
+                                    .py(px(1.))
+                                    .rounded_sm()
+                                    .bg(theme.secondary)
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child("Blocked scheme"),
+                            )
+                        })
                         .child(
                             Button::new("link-hover-copy")
                                 .debug_selector(|| "link-hover-copy".to_owned())
@@ -1315,5 +1440,206 @@ mod tests {
             );
         });
         crate::perf::reset_for_test();
+    }
+
+    #[test]
+    fn anchor_positioning_handles_right_edge_flip_and_negative_bounds_and_link_schemes() {
+        let viewport = size(px(1000.), px(800.));
+
+        // Near right edge (e.g. thread panel on right): flips to BottomRight / TopRight.
+        let right_low = Bounds::new(point(px(850.), px(700.)), size(px(80.), px(20.)));
+        let (anchor, pos) = anchor_for(&right_low, viewport);
+        assert_eq!(anchor, Anchor::BottomRight);
+        assert_eq!(pos, point(px(930.), px(696.)));
+
+        let right_high = Bounds::new(point(px(850.), px(100.)), size(px(80.), px(20.)));
+        let (anchor, pos) = anchor_for(&right_high, viewport);
+        assert_eq!(anchor, Anchor::TopRight);
+        assert_eq!(pos, point(px(930.), px(124.)));
+
+        // Partially scrolled off top-left edge clamps inside viewport margin.
+        let off_left = Bounds::new(point(px(-20.), px(-30.)), size(px(40.), px(20.)));
+        let (anchor, pos) = anchor_for(&off_left, viewport);
+        assert_eq!(anchor, Anchor::TopLeft);
+        assert_eq!(pos, point(px(8.), px(8.)));
+
+        // Narrow viewport where neither left-aligned nor right-aligned fits directly at trigger:
+        // clamps left edge so the 340px card never clips past the right viewport margin.
+        let narrow = size(px(500.), px(600.));
+        let mid_narrow = Bounds::new(point(px(200.), px(100.)), size(px(100.), px(20.)));
+        let (anchor, pos) = anchor_for(&mid_narrow, narrow);
+        assert_eq!(anchor, Anchor::TopLeft);
+        assert!(
+            pos.x + px(CARD_WIDTH + VIEWPORT_MARGIN) <= narrow.width,
+            "narrow viewport hover card must not clip past right edge: {pos:?}"
+        );
+        assert_eq!(pos.x, px(500. - CARD_WIDTH - VIEWPORT_MARGIN));
+
+        let link_off_left = Bounds::new(point(px(-15.), px(-20.)), size(px(50.), px(10.)));
+        let (anchor, pos) = link_anchor_for(&link_off_left);
+        assert_eq!(anchor, Anchor::TopLeft);
+        assert_eq!(pos, point(px(8.), px(8.)));
+
+        // Safe vs blocked URL schemes for link hover card.
+        for ok in [
+            "https://example.com/a",
+            "http://example.com/b",
+            "mailto:dev@example.com",
+            "slack://channel?id=C1",
+        ] {
+            assert!(is_safe_link_url(ok), "{ok} must be allowed");
+        }
+        for bad in [
+            "",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "smb://evil/share",
+            "data:text/html,hi",
+            "https ://example.com",
+            "https\t:javascript:alert(1)",
+            "https:",
+            "https://",
+            "https://example.com\r\nfoo",
+        ] {
+            assert!(!is_safe_link_url(bad), "{bad} must be blocked");
+        }
+    }
+
+    #[gpui_kit::gpui::test]
+    fn hover_card_renders_status_expiry_deactivated_resolving_and_blocks_unsafe_link_open(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{AppContext as _, Context, IntoElement, Render, Window};
+        use std::cell::RefCell;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let mut fixtures = crate::fixtures::load();
+        let active_exp = UserId::from("U0HC_EXP");
+        let deactivated = UserId::from("U0HC_DEL");
+        let unresolved = UserId::from("U0HC_MISSING");
+        let future = crate::messages::now_secs() + 3_600;
+        fixtures.users_mut().extend([
+            User {
+                id: active_exp.clone(),
+                name: "exp_user".into(),
+                real_name: Some("Expiry User".into()),
+                tz_offset: Some(19_800),
+                profile: UserProfile {
+                    status_emoji: Some(":calendar:".into()),
+                    status_text: Some("In a meeting".into()),
+                    status_expiration: Some(future),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            User {
+                id: deactivated.clone(),
+                name: "del_user".into(),
+                real_name: Some("Deleted User".into()),
+                deleted: true,
+                tz_offset: Some(3_600),
+                profile: UserProfile {
+                    status_emoji: Some(":coffee:".into()),
+                    status_text: Some("Stale".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ]);
+
+        struct ParityHost {
+            fixtures: Fixtures,
+            self_state: SelfState,
+            member: UserId,
+            url: SharedString,
+        }
+        impl Render for ParityHost {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let noop: CardAction = Rc::new(|_, _| {});
+                let member_actions = CardActions {
+                    open_profile: noop.clone(),
+                    message: noop.clone(),
+                    set_status: noop.clone(),
+                    hovered: Rc::new(|_, _, _| {}),
+                    dismiss: noop.clone(),
+                };
+                let link_actions = LinkCardActions {
+                    open: noop.clone(),
+                    copy: noop.clone(),
+                    hovered: Rc::new(|_, _, _| {}),
+                    dismiss: noop,
+                };
+                v_flex()
+                    .gap_2()
+                    .child(card(
+                        &self.fixtures,
+                        &self.self_state,
+                        &self.member,
+                        &member_actions,
+                        cx,
+                    ))
+                    .child(link_card(&self.url, &link_actions, cx))
+            }
+        }
+
+        let slot: Rc<RefCell<Option<Entity<ParityHost>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let initial_member = active_exp.clone();
+        let win = cx.open_window(size(px(500.), px(700.)), move |window, cx| {
+            let host = cx.new(|_| ParityHost {
+                fixtures,
+                self_state: SelfState::default(),
+                member: initial_member,
+                url: SharedString::from("javascript:alert(1)"),
+            });
+            *slot_in.borrow_mut() = Some(host.clone());
+            gpui_kit::base::Root::new(host, window, cx)
+        });
+        let host = slot.borrow_mut().take().expect("ParityHost");
+        let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+        // 1. Active user with future status expiration renders expiry + local time;
+        //    unsafe `javascript:` link card blocks Open button while keeping Copy button.
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(vcx.debug_bounds("member-hover-status-expiry").is_some());
+        assert!(vcx.debug_bounds("member-hover-local-time").is_some());
+        assert!(vcx.debug_bounds("member-hover-deactivated").is_none());
+        assert!(
+            vcx.debug_bounds("link-hover-open").is_none(),
+            "unsafe javascript: scheme must not render Open link button"
+        );
+        assert!(vcx.debug_bounds("link-hover-blocked").is_some());
+        assert!(vcx.debug_bounds("link-hover-copy").is_some());
+
+        // 2. Deactivated user renders deactivated label and drops stale status/local time/Message.
+        vcx.update(|window, cx| {
+            host.update(cx, |h, cx| {
+                h.member = deactivated.clone();
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+        });
+        assert!(vcx.debug_bounds("member-hover-deactivated").is_some());
+        assert!(vcx.debug_bounds("member-hover-status-row").is_none());
+        assert!(vcx.debug_bounds("member-hover-local-time").is_none());
+        assert!(vcx.debug_bounds("member-hover-message").is_none());
+
+        // 3. Unresolved user renders resolving hint cleanly.
+        vcx.update(|window, cx| {
+            host.update(cx, |h, cx| {
+                h.member = unresolved.clone();
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+        });
+        assert!(vcx.debug_bounds("member-hover-resolving").is_some());
+        assert!(vcx.debug_bounds("member-hover-message").is_none());
     }
 }

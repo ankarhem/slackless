@@ -452,10 +452,7 @@ impl App {
             Event::Error(error) => {
                 tracing::warn!(error = %error, "slackless core error");
                 if error.starts_with("chat.scheduleMessage:") {
-                    let workspace = self.workspace;
-                    self.drafts.update(cx, |drafts, cx| {
-                        drafts.drop_pending_scheduled(workspace, cx)
-                    });
+                    self.on_schedule_message_error(self.workspace, cx);
                 } else if error.starts_with("chat.deleteScheduledMessage:") {
                     // Deletion failed: reload the authoritative scheduled list rather than
                     // dropping unrelated optimistic (`id: None`) scheduled entries.
@@ -812,23 +809,14 @@ impl App {
                 scheduled_message_id,
                 post_at,
             } => {
-                let workspace = self.workspace;
-                self.drafts.update(cx, |drafts, cx| {
-                    drafts.confirm_scheduled(
-                        workspace,
-                        channel,
-                        *post_at,
-                        scheduled_message_id.clone(),
-                        cx,
-                    );
-                });
-                notify(
-                    "Message scheduled",
-                    format!("Sends {}.", crate::drafts::when_label(*post_at, now_secs())),
+                self.on_message_scheduled(
+                    self.workspace,
+                    channel,
+                    scheduled_message_id,
+                    *post_at,
                     window,
                     cx,
                 );
-                cx.notify();
             }
             Event::ScheduledMessagesLoaded(Ok(list)) => {
                 let workspace = self.workspace;
@@ -978,6 +966,20 @@ impl App {
                     self.thread.update(cx, |panel, cx| {
                         panel.set_block_suggestions(stripped.to_owned(), options.clone(), cx);
                     });
+                } else if let Some(stripped) = key.strip_prefix("unreads-") {
+                    self.unreads.update(cx, |view, cx| {
+                        view.set_block_suggestions(stripped.to_owned(), options.clone(), cx);
+                    });
+                } else if let Some(stripped) = key.strip_prefix("threads-") {
+                    self.threads.update(cx, |view, cx| {
+                        view.set_block_suggestions(stripped.to_owned(), options.clone(), cx);
+                    });
+                } else if let Some(stripped) = key.strip_prefix("search-") {
+                    self.results.update(cx, |view, cx| {
+                        view.set_block_suggestions(stripped.to_owned(), options.clone(), cx);
+                    });
+                } else if let Some(stripped) = key.strip_prefix("pins-") {
+                    self.set_pins_block_suggestions(stripped.to_owned(), options.clone(), cx);
                 } else {
                     self.messages.update(cx, |list, cx| {
                         list.set_block_suggestions(key.clone(), options.clone(), cx);
@@ -1097,10 +1099,21 @@ impl App {
                     self.thread.update(cx, |panel, cx| {
                         panel.set_call_info(call_id.clone(), call_info.clone(), cx);
                     });
+                    self.unreads.update(cx, |view, cx| {
+                        view.set_call_info(call_id.clone(), call_info.clone(), cx);
+                    });
+                    self.threads.update(cx, |view, cx| {
+                        view.set_call_info(call_id.clone(), call_info.clone(), cx);
+                    });
+                    self.results.update(cx, |view, cx| {
+                        view.set_call_info(call_id.clone(), call_info.clone(), cx);
+                    });
+                    self.set_pins_call_info(call_id.clone(), call_info.clone(), cx);
                     self.app_home_kit.update(cx, |kit, cx| {
-                        kit.set_call_info(call_id.clone(), call_info);
+                        kit.set_call_info(call_id.clone(), call_info.clone());
                         cx.notify();
                     });
+                    crate::popout::notify_call_info_loaded(call_id.clone(), call_info, cx);
                 }
                 Err(err) => {
                     notify("Call update failed", err.clone(), window, cx);

@@ -158,6 +158,7 @@ fn message_unfurl(attachment: &Attachment, n: usize, kcx: &KitCx, cx: &App) -> D
                 .cursor_pointer()
                 .hover(|el| el.underline())
                 .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
                     messages::route_link(
                         links.as_ref(),
                         LinkTarget::Channel(channel.clone()),
@@ -312,6 +313,7 @@ fn link_unfurl(attachment: &Attachment, n: usize, kcx: &KitCx, cx: &App) -> Div 
                 .icon(IconName::Video)
                 .label(format!("Join {provider} call"))
                 .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
                     messages::route_link(links.as_ref(), target.clone(), window, cx)
                 }),
             ),
@@ -357,6 +359,7 @@ fn link_unfurl(attachment: &Attachment, n: usize, kcx: &KitCx, cx: &App) -> Div 
                         )
                         .when_some(target, |el, url| {
                             el.on_click(move |_, window, cx| {
+                                cx.stop_propagation();
                                 messages::route_link(
                                     links.as_ref(),
                                     LinkTarget::Url(url.clone().into()),
@@ -394,6 +397,7 @@ fn link_unfurl(attachment: &Attachment, n: usize, kcx: &KitCx, cx: &App) -> Div 
             .hover(move |b| b.bg(hover).text_color(fg))
             .child(Icon::new(IconName::X).size(px(12.)))
             .on_click(move |_, _, cx| {
+                cx.stop_propagation();
                 kit.update(cx, |state, cx| {
                     state.dismissed_unfurls.insert(key.clone());
                     cx.notify();
@@ -522,6 +526,7 @@ fn attachment_card(attachment: &Attachment, n: usize, kcx: &KitCx, cx: &App) -> 
                     .cursor_pointer()
                     .child(if expanded { "Show less" } else { "Show more" })
                     .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
                         kit.update(cx, |state, cx| {
                             if !state.expanded.remove(&key) {
                                 state.expanded.insert(key.clone());
@@ -996,6 +1001,11 @@ fn render_legacy_button(
     button
         .debug_selector(|| debug_id.clone())
         .when_some(url.clone(), |btn, _| btn.icon(IconName::ExternalLink))
+        .when(read_only_live, |btn| {
+            btn.on_mouse_down(gpui_kit::gpui::MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+        })
         .on_click(move |_, window, cx| {
             cx.stop_propagation();
             let url = url.clone();
@@ -1053,6 +1063,9 @@ fn render_legacy_select(
             .label(label)
             .dropdown_caret(true)
             .disabled(true)
+            .on_mouse_down(gpui_kit::gpui::MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
             .debug_selector(|| debug_id.clone())
             .into_any_element();
     }
@@ -1098,6 +1111,7 @@ fn render_legacy_select(
                     let callback_id = callback_id.clone();
                     menu = menu.item(PopupMenuItem::new(text).checked(is_selected).on_click(
                         move |_, window, cx| {
+                            cx.stop_propagation();
                             let value = value.clone();
                             let on_action = on_action.clone();
                             let action_owned = action_owned.clone();
@@ -1165,6 +1179,9 @@ fn render_legacy_external_select(
             .label(label)
             .dropdown_caret(true)
             .disabled(true)
+            .on_mouse_down(gpui_kit::gpui::MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
             .debug_selector(|| debug_id.clone())
             .into_any_element();
     }
@@ -1179,6 +1196,11 @@ fn render_legacy_external_select(
         .label(label)
         .dropdown_caret(true)
         .disabled(dropdown_disabled)
+        .when(dropdown_disabled, |b| {
+            b.on_mouse_down(gpui_kit::gpui::MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+        })
         .debug_selector(|| debug_id.clone())
         .dropdown_menu(move |mut menu, _, _| {
             let confirm = legacy_confirm_json(&action_owned);
@@ -1194,6 +1216,7 @@ fn render_legacy_external_select(
                     PopupMenuItem::new(text.clone())
                         .checked(is_selected)
                         .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
                             let value = value.clone();
                             let on_action = on_action.clone();
                             let action_owned = action_owned.clone();
@@ -1276,6 +1299,11 @@ fn render_legacy_external_select(
         .icon(IconName::Search)
         .label(fetch_label)
         .disabled(same_query_in_flight)
+        .when(same_query_in_flight, |b| {
+            b.on_mouse_down(gpui_kit::gpui::MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+        })
         .on_click(move |_, window, cx| {
             cx.stop_propagation();
             let value = query_for_btn
@@ -1326,7 +1354,15 @@ fn render_legacy_external_select(
             .items_center()
             .flex_wrap()
             .gap_1p5()
-            .child(crate::ui::forms::single_line_input_box(&query, cx).w(px(160.)))
+            .child(
+                crate::ui::forms::single_line_input_box(&query, cx)
+                    .id(SharedString::from(format!("bk-att-ext-query-{key}")))
+                    .w(px(160.))
+                    .on_mouse_down(gpui_kit::gpui::MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(|_, _, cx| cx.stop_propagation()),
+            )
             .child(fetch_btn)
             .child(dropdown)
             .into_any_element()

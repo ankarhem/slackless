@@ -43,9 +43,11 @@ use slackless_core::types::{ChannelId, ConversationKind, Message, TeamId, Ts, Us
 
 use crate::actions::{self, ActionHandler, ActionSet, MenuOrigin, MessageAction};
 use crate::avatars::conversation_avatar;
+use crate::blockkit::BlockKitState;
 use crate::fixtures::Fixtures;
 use crate::messages::{
-    BodyCache, LinkHandler, LinkTarget, day_label, message_row_linked_cached, reply_bar, same_group,
+    BlockKitHooks, BodyCache, LinkHandler, LinkTarget, MessageSuggestHandler, day_label,
+    message_row_linked_cached_with_kit, message_suggest_handler, reply_bar, same_group,
 };
 use crate::sidebar::mentions_user;
 
@@ -525,29 +527,103 @@ pub struct UnreadsView {
     saved: HashSet<Ts>,
     /// Cached quick-reaction list refreshed once per render frame for virtualized rows.
     quick_reactions: Rc<Vec<String>>,
+    /// Interactive Block Kit control state for blocks rendered in unread messages.
+    kit: Entity<BlockKitState>,
+    /// Optional Block Kit callback for live `external_select` suggestions in unreads.
+    on_block_suggestions: Option<MessageSuggestHandler>,
+    /// Optional Block Kit callback for opening the Workflow Details dialog from unreads.
+    on_workflow_details: Option<crate::blockkit::WorkflowDetailsHandler>,
+    /// Optional Block Kit callback for hydrating `call` blocks via `calls.info` in unreads.
+    on_call_refresh: Option<crate::blockkit::CallRefreshHandler>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<UnreadsEvent> for UnreadsView {}
 
 impl UnreadsView {
     pub fn new(fixtures: Arc<Fixtures>, cx: &mut App) -> Entity<UnreadsView> {
-        cx.new(|_| UnreadsView {
-            fixtures,
-            groups: Vec::new(),
-            recommended_order: Vec::new(),
-            loading: false,
-            collapsed: HashSet::new(),
-            focused: None,
-            list_state: ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW)),
-            rows: Vec::new(),
-            group_header_row: Vec::new(),
-            body_cache: RefCell::new(BodyCache::default()),
-            sort: UnreadsSort::Recommended,
-            replying: None,
-            open_thread: None,
-            saved: HashSet::new(),
-            quick_reactions: Rc::new(Vec::new()),
+        cx.new(|cx| {
+            let kit = cx.new(|_| BlockKitState::default());
+            let subscriptions = vec![cx.observe(&kit, |_, _, cx| cx.notify())];
+            UnreadsView {
+                fixtures,
+                groups: Vec::new(),
+                recommended_order: Vec::new(),
+                loading: false,
+                collapsed: HashSet::new(),
+                focused: None,
+                list_state: ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW)),
+                rows: Vec::new(),
+                group_header_row: Vec::new(),
+                body_cache: RefCell::new(BodyCache::default()),
+                sort: UnreadsSort::Recommended,
+                replying: None,
+                open_thread: None,
+                saved: HashSet::new(),
+                quick_reactions: Rc::new(Vec::new()),
+                kit,
+                on_block_suggestions: None,
+                on_workflow_details: None,
+                on_call_refresh: None,
+                _subscriptions: subscriptions,
+            }
         })
+    }
+
+    /// Wire live `blocks.suggestions` / `chat.attachmentSuggestion` fetching for Block Kit
+    /// `external_select` elements rendered inside All Unreads.
+    pub fn set_block_suggestions_handler(&mut self, handler: MessageSuggestHandler) {
+        self.on_block_suggestions = Some(handler);
+    }
+
+    /// Deliver fetched `blocks.suggestions` options into All Unreads' Block Kit state.
+    pub fn set_block_suggestions(
+        &mut self,
+        key: String,
+        options: Vec<(String, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.kit.update(cx, |kit, cx| {
+            kit.set_suggestions(key, options);
+            cx.notify();
+        });
+    }
+
+    /// Wire the Workflow Details dialog callback for workflow buttons and chips in All Unreads.
+    pub fn set_workflow_details_handler(
+        &mut self,
+        handler: crate::blockkit::WorkflowDetailsHandler,
+    ) {
+        self.on_workflow_details = Some(handler);
+    }
+
+    /// Wire live `calls.info` hydration for `call` blocks rendered inside All Unreads.
+    pub fn set_call_refresh_handler(&mut self, handler: crate::blockkit::CallRefreshHandler) {
+        self.on_call_refresh = Some(handler);
+    }
+
+    /// Store a hydrated `calls.info` payload in All Unreads' Block Kit state.
+    pub fn set_call_info(
+        &mut self,
+        call_id: String,
+        info: slackless_core::api::CallInfo,
+        cx: &mut Context<Self>,
+    ) {
+        self.kit.update(cx, |kit, cx| {
+            kit.set_call_info(call_id, info);
+            cx.notify();
+        });
+    }
+
+    pub(crate) fn has_block_kit_handlers(&self) -> bool {
+        self.on_block_suggestions.is_some()
+            && self.on_workflow_details.is_some()
+            && self.on_call_refresh.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn block_kit_for_test(&self) -> Entity<BlockKitState> {
+        self.kit.clone()
     }
 
     /// Rebuild `rows` from `groups`, `collapsed`, and `replying` and synchronize `list_state`
@@ -924,6 +1000,10 @@ impl UnreadsView {
         self.saved.clear();
         self.loading = false;
         self.body_cache.borrow_mut().clear();
+        self.kit.update(cx, |kit, cx| {
+            *kit = BlockKitState::default();
+            cx.notify();
+        });
         self.sync_rows(true, false);
         cx.notify();
     }
@@ -1113,7 +1193,7 @@ impl UnreadsView {
     fn render_list_row(
         &mut self,
         ix: usize,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(row) = self.rows.get(ix).cloned() else {
@@ -1426,7 +1506,20 @@ impl UnreadsView {
                     pinned: message.pinned_to.contains(&channel),
                     in_thread: false,
                 };
-                let row_body = message_row_linked_cached(
+                if crate::blockkit::needs_prepare_inputs(&message) {
+                    crate::blockkit::prepare_inputs(&self.kit, &message, window, cx);
+                }
+                let on_suggest = self
+                    .on_block_suggestions
+                    .as_ref()
+                    .map(|cb| message_suggest_handler(&channel, &message, cb));
+                let hooks = BlockKitHooks {
+                    kit: Some(&self.kit),
+                    on_suggest,
+                    on_workflow_details: self.on_workflow_details.clone(),
+                    on_call_refresh: self.on_call_refresh.clone(),
+                };
+                let row_body = message_row_linked_cached_with_kit(
                     &self.fixtures,
                     Some(&channel),
                     &message,
@@ -1434,6 +1527,7 @@ impl UnreadsView {
                     Some(&handler),
                     Some(&links),
                     grouped_arg,
+                    hooks,
                     cx,
                 );
                 let ch = channel.clone();
@@ -3152,6 +3246,216 @@ mod tests {
             assert!(
                 input.read(cx).focus_handle(cx).is_focused(window),
                 "quick reply input must be focused after start_reply"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn block_kit_state_and_callbacks_work_and_clear_on_workspace_switch(cx: &mut TestAppContext) {
+        use gpui_kit::VisualTestContext;
+        use gpui_kit::gpui::Modifiers;
+        use serde_json::json;
+        use slackless_core::types::Block;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let fixtures = Arc::new(fixtures::load());
+        let ch = ChannelId::from("C0ENG");
+        let ts = Ts::from("1700091000.000100");
+        let msg = Message {
+            ts: ts.clone(),
+            user: Some(UserId::from("U0OTHER")),
+            text: "interactive unread block kit".into(),
+            blocks: vec![
+                Block::Unknown {
+                    r#type: "actions".into(),
+                    raw: json!({
+                        "type": "actions",
+                        "block_id": "act_blk",
+                        "elements": [{
+                            "type": "checkboxes",
+                            "action_id": "chk1",
+                            "options": [{
+                                "text": { "type": "plain_text", "text": "Notify team" },
+                                "value": "notify"
+                            }]
+                        }]
+                    }),
+                },
+                Block::Unknown {
+                    r#type: "input".into(),
+                    raw: json!({
+                        "type": "input",
+                        "block_id": "b_ext",
+                        "label": { "type": "plain_text", "text": "Issue" },
+                        "element": {
+                            "type": "external_select",
+                            "action_id": "a_ext",
+                            "placeholder": { "type": "plain_text", "text": "Pick issue" }
+                        }
+                    }),
+                },
+                Block::Unknown {
+                    r#type: "context".into(),
+                    raw: json!({
+                        "type": "context",
+                        "elements": [{
+                            "type": "workflow",
+                            "title": "Deploy",
+                            "trigger": {
+                                "id": "Ft09UNREAD",
+                                "url": "https://slack.com/shortcuts/Ft09UNREAD/xyz"
+                            }
+                        }]
+                    }),
+                },
+            ],
+            ..Default::default()
+        };
+
+        let block_actions: Rc<RefCell<Vec<serde_json::Value>>> = Rc::new(RefCell::new(Vec::new()));
+        let suggests: Rc<RefCell<Vec<(ChannelId, Ts, String)>>> = Rc::new(RefCell::new(Vec::new()));
+        let wf_reqs: Rc<RefCell<Vec<crate::blockkit::WorkflowDetailsRequest>>> =
+            Rc::new(RefCell::new(Vec::new()));
+        let actions_in = Rc::clone(&block_actions);
+        let suggests_in = Rc::clone(&suggests);
+        let wf_in = Rc::clone(&wf_reqs);
+        let slot: Rc<RefCell<Option<Entity<UnreadsView>>>> = Rc::new(RefCell::new(None));
+        let slot_in = Rc::clone(&slot);
+        let fx_in = fixtures.clone();
+
+        let win = cx.open_window(gpui::size(px(800.), px(640.)), move |window, cx| {
+            let view = UnreadsView::new(fx_in, cx);
+            view.update(cx, |v, _| {
+                v.set_block_suggestions_handler(Rc::new(move |ev, _| {
+                    suggests_in.borrow_mut().push((
+                        ev.channel,
+                        ev.message_ts,
+                        ev.request.action_id,
+                    ));
+                }));
+                v.set_workflow_details_handler(Rc::new(move |req, _, _| {
+                    wf_in.borrow_mut().push(req);
+                }));
+            });
+            cx.subscribe(&view, move |_, _, ev: &UnreadsEvent, _| {
+                if let UnreadsEvent::MessageAction {
+                    action: MessageAction::BlockAction { action, .. },
+                    ..
+                } = ev
+                {
+                    actions_in.borrow_mut().push(action.clone());
+                }
+            })
+            .detach();
+            *slot_in.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let view = slot.borrow_mut().take().expect("mounted UnreadsView");
+        let mut vcx = VisualTestContext::from_window(win.into(), cx);
+
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.show_local(
+                    fixtures.clone(),
+                    vec![UnreadGroup {
+                        channel: ch.clone(),
+                        messages: vec![msg],
+                        newest_ts: ts.clone(),
+                        mention_count: 0,
+                    }],
+                    cx,
+                );
+            });
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+        });
+
+        // 1. Clicking checkbox twice toggles persisted BlockKitState: checked then unchecked.
+        let chk_pt = vcx
+            .debug_bounds("bk-1700091000.000100/act_blk/chk1-notify")
+            .expect("checkbox rendered in UnreadsView")
+            .center();
+        vcx.simulate_click(chk_pt, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.simulate_click(chk_pt, Modifiers::default());
+        vcx.run_until_parked();
+        {
+            let fired = block_actions.borrow();
+            assert_eq!(
+                fired.len(),
+                2,
+                "two checkbox clicks must emit two BlockActions"
+            );
+            assert_eq!(
+                fired[0]["selected_options"].as_array().map(Vec::len),
+                Some(1),
+                "first checkbox click must check option in BlockKitState"
+            );
+            assert_eq!(
+                fired[1]["selected_options"].as_array().map(Vec::len),
+                Some(0),
+                "second checkbox click must read persisted BlockKitState and uncheck option"
+            );
+        }
+
+        // 2. External select search button triggers on_block_suggestions with channel + ts.
+        let ext_pt = vcx
+            .debug_bounds("bk-ext-load-1700091000.000100/b_ext/a_ext")
+            .expect("external_select button rendered in UnreadsView")
+            .center();
+        vcx.simulate_click(ext_pt, Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(
+            suggests.borrow().as_slice(),
+            &[(ch, ts, "a_ext".to_owned())],
+            "UnreadsView must forward external_select suggestions with channel and ts"
+        );
+
+        // 3. Workflow chip info button triggers on_workflow_details (block ix=2, element n=0 -> 2*19+0=38).
+        let wf_pt = vcx
+            .debug_bounds("bk-wf-info-1700091000.000100-38")
+            .expect("workflow info button rendered in UnreadsView")
+            .center();
+        vcx.simulate_click(wf_pt, Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(wf_reqs.borrow().len(), 1);
+        assert_eq!(
+            wf_reqs.borrow()[0].trigger_id.as_deref(),
+            Some("Ft09UNREAD")
+        );
+
+        // 4. clear_for_workspace resets BlockKitState completely.
+        vcx.update(|_, cx| {
+            let kit = view.read(cx).block_kit_for_test();
+            view.update(cx, |v, cx| {
+                v.set_call_info(
+                    "R0UNREAD".into(),
+                    slackless_core::api::CallInfo {
+                        id: "R0UNREAD".into(),
+                        title: Some("Standup".into()),
+                        ..Default::default()
+                    },
+                    cx,
+                );
+            });
+            kit.update(cx, |k, _| {
+                k.set_block_errors(HashMap::from([("b_ext".into(), "Required".into())]));
+            });
+            assert!(kit.read(cx).call_info("R0UNREAD").is_some());
+            assert!(kit.read(cx).block_error("b_ext").is_some());
+
+            view.update(cx, |v, cx| v.clear_for_workspace(fixtures.clone(), cx));
+            assert!(
+                kit.read(cx).call_info("R0UNREAD").is_none(),
+                "clear_for_workspace must reset UnreadsView BlockKitState call info"
+            );
+            assert!(
+                kit.read(cx).block_error("b_ext").is_none(),
+                "clear_for_workspace must reset UnreadsView BlockKitState block errors"
             );
         });
     }

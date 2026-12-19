@@ -4612,6 +4612,8 @@ fn drafts_status_picker_emoji_gifs_and_activity_views_render_and_emit_events(
                 let tag = match ev {
                     DraftsEvent::Open { .. } => "open",
                     DraftsEvent::SendNow(_) => "send_now",
+                    DraftsEvent::EditScheduled(_) => "edit_sched",
+                    DraftsEvent::RescheduleScheduled(_) => "reschedule_sched",
                     DraftsEvent::CancelScheduled(_) => "cancel_sched",
                     DraftsEvent::Deleted { .. } => "deleted",
                     DraftsEvent::Close => "close",

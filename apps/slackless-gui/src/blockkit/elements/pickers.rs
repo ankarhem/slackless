@@ -56,6 +56,7 @@ pub(in crate::blockkit) fn datetimepicker(
                 let item_label = format!("{preset_label} ({formatted})");
                 menu = menu.item(
                     PopupMenuItem::new(item_label).on_click(move |_, window, cx| {
+                        cx.stop_propagation();
                         let (key, kit, base, on_action) =
                             (key.clone(), kit.clone(), base.clone(), on_action.clone());
                         let detail = format!("picked {formatted}");
@@ -142,6 +143,7 @@ pub(in crate::blockkit) fn datepicker(
         .label(label)
         .dropdown_caret(true)
         .on_click(move |_, _, cx| {
+            cx.stop_propagation();
             if let Some(kit) = &kit_toggle {
                 kit.update(cx, |state, cx| {
                     if !state.open_calendars.insert(key_toggle.clone()) {
@@ -178,6 +180,8 @@ pub(in crate::blockkit) fn datepicker(
     let kit_next = kcx.kit.cloned();
     let key_next = key.clone();
     let mut grid = v_flex()
+        .id(SharedString::from(format!("bk-cal-grid-{key}")))
+        .on_click(|_, _, cx| cx.stop_propagation())
         .w(px(236.))
         .p_2()
         .gap_1p5()
@@ -196,6 +200,7 @@ pub(in crate::blockkit) fn datepicker(
                         .with_size(Size::XSmall)
                         .icon(IconName::ChevronLeft)
                         .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
                             if let Some(kit) = &kit_prev {
                                 kit.update(cx, |state, cx| {
                                     state.calendar_months.insert(key_prev.clone(), prev_month);
@@ -218,6 +223,7 @@ pub(in crate::blockkit) fn datepicker(
                         .with_size(Size::XSmall)
                         .icon(IconName::ChevronRight)
                         .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
                             if let Some(kit) = &kit_next {
                                 kit.update(cx, |state, cx| {
                                     state.calendar_months.insert(key_next.clone(), next_month);
@@ -281,6 +287,7 @@ pub(in crate::blockkit) fn datepicker(
                         .when(!is_selected, |el| el.hover(|h| h.bg(hover)))
                         .child(day.to_string())
                         .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
                             let (kit, key_c, base, on_action, iso_click) = (
                                 kit.clone(),
                                 key_c.clone(),

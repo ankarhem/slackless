@@ -36,7 +36,9 @@ impl App {
     }
 
     /// Transition the right-hand flexpane, always clearing open-thread tint when leaving
-    /// `RightPane::Thread` and resetting `ConversationTab::Pins` when leaving `RightPane::Pins`.
+    /// `RightPane::Thread`, pausing or closing `ProfilePanel` (and cancelling its clock ticker)
+    /// when leaving `RightPane::Profile` (resuming it when returning), and resetting
+    /// `ConversationTab::Pins` when leaving `RightPane::Pins`.
     pub(super) fn set_right_pane(&mut self, mut next: RightPane, cx: &mut Context<Self>) {
         // Never allow `RightPane::Thread` while the Activity split already mounts `self.thread`.
         if next.is_thread() && self.activity_split_thread_open() {
@@ -54,10 +56,20 @@ impl App {
             self.unreads
                 .update(cx, |unreads, cx| unreads.set_open_thread(None, cx));
         }
+        if matches!(prev, RightPane::Profile { .. }) && !matches!(next, RightPane::Profile { .. }) {
+            if matches!(next, RightPane::None) {
+                self.profile.update(cx, |p, _| p.pause_clock());
+            } else {
+                self.profile.update(cx, |p, cx| p.close(cx));
+            }
+        }
         if prev.is_pins() && !next.is_pins() && self.tab == ConversationTab::Pins {
             self.tab = ConversationTab::Messages;
         }
         self.right_pane = next;
+        if matches!(next, RightPane::Profile { .. }) {
+            self.profile.update(cx, |p, cx| p.resume_clock(cx));
+        }
         if next.is_thread()
             && let Some((channel, thread_ts)) = self.thread.read(cx).open_thread()
         {
@@ -182,7 +194,15 @@ impl App {
                     }
                 }
                 Some(pane @ RightPane::Profile { .. }) => {
-                    self.set_right_pane(pane, cx);
+                    if self.profile.read(cx).is_open() {
+                        self.set_right_pane(pane, cx);
+                    } else {
+                        self.set_right_pane(RightPane::Pins, cx);
+                        if !self.fixtures.sample && !self.ws.pins.contains_key(&self.channel) {
+                            self.bridge
+                                .send(MessagingCommand::LoadPins(self.channel.clone()));
+                        }
+                    }
                 }
                 Some(RightPane::Pins) => {
                     self.set_right_pane(RightPane::Pins, cx);
@@ -827,18 +847,33 @@ impl App {
         let channel_warm = self.messages.read(cx).has_cached(&channel);
         self.messages
             .update(cx, |list, cx| list.set_conversation(channel.clone(), cx));
-        // Seed frame 0 immediately from the read-only WAL SQLite cache (<1ms) only when the
-        // channel isn't already warm in `MessageList`'s LRU (either recently visited or
-        // speculatively prefetched on hover/Cmd+K), avoiding redundant UI-thread SQLite reads.
-        // `load_history` then fills/refreshes the full 500-msg page and updates read state.
+        // Seed frame 0 immediately from the read-only WAL SQLite cache only when the channel
+        // isn't already warm in `MessageList`'s LRU (either recently visited or speculatively
+        // prefetched on hover/Cmd+K), avoiding redundant UI-thread SQLite reads. Cap the sync
+        // seed to a single viewport tail (`COLD_SYNC_SEED_LIMIT`) so cold switches avoid
+        // UI-thread JSON-deserialization stalls while async `load_history` fills the full
+        // `HISTORY_LIMIT` page right behind it.
         if !channel_warm {
-            let cached_page = self.bridge.history_sync(&channel);
-            if !cached_page.is_empty() {
-                self.resolve_named_users(&cached_page);
+            const COLD_SYNC_SEED_LIMIT: usize = 20;
+            if let Some(seed) = self
+                .bridge
+                .history_sync_tail(&channel, COLD_SYNC_SEED_LIMIT)
+                && !seed.messages.is_empty()
+            {
+                self.resolve_named_users(&seed.messages);
                 let mark_read_mode = self.preferences.read(cx).settings().mark_read;
+                // Only consume the one-shot unread jump on frame 0 when the bounded tail already
+                // reaches the channel's read cursor (or no older local rows exist); otherwise let
+                // the full async `load_history` page jump to the true first unread row.
+                let seed_covers_read = !seed.has_older
+                    || self
+                        .fixtures
+                        .last_read(&channel)
+                        .is_none_or(|read| seed.messages[0].ts <= *read);
+                let floor = seed.floor.floor;
                 self.messages.update(cx, |list, cx| {
-                    list.set_history(channel.clone(), cached_page, cx);
-                    if mark_read_mode == 0 {
+                    list.set_history_with_floor(channel.clone(), seed.messages, Some(&floor), cx);
+                    if mark_read_mode == 0 && seed_covers_read {
                         list.scroll_to_unread_once(cx);
                     }
                 });
@@ -3395,6 +3430,89 @@ mod tests {
                     None,
                     "empty ts thread activity row must clear stale persistent highlight"
                 );
+            });
+        });
+    }
+
+    #[::gpui::test]
+    fn toggle_right_pane_pauses_and_restores_profile_clock_and_closes_on_pane_switch(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui_kit::base::Root;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new(
+                Arc::new(fixtures::load()),
+                CoreBridge::offline(),
+                window,
+                cx,
+            );
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted App");
+        vcx.run_until_parked();
+
+        vcx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                let target_user = app
+                    .fixtures
+                    .people()
+                    .find(|u| !u.deleted && u.tz_offset.is_some())
+                    .map(|u| u.id.clone())
+                    .expect("sample fixtures must include an active user with tz_offset");
+
+                app.open_profile(target_user, cx);
+                assert_eq!(app.right_pane, RightPane::Profile { over_thread: false });
+                assert!(app.profile.read(cx).is_open());
+                assert!(
+                    app.profile.read(cx).has_clock_task_for_test(),
+                    "opening Profile for a user with tz_offset must arm clock_task"
+                );
+
+                // First Cmd+.: hides Profile, cancels clock_task, preserves active user.
+                app.toggle_right_pane(cx);
+                assert_eq!(app.right_pane, RightPane::None);
+                assert!(
+                    app.profile.read(cx).is_open(),
+                    "hiding Profile with Cmd+. must keep ProfilePanel user intact"
+                );
+                assert!(
+                    !app.profile.read(cx).has_clock_task_for_test(),
+                    "hiding Profile with Cmd+. must cancel clock_task"
+                );
+                let same_fx = app.fixtures.clone();
+                app.profile.update(cx, |p, cx| p.set_fixtures(same_fx, cx));
+                assert!(
+                    !app.profile.read(cx).has_clock_task_for_test(),
+                    "set_fixtures while Profile is paused must not restart clock_task"
+                );
+
+                // Second Cmd+.: restores RightPane::Profile and resumes clock_task.
+                app.toggle_right_pane(cx);
+                assert_eq!(app.right_pane, RightPane::Profile { over_thread: false });
+                assert!(app.profile.read(cx).is_open());
+                assert!(
+                    app.profile.read(cx).has_clock_task_for_test(),
+                    "restoring Profile with Cmd+. must resume clock_task"
+                );
+
+                // Transitioning from Profile to another pane (Pins) closes ProfilePanel fully.
+                app.set_right_pane(RightPane::Pins, cx);
+                assert_eq!(app.right_pane, RightPane::Pins);
+                assert!(
+                    !app.profile.read(cx).is_open(),
+                    "switching from Profile to Pins must close ProfilePanel"
+                );
+                assert!(!app.profile.read(cx).has_clock_task_for_test());
             });
         });
     }

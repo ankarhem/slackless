@@ -916,6 +916,9 @@ pub struct App {
     _viewer_sub: Option<Subscription>,
     /// Drafts, scheduled and sent messages; shown when `page == MainPage::Drafts`.
     drafts: Entity<DraftsView>,
+    /// Unified per-workspace FIFO queue of in-flight `chat.scheduleMessage` requests (regular
+    /// schedules, canceled optimistic schedules, and schedule-first Edit/Reschedule replacements).
+    in_flight_schedules: Vec<messaging::InFlightSchedule>,
     /// Saved messages and reminders; shown when `page == MainPage::Later`.
     later: Entity<LaterView>,
     /// The Threads view; shown when `page == MainPage::Threads`.

@@ -421,7 +421,10 @@ pub(super) fn picture(
                 .overflow_hidden()
                 .border_1()
                 .border_color(theme.foreground.opacity(0.13))
-                .on_click(move |_, window, cx| on_open(origin.clone(), window, cx))
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_open(origin.clone(), window, cx);
+                })
                 .child(image)
                 .context_menu(move |menu, _, _| {
                     crate::media::image_context_menu(
@@ -526,6 +529,7 @@ pub(super) fn image_block(raw: &Json, ix: usize, kcx: &KitCx, cx: &App) -> Div {
                 }));
             column.child(match kcx.kit.cloned() {
                 Some(kit) => row.cursor_pointer().on_click(move |_, _, cx| {
+                    cx.stop_propagation();
                     kit.update(cx, |state, cx| {
                         if !state.collapsed.remove(&key) {
                             state.collapsed.insert(key.clone());

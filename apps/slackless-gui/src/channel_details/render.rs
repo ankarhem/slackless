@@ -4,13 +4,13 @@ use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Enter, Input};
+use gpui_kit::component::input::{Enter, Escape, Input};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     Anchor, BoxShadow, Context, Div, Focusable as _, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, Stateful,
+    IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, Window, div, point, px,
 };
 use slackless_core::NotifyLevel;
@@ -19,7 +19,9 @@ use slackless_core::types::Conversation;
 use crate::avatars::{user_chip, with_external_badge};
 
 use super::orgs::{MemberFilter, card, created_on, host_team, member_presence, org_row, own_team};
-use super::{ChannelDetails, ChannelDetailsEvent, DetailsTab, EditField, MAX_ROWS, MemberRow, PAD};
+use super::{
+    ChannelDetails, ChannelDetailsEvent, DetailsTab, EditDraft, EditField, MAX_ROWS, MemberRow, PAD,
+};
 
 impl Render for ChannelDetails {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -373,10 +375,28 @@ impl ChannelDetails {
             .editing
             .as_ref()
             .filter(|e| e.field == EditField::Name)
-            .map(|e| e.draft.clone());
+            .and_then(|e| match &e.draft {
+                EditDraft::SingleLine(input) => Some((input.clone(), e.error.clone())),
+                EditDraft::MultiLine(_) => None,
+            });
 
-        if let Some(draft) = editing_name {
+        if let Some((draft, error)) = editing_name {
+            let danger = crate::theme::danger_text(cx);
+            let mut input_box = crate::ui::forms::single_line_input_box(&draft, cx);
+            if error.is_some() {
+                input_box = input_box.border_color(danger);
+            }
             return card("Channel name", None, border)
+                .capture_action(cx.listener(|this, _: &Escape, _, cx| {
+                    this.cancel_edit(cx);
+                    cx.stop_propagation();
+                }))
+                .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    if !event.keystroke.modifiers.modified() && event.keystroke.key == "escape" {
+                        this.cancel_edit(cx);
+                        cx.stop_propagation();
+                    }
+                }))
                 .when(conversation.is_general, |col| {
                     col.child(
                         div()
@@ -385,31 +405,40 @@ impl ChannelDetails {
                             .child("Renaming the default workspace channel updates it for all members (requires admin permission)."),
                     )
                 })
-                .child(
-                    div()
-                        .on_action(|_: &gpui_kit::component::input::Enter, _, _| {})
-                        .child(crate::preferences::text_input_box(&draft, false, cx)),
-                )
+                .child(input_box)
+                .when_some(error, |col, msg| {
+                    col.child(
+                        div()
+                            .id("details-edit-error-Name")
+                            .debug_selector(|| "details-edit-error-Name".to_owned())
+                            .text_xs()
+                            .text_color(danger)
+                            .child(msg),
+                    )
+                })
                 .child(
                     h_flex()
                         .flex_none()
                         .gap_2()
                         .child(
                             crate::preferences::form_button(
-                                Button::new("details-save-Name").primary().label("Save"),
+                                Button::new("details-save-Name")
+                                    .debug_selector(|| "details-save-Name".to_owned())
+                                    .primary()
+                                    .label("Save"),
                                 cx,
                             )
                             .on_click(cx.listener(|this, _, _, cx| this.save_edit(cx))),
                         )
                         .child(
                             crate::preferences::form_button(
-                                Button::new("details-cancel-Name").ghost().label("Cancel"),
+                                Button::new("details-cancel-Name")
+                                    .debug_selector(|| "details-cancel-Name".to_owned())
+                                    .ghost()
+                                    .label("Cancel"),
                                 cx,
                             )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.editing = None;
-                                cx.notify();
-                            })),
+                            .on_click(cx.listener(|this, _, _, cx| this.cancel_edit(cx))),
                         ),
                 );
         }
@@ -1056,9 +1085,22 @@ impl ChannelDetails {
             .editing
             .as_ref()
             .filter(|editing| editing.field == field)
-            .map(|editing| editing.draft.clone());
+            .and_then(|editing| match &editing.draft {
+                EditDraft::MultiLine(textarea) => Some(textarea.clone()),
+                EditDraft::SingleLine(_) => None,
+            });
         if let Some(draft) = draft {
             return card(label, None, border)
+                .capture_action(cx.listener(|this, _: &Escape, _, cx| {
+                    this.cancel_edit(cx);
+                    cx.stop_propagation();
+                }))
+                .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    if !event.keystroke.modifiers.modified() && event.keystroke.key == "escape" {
+                        this.cancel_edit(cx);
+                        cx.stop_propagation();
+                    }
+                }))
                 .child(crate::preferences::text_input_box(&draft, true, cx))
                 .child(
                     h_flex()
@@ -1084,10 +1126,7 @@ impl ChannelDetails {
                                 .label("Cancel"),
                                 cx,
                             )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.editing = None;
-                                cx.notify();
-                            })),
+                            .on_click(cx.listener(|this, _, _, cx| this.cancel_edit(cx))),
                         ),
                 );
         }

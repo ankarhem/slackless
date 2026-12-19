@@ -754,6 +754,57 @@ pub(super) struct PendingSchedule {
     entry_text: String,
 }
 
+struct ScheduledReplacement {
+    original: Entry,
+    content: MessageContent,
+    entry_text: String,
+    post_at: u64,
+    toast_title: &'static str,
+    toast_body: String,
+}
+
+/// Kind of an in-flight `chat.scheduleMessage` request tracked in [`App::in_flight_schedules`].
+pub(super) enum InFlightScheduleKind {
+    /// Regular `schedule_at` optimistic entry; `canceled` becomes `true` if the user cancels or
+    /// sends it now before `Event::MessageScheduled` confirms it.
+    New { canceled: bool },
+    /// Schedule-first replacement for an existing confirmed scheduled message.
+    Replace {
+        original: Entry,
+        toast_title: &'static str,
+        toast_body: String,
+    },
+}
+
+/// One in-flight `chat.scheduleMessage` request, kept in strict per-workspace FIFO send order.
+pub(super) struct InFlightSchedule {
+    pub(super) workspace: usize,
+    pub(super) channel: ChannelId,
+    pub(super) post_at: u64,
+    pub(super) entry: Entry,
+    pub(super) kind: InFlightScheduleKind,
+}
+
+/// Build outgoing [`MessageContent`] and the matching local `DraftsView` display text with
+/// consistent emoticon conversion and tracking-parameter stripping so local entries match what
+/// Slack stores and `set_remote_scheduled` deduplication never drifts.
+fn prepare_scheduled_payload(
+    raw_text: &str,
+    fixtures: &Fixtures,
+    cx: &gpui::App,
+) -> (MessageContent, String) {
+    let mut content = composer::content_of(raw_text, fixtures);
+    composer::apply_outgoing_transforms(&mut content, fixtures, cx);
+    let mut entry_text = raw_text.to_owned();
+    if crate::preferences::display_prefs(cx).convert_emoticons {
+        entry_text = composer::convert_emoticons(&entry_text);
+    }
+    if composer::outgoing_guard_prefs(cx).strip_tracking_params {
+        entry_text = slackless_core::strip_tracking_params_in_text(&entry_text);
+    }
+    (content, entry_text)
+}
+
 impl App {
     /// Queue a message (in a channel or inside `thread_ts`) for delivery at unix timestamp
     /// `post_at`, recording it in Drafts & sent and posting `chat.scheduleMessage` live.
@@ -764,15 +815,7 @@ impl App {
         cx: &mut Context<Self>,
     ) {
         let origin_workspace = self.workspace;
-        let mut content = composer::content_of(&spec.text, &self.fixtures);
-        composer::apply_outgoing_transforms(&mut content, &self.fixtures, cx);
-        let mut entry_text = spec.text.clone();
-        if crate::preferences::display_prefs(cx).convert_emoticons {
-            entry_text = composer::convert_emoticons(&entry_text);
-        }
-        if composer::outgoing_guard_prefs(cx).strip_tracking_params {
-            entry_text = slackless_core::strip_tracking_params_in_text(&entry_text);
-        }
+        let (content, entry_text) = prepare_scheduled_payload(&spec.text, &self.fixtures, cx);
         let pending_schedule = PendingSchedule {
             workspace: origin_workspace,
             spec,
@@ -844,6 +887,16 @@ impl App {
         if origin_workspace != self.workspace && !self.rail.contains(&origin_workspace) {
             return;
         }
+        let label = self.label_in(origin_workspace, &channel);
+        let entry = Entry {
+            id: None,
+            workspace: origin_workspace,
+            channel: channel.clone(),
+            thread_ts: thread_ts.clone(),
+            label,
+            text: entry_text,
+            at: post_at,
+        };
         let is_sample = self
             .workspace_fixtures(origin_workspace)
             .map_or(self.fixtures.sample, |fx| fx.sample);
@@ -852,19 +905,16 @@ impl App {
                 channel: channel.clone(),
                 post_at,
                 content,
-                thread_ts: thread_ts.clone(),
+                thread_ts,
+            });
+            self.in_flight_schedules.push(InFlightSchedule {
+                workspace: origin_workspace,
+                channel,
+                post_at,
+                entry: entry.clone(),
+                kind: InFlightScheduleKind::New { canceled: false },
             });
         }
-        let label = self.label_in(origin_workspace, &channel);
-        let entry = Entry {
-            id: None,
-            workspace: origin_workspace,
-            channel: channel.clone(),
-            thread_ts,
-            label,
-            text: entry_text,
-            at: post_at,
-        };
         self.drafts
             .update(cx, |drafts, cx| drafts.schedule(entry, cx));
         if self.workspace == origin_workspace {
@@ -958,6 +1008,603 @@ impl App {
                 channel: spec.channel,
                 text: spec.text,
             });
+        }
+    }
+
+    /// Handle `DraftsEvent::CancelScheduled`: delete a confirmed scheduled message on Slack, or
+    /// mark the matching in-flight optimistic `New` schedule as canceled so its late
+    /// `Event::MessageScheduled` confirmation deletes it in strict FIFO order.
+    pub(super) fn cancel_scheduled(&mut self, entry: &Entry) {
+        if let Some(id) = entry.id.clone() {
+            if let Some(bridge) = self.workspace_bridge(entry.workspace) {
+                bridge.send(MessagingCommand::DeleteScheduledMessage {
+                    channel: entry.channel.clone(),
+                    scheduled_message_id: id,
+                });
+            }
+        } else {
+            self.mark_in_flight_schedule_canceled(entry);
+        }
+    }
+
+    fn mark_in_flight_schedule_canceled(&mut self, entry: &Entry) {
+        let pos = self
+            .in_flight_schedules
+            .iter()
+            .position(|p| {
+                matches!(p.kind, InFlightScheduleKind::New { canceled: false })
+                    && p.workspace == entry.workspace
+                    && p.channel == entry.channel
+                    && p.post_at == entry.at
+                    && p.entry.thread_ts == entry.thread_ts
+                    && p.entry.text == entry.text
+            })
+            .or_else(|| {
+                self.in_flight_schedules.iter().position(|p| {
+                    matches!(p.kind, InFlightScheduleKind::New { canceled: false })
+                        && p.workspace == entry.workspace
+                        && p.channel == entry.channel
+                        && p.post_at == entry.at
+                })
+            });
+        if let Some(pos) = pos
+            && let InFlightScheduleKind::New { canceled } = &mut self.in_flight_schedules[pos].kind
+        {
+            *canceled = true;
+        }
+    }
+
+    fn has_pending_replacement_for(&self, entry: &Entry) -> bool {
+        self.in_flight_schedules.iter().any(|p| {
+            let InFlightScheduleKind::Replace { original, .. } = &p.kind else {
+                return false;
+            };
+            p.workspace == entry.workspace
+                && p.channel == entry.channel
+                && ((entry.id.is_some() && original.id == entry.id)
+                    || (original.at == entry.at
+                        && original.thread_ts == entry.thread_ts
+                        && original.text == entry.text))
+        })
+    }
+
+    fn is_scheduled_entry_in_flight(&self, entry: &Entry) -> bool {
+        let is_sample = self
+            .workspace_fixtures(entry.workspace)
+            .map_or(self.fixtures.sample, |fx| fx.sample);
+        if is_sample {
+            return false;
+        }
+        entry.id.is_none() || self.has_pending_replacement_for(entry)
+    }
+
+    /// Open a focused dialog to edit a pending scheduled message's text, running secret
+    /// detection and outgoing transforms on save before scheduling the updated text at the same
+    /// `entry.at` on `entry.workspace` and deleting the old message once Slack confirms it.
+    pub(super) fn edit_scheduled_message(
+        &mut self,
+        entry: Entry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_scheduled_entry_in_flight(&entry) {
+            notify(
+                "Still scheduling",
+                "Still scheduling \u{2014} try again in a moment",
+                window,
+                cx,
+            );
+            return;
+        }
+        let input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Edit scheduled message")
+                .auto_grow(3, 8)
+        });
+        input.update(cx, |state, cx| {
+            state.set_value(entry.text.clone(), window, cx);
+            let end = state.text().len();
+            state.set_selected_range(end..end, cx);
+        });
+        let initial_focus = input.read(cx).focus_handle(cx);
+        let subtitle = format!(
+            "{} \u{b7} sends {}",
+            entry.label,
+            crate::drafts::when_label(entry.at, now_secs())
+        );
+        let this = cx.weak_entity();
+        crate::ui::open_dialog_focused(window, cx, initial_focus, move |dialog, _, cx| {
+            let theme = cx.theme();
+            let (muted, bg) = (theme.muted_foreground, theme.background);
+            let input_save = input.clone();
+            let entry_save = entry.clone();
+            let this_save = this.clone();
+            dialog.title("Edit scheduled message").w(px(460.)).child(
+                v_flex()
+                    .gap_3()
+                    .p_4()
+                    .child(div().text_xs().text_color(muted).child(subtitle.clone()))
+                    .child(crate::ui::forms::text_input_box(&input, true, cx).bg(bg))
+                    .child(
+                        h_flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                preferences::form_button(
+                                    Button::new("sched-edit-cancel").outline().label("Cancel"),
+                                    cx,
+                                )
+                                .debug_selector(|| "sched-edit-cancel".to_owned())
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                            )
+                            .child(
+                                preferences::form_button(
+                                    Button::new("sched-edit-save").primary().label("Save"),
+                                    cx,
+                                )
+                                .debug_selector(|| "sched-edit-save".to_owned())
+                                .on_click(move |_, window, cx| {
+                                    let text = input_save.read(cx).value().trim().to_owned();
+                                    if text.is_empty() {
+                                        return;
+                                    }
+                                    window.close_dialog(cx);
+                                    let _ = this_save.update(cx, |app, cx| {
+                                        app.commit_edit_scheduled_message(
+                                            entry_save.clone(),
+                                            text,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                            ),
+                    ),
+            )
+        });
+    }
+
+    fn commit_edit_scheduled_message(
+        &mut self,
+        entry: Entry,
+        new_text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let origin_workspace = entry.workspace;
+        if origin_workspace != self.workspace && !self.rail.contains(&origin_workspace) {
+            return;
+        }
+        if !self.drafts.read(cx).has_matching_scheduled(&entry) {
+            notify(
+                "Scheduled message unavailable",
+                "That scheduled message is no longer pending.",
+                window,
+                cx,
+            );
+            return;
+        }
+        if entry.at <= now_secs() {
+            notify(
+                "Scheduled time has passed",
+                "Scheduled time has passed \u{2014} reschedule this message instead.",
+                window,
+                cx,
+            );
+            return;
+        }
+        let fixtures = self
+            .workspace_fixtures(origin_workspace)
+            .unwrap_or_else(|| self.fixtures.clone());
+        let (content, entry_text) = prepare_scheduled_payload(&new_text, &fixtures, cx);
+        let post_at = entry.at;
+        let replacement = ScheduledReplacement {
+            original: entry,
+            content,
+            entry_text,
+            post_at,
+            toast_title: "Scheduled message updated",
+            toast_body: format!(
+                "Sends {}. See Drafts & sent.",
+                crate::drafts::when_label(post_at, now_secs())
+            ),
+        };
+        if composer::outgoing_guard_prefs(cx).warn_before_sending_secrets {
+            let matches = slackless_core::detect_secrets(&replacement.content.text);
+            if !matches.is_empty() {
+                let pending = Rc::new(RefCell::new(Some(replacement)));
+                let this_send = cx.weak_entity();
+                composer::confirm_secret_send_dialog(
+                    matches,
+                    window,
+                    cx,
+                    {
+                        let pending = Rc::clone(&pending);
+                        move |window, cx| {
+                            if let Some(rep) = pending.borrow_mut().take() {
+                                let _ = this_send.update(cx, |app, cx| {
+                                    app.finish_replace_scheduled(rep, window, cx);
+                                });
+                            }
+                        }
+                    },
+                    move |_, _| {
+                        // Canceled secret confirmation: drop pending edit and leave the original
+                        // scheduled entry intact in DraftsView and on Slack.
+                        let _ = pending.borrow_mut().take();
+                    },
+                );
+                return;
+            }
+        }
+        self.finish_replace_scheduled(replacement, window, cx);
+    }
+
+    /// Open the custom schedule datetime picker to move a pending scheduled message to a new
+    /// future delivery time, scheduling the replacement first and deleting the old scheduled
+    /// message on `entry.workspace` once Slack confirms it.
+    pub(super) fn reschedule_scheduled_message(
+        &mut self,
+        entry: Entry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_scheduled_entry_in_flight(&entry) {
+            notify(
+                "Still scheduling",
+                "Still scheduling \u{2014} try again in a moment",
+                window,
+                cx,
+            );
+            return;
+        }
+        let this = cx.weak_entity();
+        crate::later::open_custom_datetime_dialog(
+            "Reschedule message",
+            "Choose a local date (YYYY-MM-DD) and 24-hour time (HH:MM) in the future.",
+            "Reschedule",
+            window,
+            cx,
+            move |new_post_at, ds, ts, window, cx| {
+                let _ = this.update(cx, |app, cx| {
+                    app.commit_reschedule_scheduled_message(
+                        entry.clone(),
+                        new_post_at,
+                        format!("on {ds} at {ts}"),
+                        window,
+                        cx,
+                    );
+                });
+            },
+        );
+    }
+
+    fn commit_reschedule_scheduled_message(
+        &mut self,
+        entry: Entry,
+        new_post_at: u64,
+        when_label: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let origin_workspace = entry.workspace;
+        if origin_workspace != self.workspace && !self.rail.contains(&origin_workspace) {
+            return;
+        }
+        if !self.drafts.read(cx).has_matching_scheduled(&entry) {
+            notify(
+                "Scheduled message unavailable",
+                "That scheduled message is no longer pending.",
+                window,
+                cx,
+            );
+            return;
+        }
+        let fixtures = self
+            .workspace_fixtures(origin_workspace)
+            .unwrap_or_else(|| self.fixtures.clone());
+        let (content, entry_text) = prepare_scheduled_payload(&entry.text, &fixtures, cx);
+        self.finish_replace_scheduled(
+            ScheduledReplacement {
+                original: entry,
+                content,
+                entry_text,
+                post_at: new_post_at,
+                toast_title: "Message rescheduled",
+                toast_body: format!("Sends {when_label}. See Drafts & sent."),
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn finish_replace_scheduled(
+        &mut self,
+        rep: ScheduledReplacement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ScheduledReplacement {
+            original,
+            content,
+            entry_text,
+            post_at,
+            toast_title,
+            toast_body,
+        } = rep;
+        let origin_workspace = original.workspace;
+        if origin_workspace != self.workspace && !self.rail.contains(&origin_workspace) {
+            return;
+        }
+        if !self.drafts.read(cx).has_matching_scheduled(&original) {
+            notify(
+                "Scheduled message unavailable",
+                "That scheduled message is no longer pending.",
+                window,
+                cx,
+            );
+            return;
+        }
+        if post_at <= now_secs() {
+            notify(
+                "Scheduled time has passed",
+                "Scheduled time has passed \u{2014} reschedule this message instead.",
+                window,
+                cx,
+            );
+            return;
+        }
+        let label = if original.label.is_empty() {
+            self.label_in(origin_workspace, &original.channel)
+        } else {
+            original.label.clone()
+        };
+        let replacement = Entry {
+            id: None,
+            workspace: origin_workspace,
+            channel: original.channel.clone(),
+            thread_ts: original.thread_ts.clone(),
+            label,
+            text: entry_text,
+            at: post_at,
+        };
+        let is_sample = self
+            .workspace_fixtures(origin_workspace)
+            .map_or(self.fixtures.sample, |fx| fx.sample);
+        if is_sample {
+            let removed = self.drafts.update(cx, |drafts, cx| {
+                drafts.replace_scheduled_entry(&original, replacement, cx)
+            });
+            if removed.is_none() {
+                notify(
+                    "Scheduled message unavailable",
+                    "That scheduled message is no longer pending.",
+                    window,
+                    cx,
+                );
+                return;
+            }
+            cx.notify();
+            notify(toast_title, toast_body, window, cx);
+            return;
+        }
+        if original.id.is_none() || self.has_pending_replacement_for(&original) {
+            notify(
+                "Still scheduling",
+                "Still scheduling \u{2014} try again in a moment",
+                window,
+                cx,
+            );
+            return;
+        }
+        let Some(bridge) = self.workspace_bridge(origin_workspace) else {
+            return;
+        };
+        // Schedule-first, delete-on-confirm: keep `original` intact in `DraftsView` and on Slack
+        // until `Event::MessageScheduled` confirms the replacement, so a failed `chat.scheduleMessage`
+        // can never lose the user's original scheduled message.
+        let channel = original.channel.clone();
+        bridge.send(MessagingCommand::ScheduleMessage {
+            channel: channel.clone(),
+            post_at,
+            content,
+            thread_ts: original.thread_ts.clone(),
+        });
+        self.in_flight_schedules.push(InFlightSchedule {
+            workspace: origin_workspace,
+            channel,
+            post_at,
+            entry: replacement,
+            kind: InFlightScheduleKind::Replace {
+                original,
+                toast_title,
+                toast_body,
+            },
+        });
+        cx.notify();
+    }
+
+    /// Handle `Event::MessageScheduled` for either the active or a background workspace in strict
+    /// per-workspace FIFO order across regular schedules, canceled optimistic schedules, and
+    /// schedule-first Edit/Reschedule replacements.
+    pub(in crate::app) fn on_message_scheduled(
+        &mut self,
+        ws_index: usize,
+        channel: &ChannelId,
+        scheduled_message_id: &str,
+        post_at: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_active = ws_index == self.workspace;
+        if let Some(pos) = self
+            .in_flight_schedules
+            .iter()
+            .position(|p| p.workspace == ws_index && p.channel == *channel && p.post_at == post_at)
+        {
+            let pending = self.in_flight_schedules.remove(pos);
+            match pending.kind {
+                InFlightScheduleKind::New { canceled: true } => {
+                    self.drafts.update(cx, |drafts, _| {
+                        drafts.discard_canceled_optimistic(ws_index, channel, post_at);
+                    });
+                    if let Some(bridge) = self.workspace_bridge(ws_index) {
+                        bridge.send(MessagingCommand::DeleteScheduledMessage {
+                            channel: channel.clone(),
+                            scheduled_message_id: scheduled_message_id.to_owned(),
+                        });
+                    }
+                    cx.notify();
+                    return;
+                }
+                InFlightScheduleKind::New { canceled: false } => {
+                    let confirmed = self.drafts.update(cx, |drafts, cx| {
+                        drafts.confirm_optimistic_entry(
+                            &pending.entry,
+                            scheduled_message_id.to_owned(),
+                            cx,
+                        )
+                    });
+                    if !confirmed
+                        && let Some(guard) = self.ws.pending_send_guard.as_ref()
+                        && let Ok(mut slot) = guard.try_borrow_mut()
+                        && let Some(msg) = slot.as_mut()
+                        && let OutgoingOrigin::Scheduled(entry) = &mut msg.origin
+                        && entry.id.is_none()
+                        && entry.workspace == ws_index
+                        && entry.channel == *channel
+                        && entry.at == post_at
+                    {
+                        entry.id = Some(scheduled_message_id.to_owned());
+                        self.drafts.update(cx, |drafts, _| {
+                            drafts.discard_canceled_optimistic(ws_index, channel, post_at);
+                        });
+                    }
+                    if confirmed && is_active {
+                        notify(
+                            "Message scheduled",
+                            format!("Sends {}.", crate::drafts::when_label(post_at, now_secs())),
+                            window,
+                            cx,
+                        );
+                    }
+                    cx.notify();
+                    return;
+                }
+                InFlightScheduleKind::Replace {
+                    original,
+                    toast_title,
+                    toast_body,
+                } => {
+                    let mut confirmed = pending.entry;
+                    confirmed.id = Some(scheduled_message_id.to_owned());
+                    let removed = self.drafts.update(cx, |drafts, cx| {
+                        let removed = drafts.take_matching_scheduled(
+                            original.workspace,
+                            &original.channel,
+                            original.at,
+                            original.id.as_deref(),
+                            original.thread_ts.as_ref(),
+                            &original.text,
+                            cx,
+                        );
+                        if removed.is_some() {
+                            drafts.schedule(confirmed, cx);
+                        }
+                        removed
+                    });
+                    if let Some(removed) = removed {
+                        if let Some(old_id) = removed.id.or(original.id)
+                            && let Some(bridge) = self.workspace_bridge(ws_index)
+                        {
+                            bridge.send(MessagingCommand::DeleteScheduledMessage {
+                                channel: original.channel,
+                                scheduled_message_id: old_id,
+                            });
+                        }
+                        notify(toast_title, toast_body, window, cx);
+                    } else if let Some(bridge) = self.workspace_bridge(ws_index) {
+                        // Original was canceled or sent-now while the replacement was in flight:
+                        // do not resurrect it in `DraftsView`, and delete the orphaned replacement
+                        // on Slack immediately.
+                        bridge.send(MessagingCommand::DeleteScheduledMessage {
+                            channel: channel.clone(),
+                            scheduled_message_id: scheduled_message_id.to_owned(),
+                        });
+                    }
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        // Fallback for callers that scheduled directly into `DraftsView` without going through
+        // `App::schedule_at` / `finish_replace_scheduled`.
+        let consumed_canceled = self.drafts.update(cx, |drafts, cx| {
+            drafts.consume_canceled_optimistic(ws_index, channel, post_at, scheduled_message_id, cx)
+        });
+        if consumed_canceled {
+            cx.notify();
+            return;
+        }
+        self.drafts.update(cx, |drafts, cx| {
+            drafts.confirm_scheduled(
+                ws_index,
+                channel,
+                post_at,
+                scheduled_message_id.to_owned(),
+                cx,
+            );
+        });
+        if is_active {
+            notify(
+                "Message scheduled",
+                format!("Sends {}.", crate::drafts::when_label(post_at, now_secs())),
+                window,
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    /// Handle a `chat.scheduleMessage:` error for `ws_index`: pop ONLY the oldest in-flight
+    /// schedule request (FIFO) for `ws_index`, dropping only that failed optimistic entry (or
+    /// leaving `original` intact if it was a replacement) without clobbering concurrently
+    /// in-flight schedules or replacements. Returns `true` if the failed request was a
+    /// schedule-first replacement.
+    pub(in crate::app) fn on_schedule_message_error(
+        &mut self,
+        ws_index: usize,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(pos) = self
+            .in_flight_schedules
+            .iter()
+            .position(|p| p.workspace == ws_index)
+        {
+            let pending = self.in_flight_schedules.remove(pos);
+            match pending.kind {
+                InFlightScheduleKind::New { canceled: false } => {
+                    self.drafts.update(cx, |drafts, cx| {
+                        drafts.drop_one_pending_scheduled(&pending.entry, cx);
+                    });
+                    false
+                }
+                InFlightScheduleKind::New { canceled: true } => {
+                    self.drafts.update(cx, |drafts, _| {
+                        drafts.discard_canceled_optimistic(
+                            ws_index,
+                            &pending.channel,
+                            pending.post_at,
+                        );
+                    });
+                    false
+                }
+                InFlightScheduleKind::Replace { .. } => true,
+            }
+        } else {
+            self.drafts
+                .update(cx, |drafts, cx| drafts.drop_pending_scheduled(ws_index, cx));
+            false
         }
     }
 
@@ -2041,14 +2688,17 @@ impl App {
             origin,
         } = msg;
         let from_unreads = matches!(origin, OutgoingOrigin::UnreadsReply);
-        if let OutgoingOrigin::Scheduled(entry) = origin
-            && let Some(id) = entry.id
-            && let Some(bridge) = self.workspace_bridge(entry.workspace)
-        {
-            bridge.send(MessagingCommand::DeleteScheduledMessage {
-                channel: entry.channel,
-                scheduled_message_id: id,
-            });
+        if let OutgoingOrigin::Scheduled(entry) = origin {
+            if let Some(id) = entry.id {
+                if let Some(bridge) = self.workspace_bridge(entry.workspace) {
+                    bridge.send(MessagingCommand::DeleteScheduledMessage {
+                        channel: entry.channel,
+                        scheduled_message_id: id,
+                    });
+                }
+            } else {
+                self.mark_in_flight_schedule_canceled(&entry);
+            }
         }
         let Some(thread_ts) = thread_ts else {
             let unreads_ch = (from_unreads && origin_ws == self.workspace).then(|| channel.clone());
@@ -5004,6 +5654,1551 @@ mod tests {
                 Some("restored to ws A draft")
             );
             assert!(a.drafts.read(cx).draft(1, &ch_b).is_none());
+        });
+    }
+
+    #[gpui_kit::gpui::test]
+    fn edit_scheduled_message_updates_text_with_guards_and_preserves_on_cancel(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+        use std::rc::Rc;
+        use std::sync::{Arc, Mutex};
+
+        use gpui_kit::base::Root;
+        use gpui_kit::component::WindowExt as _;
+        use slackless_core::auth::Session;
+        use slackless_core::store::Store;
+        use slackless_core::types::{Team, TeamId};
+        use slackless_core::{Command, Event, MessagingCommand, SharedStore};
+
+        use super::{App, CoreBridge};
+        use crate::drafts::{DraftsEvent, Entry, now_secs};
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let make_bridge = |team: &str, name: &str, ch_id: &str, cx: &mut gpui::App| {
+            let mut store = Store::open_in_memory().expect("in-memory store");
+            let team_id = TeamId::from(team);
+            store
+                .upsert_team(
+                    &team_id,
+                    &Team {
+                        id: team_id.clone(),
+                        name: name.into(),
+                        domain: name.to_ascii_lowercase(),
+                        ..Default::default()
+                    },
+                )
+                .expect("upsert team");
+            store
+                .upsert_conversation(
+                    &team_id,
+                    &Conversation {
+                        id: ChannelId::from(ch_id),
+                        name: Some("general".into()),
+                        is_channel: true,
+                        is_member: true,
+                        ..Default::default()
+                    },
+                )
+                .expect("upsert channel");
+            let shared: SharedStore = Arc::new(Mutex::new(store));
+            let session = Session {
+                team_id,
+                user_id: UserId::from("U0ME"),
+                workspace_url: format!("https://{}.slack.com", name.to_ascii_lowercase()),
+                xoxc_token: "xoxc-test".into(),
+                d_cookie: "xoxd-test".into(),
+            };
+            CoreBridge::test_harness(session, shared, cx)
+        };
+
+        let ch_a = ChannelId::from("C0EDIT_A");
+        let (bridge_a, handle_a) = cx.update(|cx| make_bridge("T0EDIT_A", "Alpha", "C0EDIT_A", cx));
+        let (bridge_b, handle_b) = cx.update(|cx| make_bridge("T0EDIT_B", "Beta", "C0EDIT_B", cx));
+
+        let mut fx_a = bridge_a.snapshot(&HashMap::new()).expect("snapshot A");
+        fx_a.set_rail_workspaces(vec![
+            Team {
+                id: TeamId::from("T0EDIT_A"),
+                name: "Alpha".into(),
+                domain: "alpha".into(),
+                ..Default::default()
+            },
+            Team {
+                id: TeamId::from("T0EDIT_B"),
+                name: "Beta".into(),
+                domain: "beta".into(),
+                ..Default::default()
+            },
+        ]);
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new_multi(Arc::new(fx_a), vec![bridge_a, bridge_b], window, cx);
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted App");
+        vcx.run_until_parked();
+        handle_a.drain_commands();
+        handle_b.drain_commands();
+
+        let post_at = now_secs() + 48 * 3_600;
+        let entry = Entry {
+            id: Some("Q_EDIT_1".into()),
+            workspace: 0,
+            channel: ch_a.clone(),
+            thread_ts: None,
+            label: "# general".into(),
+            text: "initial note".into(),
+            at: post_at,
+        };
+        vcx.update(|_, cx| {
+            let drafts = app.read(cx).drafts.clone();
+            drafts.update(cx, |d, cx| d.schedule(entry.clone(), cx));
+        });
+
+        // 1. Canceling the edit dialog leaves the original entry intact and emits no commands.
+        vcx.update(|_, cx| {
+            let drafts = app.read(cx).drafts.clone();
+            drafts.update(cx, |_, cx| {
+                cx.emit(DraftsEvent::EditScheduled(entry.clone()))
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(
+                window.has_active_dialog(cx),
+                "DraftsEvent::EditScheduled must open edit dialog"
+            );
+        });
+        let cancel_pt = vcx
+            .debug_bounds("sched-edit-cancel")
+            .expect("sched-edit-cancel button")
+            .center();
+        vcx.simulate_click(cancel_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            assert!(!window.has_active_dialog(cx));
+            let rows = app.read(cx).drafts.read(cx).scheduled_for_channel(0, &ch_a);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].1.id.as_deref(), Some("Q_EDIT_1"));
+            assert_eq!(rows[0].1.text, "initial note");
+        });
+        assert!(
+            !handle_a.drain_commands().iter().any(|c| matches!(
+                c,
+                Command::Messaging(
+                    MessagingCommand::DeleteScheduledMessage { .. }
+                        | MessagingCommand::ScheduleMessage { .. }
+                )
+            )),
+            "canceling edit dialog must not delete or reschedule"
+        );
+
+        // 2. Saving edited text with a secret opens confirmation; canceling the secret dialog
+        //    must NEVER delete the original scheduled message or emit ScheduleMessage.
+        let secret_suffix = format!(" AKIA{}", "IOSFODNN7EXAMPLE");
+        vcx.update(|_, cx| {
+            let drafts = app.read(cx).drafts.clone();
+            drafts.update(cx, |_, cx| {
+                cx.emit(DraftsEvent::EditScheduled(entry.clone()))
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(window.has_active_dialog(cx));
+        });
+        vcx.simulate_input(&secret_suffix);
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let save_pt = vcx
+            .debug_bounds("sched-edit-save")
+            .expect("sched-edit-save button")
+            .center();
+        vcx.simulate_click(save_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(
+                window.has_active_dialog(cx),
+                "secret in edited scheduled message must open confirmation dialog"
+            );
+        });
+        assert!(
+            !handle_a.drain_commands().iter().any(|c| matches!(
+                c,
+                Command::Messaging(
+                    MessagingCommand::DeleteScheduledMessage { .. }
+                        | MessagingCommand::ScheduleMessage { .. }
+                )
+            )),
+            "DeleteScheduledMessage and ScheduleMessage must wait for secret confirmation"
+        );
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            assert!(!window.has_active_dialog(cx));
+            let rows = app.read(cx).drafts.read(cx).scheduled_for_channel(0, &ch_a);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].1.id.as_deref(), Some("Q_EDIT_1"));
+            assert_eq!(rows[0].1.text, "initial note");
+        });
+        assert!(
+            !handle_a.drain_commands().iter().any(|c| matches!(
+                c,
+                Command::Messaging(
+                    MessagingCommand::DeleteScheduledMessage { .. }
+                        | MessagingCommand::ScheduleMessage { .. }
+                )
+            )),
+            "canceling secret confirmation must leave original scheduled message intact"
+        );
+
+        // 3. Confirming the secret dialog (while viewing workspace 1) is schedule-first:
+        //    only ScheduleMessage (with stripped tracking params) is sent to workspace 0, while
+        //    Q_EDIT_1 stays intact until Event::MessageScheduled confirms the replacement on the
+        //    background workspace and triggers DeleteScheduledMessage(Q_EDIT_1).
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.switch_workspace(1, window, cx);
+                a.edit_scheduled_message(entry.clone(), window, cx);
+            });
+            let _ = window.draw(cx);
+            assert!(window.has_active_dialog(cx));
+        });
+        handle_a.drain_commands();
+        handle_b.drain_commands();
+        vcx.simulate_input(&format!(
+            " https://example.com/doc?utm_source=tw&id=7{secret_suffix}"
+        ));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let save_pt2 = vcx
+            .debug_bounds("sched-edit-save")
+            .expect("sched-edit-save button")
+            .center();
+        vcx.simulate_click(save_pt2, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(window.has_active_dialog(cx));
+        });
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+
+        let cmds_a = handle_a.drain_commands();
+        let cmds_b = handle_b.drain_commands();
+        assert!(
+            !cmds_b.iter().any(|c| matches!(
+                c,
+                Command::Messaging(
+                    MessagingCommand::DeleteScheduledMessage { .. }
+                        | MessagingCommand::ScheduleMessage { .. }
+                )
+            )),
+            "editing workspace 0 scheduled entry must not dispatch to workspace 1: {cmds_b:?}"
+        );
+        assert!(
+            !cmds_a.iter().any(|c| matches!(
+                c,
+                Command::Messaging(MessagingCommand::DeleteScheduledMessage { .. })
+            )),
+            "schedule-first edit must NOT delete Q_EDIT_1 before Event::MessageScheduled confirms: {cmds_a:?}"
+        );
+        let edited_content = cmds_a
+            .iter()
+            .find_map(|c| match c {
+                Command::Messaging(MessagingCommand::ScheduleMessage {
+                    channel,
+                    post_at: got_at,
+                    content,
+                    thread_ts: None,
+                }) if channel == &ch_a && *got_at == post_at => Some(content.clone()),
+                _ => None,
+            })
+            .expect("confirmed edit must schedule replacement at same post_at on workspace 0");
+        assert!(
+            edited_content.text.contains("initial note")
+                && edited_content.text.contains("https://example.com/doc?id=7")
+                && !edited_content.text.contains("utm_source"),
+            "edited ScheduleMessage must strip tracking params: {:?}",
+            edited_content.text
+        );
+        // Original entry remains intact in DraftsView until Slack confirms the replacement.
+        vcx.read(|cx| {
+            let rows = app.read(cx).drafts.read(cx).scheduled_for_channel(0, &ch_a);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].1.id.as_deref(), Some("Q_EDIT_1"));
+            assert_eq!(rows[0].1.text, "initial note");
+        });
+
+        // Once Slack confirms the replacement on background workspace 0, DraftsView swaps in
+        // Q_EDIT_2 and workspace 0's bridge dispatches DeleteScheduledMessage(Q_EDIT_1).
+        vcx.update(|_, cx| {
+            handle_a.emit(
+                Event::MessageScheduled {
+                    channel: ch_a.clone(),
+                    scheduled_message_id: "Q_EDIT_2".into(),
+                    post_at,
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+
+        let confirm_cmds_a = handle_a.drain_commands();
+        let confirm_cmds_b = handle_b.drain_commands();
+        assert!(
+            confirm_cmds_a.iter().any(|c| matches!(
+                c,
+                Command::Messaging(MessagingCommand::DeleteScheduledMessage {
+                    channel,
+                    scheduled_message_id,
+                }) if channel == &ch_a && scheduled_message_id == "Q_EDIT_1"
+            )),
+            "Event::MessageScheduled on background workspace 0 must delete old Q_EDIT_1: {confirm_cmds_a:?}"
+        );
+        assert!(
+            !confirm_cmds_b.iter().any(|c| matches!(
+                c,
+                Command::Messaging(MessagingCommand::DeleteScheduledMessage { .. })
+            )),
+            "delete-on-confirm must target origin workspace 0, never workspace 1: {confirm_cmds_b:?}"
+        );
+        vcx.read(|cx| {
+            let rows = app.read(cx).drafts.read(cx).scheduled_for_channel(0, &ch_a);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].1.id.as_deref(), Some("Q_EDIT_2"));
+            assert_eq!(rows[0].1.at, post_at);
+            assert!(
+                rows[0].1.text.contains("https://example.com/doc?id=7")
+                    && !rows[0].1.text.contains("utm_source"),
+                "DraftsView entry must store stripped updated text: {:?}",
+                rows[0].1.text
+            );
+        });
+    }
+
+    #[gpui_kit::gpui::test]
+    fn reschedule_scheduled_message_replaces_entry_and_targets_origin_workspace(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+        use std::rc::Rc;
+        use std::sync::{Arc, Mutex};
+
+        use gpui_kit::base::Root;
+        use gpui_kit::component::WindowExt as _;
+        use slackless_core::auth::Session;
+        use slackless_core::store::Store;
+        use slackless_core::types::{Team, TeamId, Ts};
+        use slackless_core::{Command, Event, MessagingCommand, SharedStore};
+
+        use super::{App, CoreBridge};
+        use crate::drafts::{DraftsEvent, Entry, now_secs};
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let make_bridge = |team: &str, name: &str, ch_id: &str, cx: &mut gpui::App| {
+            let mut store = Store::open_in_memory().expect("in-memory store");
+            let team_id = TeamId::from(team);
+            store
+                .upsert_team(
+                    &team_id,
+                    &Team {
+                        id: team_id.clone(),
+                        name: name.into(),
+                        domain: name.to_ascii_lowercase(),
+                        ..Default::default()
+                    },
+                )
+                .expect("upsert team");
+            store
+                .upsert_conversation(
+                    &team_id,
+                    &Conversation {
+                        id: ChannelId::from(ch_id),
+                        name: Some("general".into()),
+                        is_channel: true,
+                        is_member: true,
+                        ..Default::default()
+                    },
+                )
+                .expect("upsert channel");
+            let shared: SharedStore = Arc::new(Mutex::new(store));
+            let session = Session {
+                team_id,
+                user_id: UserId::from("U0ME"),
+                workspace_url: format!("https://{}.slack.com", name.to_ascii_lowercase()),
+                xoxc_token: "xoxc-test".into(),
+                d_cookie: "xoxd-test".into(),
+            };
+            CoreBridge::test_harness(session, shared, cx)
+        };
+
+        let ch_a = ChannelId::from("C0RESCHED_A");
+        let (bridge_a, handle_a) =
+            cx.update(|cx| make_bridge("T0RESCHED_A", "Alpha", "C0RESCHED_A", cx));
+        let (bridge_b, handle_b) =
+            cx.update(|cx| make_bridge("T0RESCHED_B", "Beta", "C0RESCHED_B", cx));
+
+        let mut fx_a = bridge_a.snapshot(&HashMap::new()).expect("snapshot A");
+        fx_a.set_rail_workspaces(vec![
+            Team {
+                id: TeamId::from("T0RESCHED_A"),
+                name: "Alpha".into(),
+                domain: "alpha".into(),
+                ..Default::default()
+            },
+            Team {
+                id: TeamId::from("T0RESCHED_B"),
+                name: "Beta".into(),
+                domain: "beta".into(),
+                ..Default::default()
+            },
+        ]);
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new_multi(Arc::new(fx_a), vec![bridge_a, bridge_b], window, cx);
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted App");
+        vcx.run_until_parked();
+        handle_a.drain_commands();
+        handle_b.drain_commands();
+
+        let old_post_at = now_secs() + 48 * 3_600;
+        let root_ts = Ts::from("1760000100.000100");
+        let top_entry = Entry {
+            id: Some("Q_RESCHED_TOP".into()),
+            workspace: 0,
+            channel: ch_a.clone(),
+            thread_ts: None,
+            label: "# general".into(),
+            text: "top-level follow-up".into(),
+            at: old_post_at,
+        };
+        let thread_entry = Entry {
+            id: Some("Q_RESCHED_THREAD".into()),
+            workspace: 0,
+            channel: ch_a.clone(),
+            thread_ts: Some(root_ts.clone()),
+            label: "# general".into(),
+            text: "thread follow-up".into(),
+            at: old_post_at + 600,
+        };
+        vcx.update(|_, cx| {
+            let drafts = app.read(cx).drafts.clone();
+            drafts.update(cx, |d, cx| {
+                d.schedule(top_entry.clone(), cx);
+                d.schedule(thread_entry.clone(), cx);
+            });
+        });
+
+        // 1. Canceling the reschedule picker leaves original entries intact and emits no commands.
+        vcx.update(|_, cx| {
+            let drafts = app.read(cx).drafts.clone();
+            drafts.update(cx, |_, cx| {
+                cx.emit(DraftsEvent::RescheduleScheduled(top_entry.clone()));
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(
+                window.has_active_dialog(cx),
+                "DraftsEvent::RescheduleScheduled must open custom datetime picker"
+            );
+        });
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            assert!(!window.has_active_dialog(cx));
+            let rows = app.read(cx).drafts.read(cx).scheduled_for_channel(0, &ch_a);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].1.id.as_deref(), Some("Q_RESCHED_TOP"));
+            assert_eq!(rows[0].1.at, old_post_at);
+        });
+        assert!(
+            !handle_a.drain_commands().iter().any(|c| matches!(
+                c,
+                Command::Messaging(
+                    MessagingCommand::DeleteScheduledMessage { .. }
+                        | MessagingCommand::ScheduleMessage { .. }
+                )
+            )),
+            "canceling reschedule dialog must not emit DeleteScheduledMessage or ScheduleMessage"
+        );
+
+        // 2. Confirming reschedule for a workspace-0 entry while viewing workspace 1 is
+        //    schedule-first: ONLY ScheduleMessage is dispatched to ws 0, keeping Q_RESCHED_TOP
+        //    intact until Event::MessageScheduled confirms on background ws 0 and triggers delete.
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| a.switch_workspace(1, window, cx));
+            let drafts = app.read(cx).drafts.clone();
+            drafts.update(cx, |_, cx| {
+                cx.emit(DraftsEvent::RescheduleScheduled(top_entry.clone()));
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(window.has_active_dialog(cx));
+        });
+        handle_a.drain_commands();
+        handle_b.drain_commands();
+        let save_pt = vcx
+            .debug_bounds("custom-datetime-save")
+            .expect("custom-datetime-save button")
+            .center();
+        vcx.simulate_click(save_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+
+        let cmds_a = handle_a.drain_commands();
+        let cmds_b = handle_b.drain_commands();
+        assert!(
+            !cmds_b.iter().any(|c| matches!(
+                c,
+                Command::Messaging(
+                    MessagingCommand::DeleteScheduledMessage { .. }
+                        | MessagingCommand::ScheduleMessage { .. }
+                )
+            )),
+            "rescheduling workspace 0 entry must not dispatch to workspace 1: {cmds_b:?}"
+        );
+        assert!(
+            !cmds_a.iter().any(|c| matches!(
+                c,
+                Command::Messaging(MessagingCommand::DeleteScheduledMessage { .. })
+            )),
+            "schedule-first reschedule must NOT delete Q_RESCHED_TOP before confirmation: {cmds_a:?}"
+        );
+        let new_post_at = cmds_a
+            .iter()
+            .find_map(|c| match c {
+                Command::Messaging(MessagingCommand::ScheduleMessage {
+                    channel,
+                    post_at,
+                    content,
+                    thread_ts: None,
+                }) if channel == &ch_a && content.text == "top-level follow-up" => Some(*post_at),
+                _ => None,
+            })
+            .expect("reschedule must emit ScheduleMessage with preserved text on workspace 0");
+        assert!(
+            new_post_at > now_secs() && new_post_at != old_post_at,
+            "rescheduled post_at must be a new future timestamp: new={new_post_at}, old={old_post_at}"
+        );
+        vcx.read(|cx| {
+            let drafts = app.read(cx).drafts.read(cx);
+            assert_eq!(drafts.scheduled_count(), 2);
+            let rows = drafts.scheduled_for_channel(0, &ch_a);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].1.id.as_deref(), Some("Q_RESCHED_TOP"));
+            assert_eq!(rows[0].1.at, old_post_at);
+        });
+
+        // Confirm on background workspace 0 -> swaps entry and dispatches DeleteScheduledMessage.
+        vcx.update(|_, cx| {
+            handle_a.emit(
+                Event::MessageScheduled {
+                    channel: ch_a.clone(),
+                    scheduled_message_id: "Q_RESCHED_TOP_NEW".into(),
+                    post_at: new_post_at,
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        let confirm_top_cmds = handle_a.drain_commands();
+        assert!(
+            confirm_top_cmds.iter().any(|c| matches!(
+                c,
+                Command::Messaging(MessagingCommand::DeleteScheduledMessage {
+                    channel,
+                    scheduled_message_id,
+                }) if channel == &ch_a && scheduled_message_id == "Q_RESCHED_TOP"
+            )),
+            "background Event::MessageScheduled must delete old Q_RESCHED_TOP: {confirm_top_cmds:?}"
+        );
+        vcx.read(|cx| {
+            let drafts = app.read(cx).drafts.read(cx);
+            assert_eq!(drafts.scheduled_count(), 2);
+            let rows = drafts.scheduled_for_channel(0, &ch_a);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].1.id.as_deref(), Some("Q_RESCHED_TOP_NEW"));
+            assert_eq!(rows[0].1.text, "top-level follow-up");
+            assert_eq!(rows[0].1.at, new_post_at);
+        });
+
+        // 3. Rescheduling a scheduled thread reply preserves `thread_ts` cleanly and deletes
+        //    Q_RESCHED_THREAD only after Event::MessageScheduled confirms.
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.reschedule_scheduled_message(thread_entry.clone(), window, cx);
+            });
+            let _ = window.draw(cx);
+            assert!(window.has_active_dialog(cx));
+        });
+        let save_pt2 = vcx
+            .debug_bounds("custom-datetime-save")
+            .expect("custom-datetime-save button")
+            .center();
+        vcx.simulate_click(save_pt2, gpui::Modifiers::default());
+        vcx.run_until_parked();
+
+        let thread_cmds = handle_a.drain_commands();
+        assert!(
+            !thread_cmds.iter().any(|c| matches!(
+                c,
+                Command::Messaging(MessagingCommand::DeleteScheduledMessage { .. })
+            )),
+            "schedule-first thread reschedule must NOT delete Q_RESCHED_THREAD before confirmation: {thread_cmds:?}"
+        );
+        let new_thread_post_at = thread_cmds
+            .iter()
+            .find_map(|c| match c {
+                Command::Messaging(MessagingCommand::ScheduleMessage {
+                    channel,
+                    post_at,
+                    content,
+                    thread_ts: Some(got_root),
+                }) if channel == &ch_a
+                    && *post_at > now_secs()
+                    && *post_at != old_post_at + 600
+                    && content.text == "thread follow-up"
+                    && got_root == &root_ts =>
+                {
+                    Some(*post_at)
+                }
+                _ => None,
+            })
+            .expect("reschedule must preserve thread_ts on replacement ScheduleMessage");
+
+        vcx.update(|_, cx| {
+            handle_a.emit(
+                Event::MessageScheduled {
+                    channel: ch_a.clone(),
+                    scheduled_message_id: "Q_RESCHED_THREAD_NEW".into(),
+                    post_at: new_thread_post_at,
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        let confirm_thread_cmds = handle_a.drain_commands();
+        assert!(
+            confirm_thread_cmds.iter().any(|c| matches!(
+                c,
+                Command::Messaging(MessagingCommand::DeleteScheduledMessage {
+                    channel,
+                    scheduled_message_id,
+                }) if channel == &ch_a && scheduled_message_id == "Q_RESCHED_THREAD"
+            )),
+            "confirmed thread reschedule must delete old Q_RESCHED_THREAD: {confirm_thread_cmds:?}"
+        );
+        vcx.read(|cx| {
+            assert_eq!(app.read(cx).drafts.read(cx).scheduled_count(), 2);
+        });
+    }
+
+    #[gpui_kit::gpui::test]
+    fn scheduled_edit_and_reschedule_safety_invariants(cx: &mut gpui::TestAppContext) {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+        use std::rc::Rc;
+        use std::sync::{Arc, Mutex};
+
+        use gpui_kit::base::Root;
+        use gpui_kit::component::WindowExt as _;
+        use slackless_core::auth::Session;
+        use slackless_core::store::Store;
+        use slackless_core::types::{Team, TeamId};
+        use slackless_core::{Command, Event, MessagingCommand, SharedStore};
+
+        use super::{App, CoreBridge};
+        use crate::drafts::{Entry, now_secs};
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let make_bridge = |team: &str, name: &str, ch_id: &str, cx: &mut gpui::App| {
+            let mut store = Store::open_in_memory().expect("in-memory store");
+            let team_id = TeamId::from(team);
+            store
+                .upsert_team(
+                    &team_id,
+                    &Team {
+                        id: team_id.clone(),
+                        name: name.into(),
+                        domain: name.to_ascii_lowercase(),
+                        ..Default::default()
+                    },
+                )
+                .expect("upsert team");
+            store
+                .upsert_conversation(
+                    &team_id,
+                    &Conversation {
+                        id: ChannelId::from(ch_id),
+                        name: Some("general".into()),
+                        is_channel: true,
+                        is_member: true,
+                        ..Default::default()
+                    },
+                )
+                .expect("upsert channel");
+            let shared: SharedStore = Arc::new(Mutex::new(store));
+            let session = Session {
+                team_id,
+                user_id: UserId::from("U0ME"),
+                workspace_url: format!("https://{}.slack.com", name.to_ascii_lowercase()),
+                xoxc_token: "xoxc-test".into(),
+                d_cookie: "xoxd-test".into(),
+            };
+            CoreBridge::test_harness(session, shared, cx)
+        };
+
+        let ch_a = ChannelId::from("C0SAFE_A");
+        let (bridge_a, handle_a) = cx.update(|cx| make_bridge("T0SAFE_A", "Alpha", "C0SAFE_A", cx));
+        let (bridge_b, handle_b) = cx.update(|cx| make_bridge("T0SAFE_B", "Beta", "C0SAFE_B", cx));
+
+        let mut fx_a = bridge_a.snapshot(&HashMap::new()).expect("snapshot A");
+        fx_a.set_rail_workspaces(vec![
+            Team {
+                id: TeamId::from("T0SAFE_A"),
+                name: "Alpha".into(),
+                domain: "alpha".into(),
+                ..Default::default()
+            },
+            Team {
+                id: TeamId::from("T0SAFE_B"),
+                name: "Beta".into(),
+                domain: "beta".into(),
+                ..Default::default()
+            },
+        ]);
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new_multi(Arc::new(fx_a), vec![bridge_a, bridge_b], window, cx);
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted App");
+        vcx.run_until_parked();
+        handle_a.drain_commands();
+        handle_b.drain_commands();
+
+        let future_at = now_secs() + 48 * 3_600;
+
+        // 1. Live mode blocks opening Edit or Reschedule on an unconfirmed optimistic (`id: None`) entry.
+        let optimistic = Entry {
+            id: None,
+            workspace: 0,
+            channel: ch_a.clone(),
+            thread_ts: None,
+            label: "# general".into(),
+            text: "still in flight".into(),
+            at: future_at,
+        };
+        vcx.update(|window, cx| {
+            let drafts = app.read(cx).drafts.clone();
+            drafts.update(cx, |d, cx| d.schedule(optimistic.clone(), cx));
+            app.update(cx, |a, cx| {
+                a.edit_scheduled_message(optimistic.clone(), window, cx);
+            });
+            assert!(
+                !window.has_active_dialog(cx),
+                "live mode must not open Edit dialog for unconfirmed optimistic entry"
+            );
+            app.update(cx, |a, cx| {
+                a.reschedule_scheduled_message(optimistic.clone(), window, cx);
+            });
+            assert!(
+                !window.has_active_dialog(cx),
+                "live mode must not open Reschedule dialog for unconfirmed optimistic entry"
+            );
+            drafts.update(cx, |d, cx| d.drop_pending_scheduled(0, cx));
+        });
+
+        // 2. Expired `entry.at <= now_secs()` is rejected on Edit without modifying or deleting it.
+        let past_entry = Entry {
+            id: Some("Q_PAST".into()),
+            workspace: 0,
+            channel: ch_a.clone(),
+            thread_ts: None,
+            label: "# general".into(),
+            text: "already due".into(),
+            at: now_secs().saturating_sub(60),
+        };
+        vcx.update(|window, cx| {
+            let drafts = app.read(cx).drafts.clone();
+            drafts.update(cx, |d, cx| d.schedule(past_entry.clone(), cx));
+            app.update(cx, |a, cx| {
+                a.commit_edit_scheduled_message(
+                    past_entry.clone(),
+                    "edited past text".into(),
+                    window,
+                    cx,
+                );
+            });
+            let rows = drafts.read(cx).scheduled_for_channel(0, &ch_a);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].1.id.as_deref(), Some("Q_PAST"));
+            assert_eq!(rows[0].1.text, "already due");
+            drafts.update(cx, |d, cx| {
+                let _ = d.take_matching_scheduled(
+                    0,
+                    &ch_a,
+                    past_entry.at,
+                    Some("Q_PAST"),
+                    None,
+                    "already due",
+                    cx,
+                );
+            });
+        });
+        assert!(
+            handle_a.drain_commands().is_empty(),
+            "past-time edit must emit no commands"
+        );
+
+        // 3. `Event::Error("chat.scheduleMessage: ...")` on BOTH active and background workspaces
+        //    keeps the original scheduled entry intact (zero data loss) and never deletes it.
+        let live_entry = Entry {
+            id: Some("Q_SAFE_1".into()),
+            workspace: 0,
+            channel: ch_a.clone(),
+            thread_ts: None,
+            label: "# general".into(),
+            text: "important reminder".into(),
+            at: future_at,
+        };
+        vcx.update(|window, cx| {
+            let drafts = app.read(cx).drafts.clone();
+            drafts.update(cx, |d, cx| d.schedule(live_entry.clone(), cx));
+            app.update(cx, |a, cx| {
+                a.commit_edit_scheduled_message(
+                    live_entry.clone(),
+                    "edited reminder".into(),
+                    window,
+                    cx,
+                );
+            });
+        });
+        vcx.run_until_parked();
+        let edit_cmds = handle_a.drain_commands();
+        assert!(
+            edit_cmds.iter().any(|c| matches!(
+                c,
+                Command::Messaging(MessagingCommand::ScheduleMessage { .. })
+            )),
+            "edit must send ScheduleMessage first"
+        );
+        assert!(
+            !edit_cmds.iter().any(|c| matches!(
+                c,
+                Command::Messaging(MessagingCommand::DeleteScheduledMessage { .. })
+            )),
+            "edit must not delete before confirmation"
+        );
+        // Reject on active workspace 0.
+        vcx.update(|_, cx| {
+            handle_a.emit(
+                Event::Error("chat.scheduleMessage: time_in_past".into()),
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        assert!(
+            !handle_a.drain_commands().iter().any(|c| matches!(
+                c,
+                Command::Messaging(MessagingCommand::DeleteScheduledMessage { .. })
+            )),
+            "rejected ScheduleMessage must never emit DeleteScheduledMessage"
+        );
+        vcx.read(|cx| {
+            let rows = app.read(cx).drafts.read(cx).scheduled_for_channel(0, &ch_a);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].1.id.as_deref(), Some("Q_SAFE_1"));
+            assert_eq!(rows[0].1.text, "important reminder");
+            assert!(app.read(cx).in_flight_schedules.is_empty());
+        });
+
+        // Repeat rejection while workspace 0 is in the background (viewing workspace 1).
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.switch_workspace(1, window, cx);
+                a.commit_reschedule_scheduled_message(
+                    live_entry.clone(),
+                    future_at + 3_600,
+                    "later".into(),
+                    window,
+                    cx,
+                );
+            });
+        });
+        vcx.run_until_parked();
+        handle_a.drain_commands();
+        vcx.update(|_, cx| {
+            handle_a.emit(
+                Event::Error("chat.scheduleMessage: rate_limited".into()),
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        vcx.read(|cx| {
+            let rows = app.read(cx).drafts.read(cx).scheduled_for_channel(0, &ch_a);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].1.id.as_deref(), Some("Q_SAFE_1"));
+            assert_eq!(rows[0].1.at, future_at);
+            assert!(app.read(cx).in_flight_schedules.is_empty());
+        });
+
+        // 4. Stale entry removed while Edit or Reschedule dialog is open aborts without phantom
+        //    re-scheduling.
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.switch_workspace(0, window, cx);
+                a.edit_scheduled_message(live_entry.clone(), window, cx);
+            });
+            let _ = window.draw(cx);
+            assert!(window.has_active_dialog(cx));
+            // Simulate original entry being delivered/canceled while Edit dialog is open.
+            let drafts = app.read(cx).drafts.clone();
+            drafts.update(cx, |d, cx| {
+                let _ = d.take_matching_scheduled(
+                    0,
+                    &ch_a,
+                    live_entry.at,
+                    Some("Q_SAFE_1"),
+                    None,
+                    "important reminder",
+                    cx,
+                );
+            });
+        });
+        handle_a.drain_commands();
+        let edit_save_pt = vcx
+            .debug_bounds("sched-edit-save")
+            .expect("sched-edit-save button")
+            .center();
+        vcx.simulate_click(edit_save_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert!(
+            !handle_a.drain_commands().iter().any(|c| matches!(
+                c,
+                Command::Messaging(
+                    MessagingCommand::ScheduleMessage { .. }
+                        | MessagingCommand::DeleteScheduledMessage { .. }
+                )
+            )),
+            "stale Edit must abort without phantom ScheduleMessage or DeleteScheduledMessage"
+        );
+        vcx.read(|cx| {
+            assert_eq!(app.read(cx).drafts.read(cx).scheduled_count(), 0);
+        });
+
+        // Same stale-entry check for Reschedule while custom datetime picker is open.
+        vcx.update(|window, cx| {
+            let drafts = app.read(cx).drafts.clone();
+            drafts.update(cx, |d, cx| d.schedule(live_entry.clone(), cx));
+            app.update(cx, |a, cx| {
+                a.reschedule_scheduled_message(live_entry.clone(), window, cx);
+            });
+            let _ = window.draw(cx);
+            assert!(window.has_active_dialog(cx));
+            drafts.update(cx, |d, cx| {
+                let _ = d.take_matching_scheduled(
+                    0,
+                    &ch_a,
+                    live_entry.at,
+                    Some("Q_SAFE_1"),
+                    None,
+                    "important reminder",
+                    cx,
+                );
+            });
+        });
+        handle_a.drain_commands();
+        let resched_save_pt = vcx
+            .debug_bounds("custom-datetime-save")
+            .expect("custom-datetime-save button")
+            .center();
+        vcx.simulate_click(resched_save_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert!(
+            !handle_a.drain_commands().iter().any(|c| matches!(
+                c,
+                Command::Messaging(
+                    MessagingCommand::ScheduleMessage { .. }
+                        | MessagingCommand::DeleteScheduledMessage { .. }
+                )
+            )),
+            "stale Reschedule must abort without phantom ScheduleMessage or DeleteScheduledMessage"
+        );
+        vcx.read(|cx| {
+            assert_eq!(app.read(cx).drafts.read(cx).scheduled_count(), 0);
+        });
+
+        // 5. Consistent outgoing transforms on Reschedule: emoticons + tracking-param stripping
+        //    match between `ScheduleMessage.content.text` and the confirmed `DraftsView` entry.
+        let transform_entry = Entry {
+            id: Some("Q_XFORM".into()),
+            workspace: 0,
+            channel: ch_a.clone(),
+            thread_ts: None,
+            label: "# general".into(),
+            text: "Check https://example.com/a?utm_source=x&ok=1 :)".into(),
+            at: future_at,
+        };
+        let new_at = future_at + 7_200;
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.preferences.update(cx, |prefs, cx| {
+                    let mut s = prefs.settings().clone();
+                    s.convert_emoticons = true;
+                    s.strip_tracking_params = true;
+                    prefs.load_settings(s, window, cx);
+                });
+                a.apply_preferences(window, cx);
+            });
+            let drafts = app.read(cx).drafts.clone();
+            drafts.update(cx, |d, cx| d.schedule(transform_entry.clone(), cx));
+            app.update(cx, |a, cx| {
+                a.commit_reschedule_scheduled_message(
+                    transform_entry.clone(),
+                    new_at,
+                    "later".into(),
+                    window,
+                    cx,
+                );
+            });
+        });
+        vcx.run_until_parked();
+        let xform_cmds = handle_a.drain_commands();
+        let sent_text = xform_cmds
+            .iter()
+            .find_map(|c| match c {
+                Command::Messaging(MessagingCommand::ScheduleMessage { content, .. }) => {
+                    Some(content.text.clone())
+                }
+                _ => None,
+            })
+            .expect("reschedule must emit ScheduleMessage");
+        assert!(
+            sent_text.contains("https://example.com/a?ok=1")
+                && !sent_text.contains("utm_source")
+                && sent_text.contains(":slightly_smiling_face:"),
+            "outgoing rescheduled ScheduleMessage must apply transforms: {sent_text:?}"
+        );
+        vcx.update(|_, cx| {
+            handle_a.emit(
+                Event::MessageScheduled {
+                    channel: ch_a.clone(),
+                    scheduled_message_id: "Q_XFORM_NEW".into(),
+                    post_at: new_at,
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        vcx.read(|cx| {
+            let rows = app.read(cx).drafts.read(cx).scheduled_for_channel(0, &ch_a);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].1.id.as_deref(), Some("Q_XFORM_NEW"));
+            assert_eq!(
+                rows[0].1.text, "Check https://example.com/a?ok=1 :slightly_smiling_face:",
+                "local DraftsView entry text must match transformed outgoing text"
+            );
+        });
+    }
+
+    #[gpui_kit::gpui::test]
+    fn in_flight_schedule_fifo_guards_against_orphan_id_swap_and_concurrent_error(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+        use std::rc::Rc;
+        use std::sync::{Arc, Mutex};
+
+        use gpui_kit::base::Root;
+        use slackless_core::auth::Session;
+        use slackless_core::store::Store;
+        use slackless_core::types::{Team, TeamId};
+        use slackless_core::{Command, Event, MessagingCommand, SharedStore};
+
+        use super::{App, CoreBridge, ScheduleSpec};
+        use crate::drafts::{DraftsEvent, Entry, now_secs};
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let mut store = Store::open_in_memory().expect("in-memory store");
+        let team_id = TeamId::from("T0FIFO");
+        let ch = ChannelId::from("C0FIFO");
+        store
+            .upsert_team(
+                &team_id,
+                &Team {
+                    id: team_id.clone(),
+                    name: "Fifo".into(),
+                    domain: "fifo".into(),
+                    ..Default::default()
+                },
+            )
+            .expect("upsert team");
+        store
+            .upsert_conversation(
+                &team_id,
+                &Conversation {
+                    id: ch.clone(),
+                    name: Some("general".into()),
+                    is_channel: true,
+                    is_member: true,
+                    ..Default::default()
+                },
+            )
+            .expect("upsert channel");
+        let shared: SharedStore = Arc::new(Mutex::new(store));
+        let session = Session {
+            team_id,
+            user_id: UserId::from("U0ME"),
+            workspace_url: "https://fifo.slack.com".into(),
+            xoxc_token: "xoxc-test".into(),
+            d_cookie: "xoxd-test".into(),
+        };
+        let (bridge, handle) = cx.update(|cx| CoreBridge::test_harness(session, shared, cx));
+        let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new_multi(Arc::new(fx), vec![bridge], window, cx);
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted App");
+        vcx.run_until_parked();
+        handle.drain_commands();
+
+        let base_at = now_secs() + 48 * 3_600;
+
+        // 1. P1 #1: Canceling the original entry while an Edit replacement is in flight must NOT
+        //    re-insert the replacement on Event::MessageScheduled, and must delete the orphaned
+        //    replacement ID on Slack.
+        let orphan_orig = Entry {
+            id: Some("Q_ORPHAN_ORIG".into()),
+            workspace: 0,
+            channel: ch.clone(),
+            thread_ts: None,
+            label: "# general".into(),
+            text: "to be canceled".into(),
+            at: base_at,
+        };
+        vcx.update(|window, cx| {
+            let drafts = app.read(cx).drafts.clone();
+            drafts.update(cx, |d, cx| d.schedule(orphan_orig.clone(), cx));
+            app.update(cx, |a, cx| {
+                a.commit_edit_scheduled_message(
+                    orphan_orig.clone(),
+                    "edited while canceling".into(),
+                    window,
+                    cx,
+                );
+            });
+            // User cancels the original entry before Slack confirms the replacement.
+            drafts.update(cx, |d, cx| {
+                let removed = d
+                    .take_matching_scheduled(
+                        0,
+                        &ch,
+                        orphan_orig.at,
+                        Some("Q_ORPHAN_ORIG"),
+                        None,
+                        "to be canceled",
+                        cx,
+                    )
+                    .expect("original must be removed");
+                cx.emit(DraftsEvent::CancelScheduled(removed));
+            });
+        });
+        vcx.run_until_parked();
+        let cancel_cmds = handle.drain_commands();
+        assert!(
+            cancel_cmds.iter().any(|c| matches!(
+                c,
+                Command::Messaging(MessagingCommand::DeleteScheduledMessage {
+                    channel,
+                    scheduled_message_id,
+                }) if channel == &ch && scheduled_message_id == "Q_ORPHAN_ORIG"
+            )),
+            "canceling original must delete Q_ORPHAN_ORIG: {cancel_cmds:?}"
+        );
+        // Late confirmation arrives for the now-orphaned replacement.
+        vcx.update(|_, cx| {
+            handle.emit(
+                Event::MessageScheduled {
+                    channel: ch.clone(),
+                    scheduled_message_id: "Q_ORPHAN_NEW".into(),
+                    post_at: base_at,
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        let orphan_cmds = handle.drain_commands();
+        assert!(
+            orphan_cmds.iter().any(|c| matches!(
+                c,
+                Command::Messaging(MessagingCommand::DeleteScheduledMessage {
+                    channel,
+                    scheduled_message_id,
+                }) if channel == &ch && scheduled_message_id == "Q_ORPHAN_NEW"
+            )),
+            "late confirmation for canceled original must delete orphaned Q_ORPHAN_NEW: {orphan_cmds:?}"
+        );
+        vcx.read(|cx| {
+            assert_eq!(
+                app.read(cx).drafts.read(cx).scheduled_count(),
+                0,
+                "orphaned replacement must NOT be inserted into DraftsView"
+            );
+            assert!(app.read(cx).in_flight_schedules.is_empty());
+        });
+
+        // 2. P1 #2: Regular `schedule_at` at T followed by Edit of another confirmed entry at the
+        //    same T must match confirmations in strict FIFO order without ID swapping.
+        let same_t = base_at + 3_600;
+        let existing_t = Entry {
+            id: Some("Q_EXIST_T".into()),
+            workspace: 0,
+            channel: ch.clone(),
+            thread_ts: None,
+            label: "# general".into(),
+            text: "existing at T".into(),
+            at: same_t,
+        };
+        vcx.update(|window, cx| {
+            let drafts = app.read(cx).drafts.clone();
+            drafts.update(cx, |d, cx| d.schedule(existing_t.clone(), cx));
+            app.update(cx, |a, cx| {
+                a.schedule_at(
+                    ScheduleSpec {
+                        channel: ch.clone(),
+                        thread_ts: None,
+                        text: "brand new at T".into(),
+                        post_at: same_t,
+                        when_label: "later".into(),
+                    },
+                    window,
+                    cx,
+                );
+                a.commit_edit_scheduled_message(
+                    existing_t.clone(),
+                    "edited existing at T".into(),
+                    window,
+                    cx,
+                );
+            });
+        });
+        vcx.run_until_parked();
+        handle.drain_commands();
+
+        // First confirmation belongs to `schedule_at` ("brand new at T"): must NOT delete Q_EXIST_T.
+        vcx.update(|_, cx| {
+            handle.emit(
+                Event::MessageScheduled {
+                    channel: ch.clone(),
+                    scheduled_message_id: "Q_NEW_FIFO".into(),
+                    post_at: same_t,
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        let after_first = handle.drain_commands();
+        assert!(
+            !after_first.iter().any(|c| matches!(
+                c,
+                Command::Messaging(MessagingCommand::DeleteScheduledMessage { .. })
+            )),
+            "first FIFO confirmation belongs to schedule_at and must not delete Q_EXIST_T: {after_first:?}"
+        );
+        vcx.read(|cx| {
+            let rows = app.read(cx).drafts.read(cx).scheduled_for_channel(0, &ch);
+            assert_eq!(rows.len(), 2);
+            assert!(
+                rows.iter()
+                    .any(|(_, e)| e.text == "brand new at T" && e.id.as_deref() == Some("Q_NEW_FIFO")),
+                "Q_NEW_FIFO must attach to brand new entry: {rows:?}"
+            );
+            assert!(
+                rows.iter()
+                    .any(|(_, e)| e.text == "existing at T" && e.id.as_deref() == Some("Q_EXIST_T")),
+                "existing entry must stay intact until second confirmation: {rows:?}"
+            );
+        });
+
+        // Second confirmation belongs to the Edit replacement: swaps Q_EXIST_T -> Q_EDIT_FIFO and
+        // deletes Q_EXIST_T.
+        vcx.update(|_, cx| {
+            handle.emit(
+                Event::MessageScheduled {
+                    channel: ch.clone(),
+                    scheduled_message_id: "Q_EDIT_FIFO".into(),
+                    post_at: same_t,
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        let after_second = handle.drain_commands();
+        assert!(
+            after_second.iter().any(|c| matches!(
+                c,
+                Command::Messaging(MessagingCommand::DeleteScheduledMessage {
+                    channel,
+                    scheduled_message_id,
+                }) if channel == &ch && scheduled_message_id == "Q_EXIST_T"
+            )),
+            "second FIFO confirmation must delete Q_EXIST_T: {after_second:?}"
+        );
+        vcx.read(|cx| {
+            let rows = app.read(cx).drafts.read(cx).scheduled_for_channel(0, &ch);
+            assert_eq!(rows.len(), 2);
+            assert!(
+                rows.iter()
+                    .any(|(_, e)| e.text == "brand new at T"
+                        && e.id.as_deref() == Some("Q_NEW_FIFO")),
+                "brand new entry must retain Q_NEW_FIFO: {rows:?}"
+            );
+            assert!(
+                rows.iter().any(|(_, e)| {
+                    e.text == "edited existing at T" && e.id.as_deref() == Some("Q_EDIT_FIFO")
+                }),
+                "edited entry must receive Q_EDIT_FIFO: {rows:?}"
+            );
+            assert!(app.read(cx).in_flight_schedules.is_empty());
+        });
+
+        // Reverse FIFO ordering: Edit at T2 first, then a new `schedule_at` at T2 that is canceled
+        // before either confirms -> first confirmation completes Edit, second deletes canceled new.
+        let same_t2 = base_at + 5_400;
+        let existing_t2 = Entry {
+            id: Some("Q_EXIST_T2".into()),
+            workspace: 0,
+            channel: ch.clone(),
+            thread_ts: None,
+            label: "# general".into(),
+            text: "existing at T2".into(),
+            at: same_t2,
+        };
+        vcx.update(|window, cx| {
+            let drafts = app.read(cx).drafts.clone();
+            drafts.update(cx, |d, cx| d.schedule(existing_t2.clone(), cx));
+            app.update(cx, |a, cx| {
+                a.commit_edit_scheduled_message(
+                    existing_t2.clone(),
+                    "edited at T2".into(),
+                    window,
+                    cx,
+                );
+                a.schedule_at(
+                    ScheduleSpec {
+                        channel: ch.clone(),
+                        thread_ts: None,
+                        text: "canceled new at T2".into(),
+                        post_at: same_t2,
+                        when_label: "later".into(),
+                    },
+                    window,
+                    cx,
+                );
+            });
+            drafts.update(cx, |d, cx| {
+                let removed = d
+                    .take_matching_scheduled(0, &ch, same_t2, None, None, "canceled new at T2", cx)
+                    .expect("optimistic entry must be removed");
+                cx.emit(DraftsEvent::CancelScheduled(removed));
+            });
+        });
+        vcx.run_until_parked();
+        handle.drain_commands();
+
+        vcx.update(|_, cx| {
+            handle.emit(
+                Event::MessageScheduled {
+                    channel: ch.clone(),
+                    scheduled_message_id: "Q_EDIT_T2_NEW".into(),
+                    post_at: same_t2,
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        let rev_cmds1 = handle.drain_commands();
+        assert!(
+            rev_cmds1.iter().any(|c| matches!(
+                c,
+                Command::Messaging(MessagingCommand::DeleteScheduledMessage {
+                    channel,
+                    scheduled_message_id,
+                }) if channel == &ch && scheduled_message_id == "Q_EXIST_T2"
+            )),
+            "first confirmation must complete earlier Edit (deleting Q_EXIST_T2), not be stolen by later cancel: {rev_cmds1:?}"
+        );
+        vcx.update(|_, cx| {
+            handle.emit(
+                Event::MessageScheduled {
+                    channel: ch.clone(),
+                    scheduled_message_id: "Q_CANCELED_T2".into(),
+                    post_at: same_t2,
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        let rev_cmds2 = handle.drain_commands();
+        assert!(
+            rev_cmds2.iter().any(|c| matches!(
+                c,
+                Command::Messaging(MessagingCommand::DeleteScheduledMessage {
+                    channel,
+                    scheduled_message_id,
+                }) if channel == &ch && scheduled_message_id == "Q_CANCELED_T2"
+            )),
+            "second confirmation must delete the later canceled optimistic request Q_CANCELED_T2: {rev_cmds2:?}"
+        );
+
+        // 3. P1 #3: A failing `schedule_at` while an Edit replacement is concurrently in flight on
+        //    the same workspace drops ONLY the failed optimistic entry and lets the Edit complete.
+        let t_fail = base_at + 7_200;
+        let t_edit = base_at + 10_800;
+        let edit_target = Entry {
+            id: Some("Q_CONCURRENT_ORIG".into()),
+            workspace: 0,
+            channel: ch.clone(),
+            thread_ts: None,
+            label: "# general".into(),
+            text: "keep me alive".into(),
+            at: t_edit,
+        };
+        vcx.update(|window, cx| {
+            let drafts = app.read(cx).drafts.clone();
+            drafts.update(cx, |d, cx| d.schedule(edit_target.clone(), cx));
+            app.update(cx, |a, cx| {
+                a.schedule_at(
+                    ScheduleSpec {
+                        channel: ch.clone(),
+                        thread_ts: None,
+                        text: "will fail".into(),
+                        post_at: t_fail,
+                        when_label: "later".into(),
+                    },
+                    window,
+                    cx,
+                );
+                a.commit_edit_scheduled_message(
+                    edit_target.clone(),
+                    "concurrent edit succeeds".into(),
+                    window,
+                    cx,
+                );
+            });
+        });
+        vcx.run_until_parked();
+        handle.drain_commands();
+
+        // First request (`schedule_at`) fails with chat.scheduleMessage error.
+        vcx.update(|_, cx| {
+            handle.emit(
+                Event::Error("chat.scheduleMessage: time_in_past".into()),
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        vcx.read(|cx| {
+            let rows = app.read(cx).drafts.read(cx).scheduled_for_channel(0, &ch);
+            assert!(
+                !rows.iter().any(|(_, e)| e.text == "will fail"),
+                "failed optimistic entry must be dropped: {rows:?}"
+            );
+            assert!(
+                rows.iter().any(|(_, e)| {
+                    e.text == "keep me alive" && e.id.as_deref() == Some("Q_CONCURRENT_ORIG")
+                }),
+                "original entry awaiting replacement must stay intact: {rows:?}"
+            );
+            assert_eq!(
+                app.read(cx).in_flight_schedules.len(),
+                1,
+                "concurrent Edit replacement must remain in flight after unrelated schedule_at error"
+            );
+        });
+
+        // Second request (Edit replacement) now confirms cleanly and deletes Q_CONCURRENT_ORIG.
+        vcx.update(|_, cx| {
+            handle.emit(
+                Event::MessageScheduled {
+                    channel: ch.clone(),
+                    scheduled_message_id: "Q_CONCURRENT_NEW".into(),
+                    post_at: t_edit,
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        let final_cmds = handle.drain_commands();
+        assert!(
+            final_cmds.iter().any(|c| matches!(
+                c,
+                Command::Messaging(MessagingCommand::DeleteScheduledMessage {
+                    channel,
+                    scheduled_message_id,
+                }) if channel == &ch && scheduled_message_id == "Q_CONCURRENT_ORIG"
+            )),
+            "concurrent Edit must still delete Q_CONCURRENT_ORIG on confirmation: {final_cmds:?}"
+        );
+        vcx.read(|cx| {
+            let rows = app.read(cx).drafts.read(cx).scheduled_for_channel(0, &ch);
+            assert!(
+                rows.iter().any(|(_, e)| {
+                    e.text == "concurrent edit succeeds"
+                        && e.id.as_deref() == Some("Q_CONCURRENT_NEW")
+                }),
+                "concurrent Edit replacement must complete cleanly: {rows:?}"
+            );
+            assert!(app.read(cx).in_flight_schedules.is_empty());
         });
     }
 }

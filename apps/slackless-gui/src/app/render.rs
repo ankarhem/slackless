@@ -22,6 +22,22 @@ struct WorkspaceImageCache {
 
 impl gpui::Global for WorkspaceImageCache {}
 
+struct PinsKitEntry {
+    epoch: u64,
+    kit: Entity<crate::blockkit::BlockKitState>,
+    _observe: Subscription,
+}
+
+/// Workspace-scoped interactive Block Kit state for the Pins right-hand panel, keyed by `App`
+/// `EntityId` so multiple `App` instances stay isolated and clean up on release, and reset
+/// automatically whenever that `App`'s `workspace_epoch` advances on workspace switch.
+#[derive(Default)]
+struct PinsBlockKitGlobal {
+    entries: HashMap<gpui::EntityId, PinsKitEntry>,
+}
+
+impl gpui::Global for PinsBlockKitGlobal {}
+
 /// A pane that can show an inline media card (a transcript, a thread, a page of results): a
 /// [`cached_pane`], except while a clip is actively playing, loading, or settling after a seek.
 /// The media ticks then redraw the root, so the pane re-renders with it: its card shows the
@@ -953,6 +969,260 @@ impl App {
         (content * 0.5).max(px(320.)).min(px(1200.))
     }
 
+    fn pins_kit(&self, cx: &mut Context<Self>) -> Entity<crate::blockkit::BlockKitState> {
+        let owner = cx.entity_id();
+        let epoch = self.workspace_epoch;
+        if let Some((kit, stale)) = cx.try_global::<PinsBlockKitGlobal>().and_then(|store| {
+            store
+                .entries
+                .get(&owner)
+                .map(|entry| (entry.kit.clone(), entry.epoch != epoch))
+        }) {
+            if stale {
+                kit.update(cx, |state, cx| {
+                    *state = crate::blockkit::BlockKitState::default();
+                    cx.notify();
+                });
+                if let Some(entry) = cx
+                    .default_global::<PinsBlockKitGlobal>()
+                    .entries
+                    .get_mut(&owner)
+                {
+                    entry.epoch = epoch;
+                }
+            }
+            return kit;
+        }
+        let kit = cx.new(|_| crate::blockkit::BlockKitState::default());
+        let observe = cx.observe(&kit, |_, _, cx| cx.notify());
+        cx.on_release(move |_: &mut Self, cx| {
+            if cx.try_global::<PinsBlockKitGlobal>().is_some() {
+                cx.global_mut::<PinsBlockKitGlobal>().entries.remove(&owner);
+            }
+        })
+        .detach();
+        cx.default_global::<PinsBlockKitGlobal>().entries.insert(
+            owner,
+            PinsKitEntry {
+                epoch,
+                kit: kit.clone(),
+                _observe: observe,
+            },
+        );
+        kit
+    }
+
+    fn reset_pins_kit_if_stale(&self, cx: &mut Context<Self>) {
+        let owner = cx.entity_id();
+        let epoch = self.workspace_epoch;
+        if let Some(kit) = cx
+            .try_global::<PinsBlockKitGlobal>()
+            .and_then(|store| store.entries.get(&owner))
+            .filter(|entry| entry.epoch != epoch)
+            .map(|entry| entry.kit.clone())
+        {
+            kit.update(cx, |state, cx| {
+                *state = crate::blockkit::BlockKitState::default();
+                cx.notify();
+            });
+            if let Some(entry) = cx
+                .default_global::<PinsBlockKitGlobal>()
+                .entries
+                .get_mut(&owner)
+            {
+                entry.epoch = epoch;
+            }
+        }
+    }
+
+    pub(super) fn set_pins_block_suggestions(
+        &self,
+        key: String,
+        options: Vec<(String, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        let owner = cx.entity_id();
+        if let Some(kit) = cx
+            .try_global::<PinsBlockKitGlobal>()
+            .and_then(|store| store.entries.get(&owner))
+            .filter(|entry| entry.epoch == self.workspace_epoch)
+            .map(|entry| entry.kit.clone())
+        {
+            kit.update(cx, |state, cx| {
+                state.set_suggestions(key, options);
+                cx.notify();
+            });
+        }
+    }
+
+    pub(super) fn set_pins_call_info(
+        &self,
+        call_id: String,
+        call_info: slackless_core::api::CallInfo,
+        cx: &mut Context<Self>,
+    ) {
+        let owner = cx.entity_id();
+        if let Some(kit) = cx
+            .try_global::<PinsBlockKitGlobal>()
+            .and_then(|store| store.entries.get(&owner))
+            .filter(|entry| entry.epoch == self.workspace_epoch)
+            .map(|entry| entry.kit.clone())
+        {
+            kit.update(cx, |state, cx| {
+                state.set_call_info(call_id, call_info);
+                cx.notify();
+            });
+        }
+    }
+
+    fn send_live_block_suggestions(
+        &self,
+        key: String,
+        req: &crate::messages::MessageBlockSuggestions,
+    ) {
+        if let Some(legacy) = &req.request.legacy_attachment {
+            self.bridge.send(CollabCommand::AttachmentSuggestions {
+                key,
+                service_id: req.bot.clone(),
+                payload: slackless_core::api::AttachmentSuggestionPayload {
+                    channel: req.channel.clone(),
+                    message_ts: req.message_ts.clone(),
+                    attachment_id: legacy.attachment_id.clone(),
+                    callback_id: legacy.callback_id.clone(),
+                    is_ephemeral: req.is_ephemeral,
+                    name: req.request.action_id.clone(),
+                    value: req.request.value.clone(),
+                },
+            });
+        } else {
+            let team = req.team.clone().unwrap_or_else(|| self.workspace_team_id());
+            self.bridge.send(CollabCommand::BlockSuggestions {
+                key,
+                bot: req.bot.clone(),
+                app_id: req.app_id.clone(),
+                team,
+                action_id: req.request.action_id.clone(),
+                block_id: req.request.block_id.clone(),
+                value: req.request.value.clone(),
+                container: slackless_core::api::ActionContainer {
+                    channel: req.channel.clone(),
+                    message_ts: req.message_ts.clone(),
+                    attachment_id: req.request.attachment,
+                    is_ephemeral: req.is_ephemeral,
+                    view_id: None,
+                },
+            });
+        }
+    }
+
+    fn workflow_details_handler(
+        &self,
+        cx: &Context<Self>,
+    ) -> crate::blockkit::WorkflowDetailsHandler {
+        let weak = cx.weak_entity();
+        Rc::new(move |req, window, cx| {
+            let _ = weak.update(cx, |app, cx| {
+                app.open_workflow_details(req, window, cx);
+            });
+        })
+    }
+
+    fn call_refresh_handler(&self, cx: &Context<Self>) -> crate::blockkit::CallRefreshHandler {
+        let weak = cx.weak_entity();
+        Rc::new(move |call_id, cx| {
+            let _ = weak.update(cx, |app, _| {
+                if !app.fixtures.sample {
+                    app.bridge.send(CollabCommand::FetchCallInfo { call_id });
+                }
+            });
+        })
+    }
+
+    fn ensure_unreads_block_kit_handlers(&self, cx: &mut Context<Self>) {
+        if self.unreads.read(cx).has_block_kit_handlers() {
+            return;
+        }
+        let weak = cx.weak_entity();
+        let on_suggest: crate::messages::MessageSuggestHandler = Rc::new(move |req, cx| {
+            let _ = weak.update(cx, |app, cx| {
+                if app.fixtures.sample {
+                    let options =
+                        crate::app::dialogs::sample_external_suggestions(&req.request.value);
+                    app.unreads.update(cx, |view, cx| {
+                        view.set_block_suggestions(req.request.key.clone(), options, cx);
+                    });
+                } else {
+                    app.send_live_block_suggestions(format!("unreads-{}", req.request.key), &req);
+                }
+            });
+        });
+        let on_wf = self.workflow_details_handler(cx);
+        let on_call = self.call_refresh_handler(cx);
+        self.unreads.update(cx, |view, _| {
+            view.set_block_suggestions_handler(on_suggest);
+            view.set_workflow_details_handler(on_wf);
+            view.set_call_refresh_handler(on_call);
+        });
+    }
+
+    fn ensure_threads_block_kit_handlers(&self, cx: &mut Context<Self>) {
+        if self.threads.read(cx).has_block_kit_handlers() {
+            return;
+        }
+        let weak = cx.weak_entity();
+        let on_suggest: crate::messages::MessageSuggestHandler = Rc::new(move |req, cx| {
+            let _ = weak.update(cx, |app, cx| {
+                if app.fixtures.sample {
+                    let options =
+                        crate::app::dialogs::sample_external_suggestions(&req.request.value);
+                    app.threads.update(cx, |view, cx| {
+                        view.set_block_suggestions(req.request.key.clone(), options, cx);
+                    });
+                } else {
+                    app.send_live_block_suggestions(format!("threads-{}", req.request.key), &req);
+                }
+            });
+        });
+        let on_wf = self.workflow_details_handler(cx);
+        let on_call = self.call_refresh_handler(cx);
+        self.threads.update(cx, |view, _| {
+            view.set_block_suggestions_handler(on_suggest);
+            view.set_workflow_details_handler(on_wf);
+            view.set_call_refresh_handler(on_call);
+        });
+    }
+
+    fn ensure_search_block_kit_handlers(&self, cx: &mut Context<Self>) {
+        if self
+            .results
+            .read(cx)
+            .has_block_kit_handlers(self.results.entity_id(), cx)
+        {
+            return;
+        }
+        let weak = cx.weak_entity();
+        let on_suggest: crate::messages::MessageSuggestHandler = Rc::new(move |req, cx| {
+            let _ = weak.update(cx, |app, cx| {
+                if app.fixtures.sample {
+                    let options =
+                        crate::app::dialogs::sample_external_suggestions(&req.request.value);
+                    app.results.update(cx, |view, cx| {
+                        view.set_block_suggestions(req.request.key.clone(), options, cx);
+                    });
+                } else {
+                    app.send_live_block_suggestions(format!("search-{}", req.request.key), &req);
+                }
+            });
+        });
+        let on_wf = self.workflow_details_handler(cx);
+        let on_call = self.call_refresh_handler(cx);
+        self.results.update(cx, |view, cx| {
+            view.set_block_suggestions_handler(on_suggest, cx);
+            view.set_workflow_details_handler(on_wf, cx);
+            view.set_call_refresh_handler(on_call, cx);
+        });
+    }
+
     fn render_main_column(
         &self,
         title: &str,
@@ -964,11 +1234,20 @@ impl App {
         let page = |pane: AnyElement| v_flex().size_full().child(pane);
         let body = match self.page {
             MainPage::CatchUp => page(cached_pane(self.catchup.clone())),
-            MainPage::Search => page(media_pane(self.results.clone(), cx)),
+            MainPage::Search => {
+                self.ensure_search_block_kit_handlers(cx);
+                page(media_pane(self.results.clone(), cx))
+            }
             MainPage::Drafts => page(cached_pane(self.drafts.clone())),
             MainPage::Later => page(cached_pane(self.later.clone())),
-            MainPage::Threads => page(media_pane(self.threads.clone(), cx)),
-            MainPage::Unreads => page(media_pane(self.unreads.clone(), cx)),
+            MainPage::Threads => {
+                self.ensure_threads_block_kit_handlers(cx);
+                page(media_pane(self.threads.clone(), cx))
+            }
+            MainPage::Unreads => {
+                self.ensure_unreads_block_kit_handlers(cx);
+                page(media_pane(self.unreads.clone(), cx))
+            }
             MainPage::Huddles => page(cached_pane(self.huddles.clone())),
             MainPage::Directory => page(cached_pane(self.directory.clone())),
             MainPage::Tools => page(cached_pane(self.tools_page.clone())),
@@ -1065,6 +1344,7 @@ impl App {
         title: &str,
         dark: bool,
         outline: Hsla,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let side_pane = self.side_selection_pane;
@@ -1132,7 +1412,31 @@ impl App {
                         })
                         .ok();
                 });
-                let panel = pins::pins_panel(
+                let pins_kit = self.pins_kit(cx);
+                pins::prepare_pin_inputs(&pins_kit, pinned, window, cx);
+                let this_suggest = cx.weak_entity();
+                let pins_kit_for_suggest = pins_kit.clone();
+                let on_suggest: crate::messages::MessageSuggestHandler = Rc::new(move |req, cx| {
+                    let _ = this_suggest.update(cx, |app, cx| {
+                        if app.fixtures.sample {
+                            let options = crate::app::dialogs::sample_external_suggestions(
+                                &req.request.value,
+                            );
+                            pins_kit_for_suggest.update(cx, |kit, cx| {
+                                kit.set_suggestions(req.request.key.clone(), options);
+                                cx.notify();
+                            });
+                        } else {
+                            app.send_live_block_suggestions(
+                                format!("pins-{}", req.request.key),
+                                &req,
+                            );
+                        }
+                    });
+                });
+                let on_wf = self.workflow_details_handler(cx);
+                let on_call = self.call_refresh_handler(cx);
+                let panel = pins::pins_panel_with_kit(
                     &self.fixtures,
                     &self.channel,
                     pinned,
@@ -1140,6 +1444,12 @@ impl App {
                     close,
                     Some(on_action),
                     Some(on_link),
+                    pins::PinsBlockKit {
+                        kit: Some(&pins_kit),
+                        on_suggest: Some(on_suggest),
+                        on_workflow_details: Some(on_wf),
+                        on_call_refresh: Some(on_call),
+                    },
                     cx,
                 );
                 Some(wrap(panel.into_any_element()))
@@ -2163,6 +2473,7 @@ impl Render for App {
                 cache
             }
         };
+        self.reset_pins_kit_if_stale(cx);
         if self.page != self.window_title_page {
             self.window_title_page = self.page;
             self.sync_window_title_in(window);
@@ -2212,7 +2523,7 @@ impl Render for App {
         };
         let dark = cx.theme().mode.is_dark();
         let outline = cx.theme().sidebar_border;
-        let side_panel_el = self.render_side_panel(&title, dark, outline, cx);
+        let side_panel_el = self.render_side_panel(&title, dark, outline, window, cx);
         let side_panel = side_panel_el.is_some();
         // Like Slack, opening the thread / profile / pins panel narrows the conversation,
         // never the sidebar, and resizing the window only resizes the conversation: the
@@ -3037,6 +3348,140 @@ mod tests {
                 !app.read(cx).ws.explicit_unread.contains(&ch2),
                 "Escape on MainPage::Channel should still mark the open conversation read"
             );
+        });
+    }
+
+    #[gpui::test]
+    fn pins_block_kit_global_isolates_multiple_apps_resets_per_epoch_and_cleans_up_on_release(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+
+        let fixtures_a = Arc::new(crate::fixtures::load());
+        let fixtures_b = Arc::new(crate::fixtures::load());
+
+        let mounted_a = Rc::new(RefCell::new(None));
+        let slot_a = mounted_a.clone();
+        let (root_a, win_a) = {
+            let (root, vcx) = cx.add_window_view(move |window, cx| {
+                let app = App::new(fixtures_a, CoreBridge::offline(), window, cx);
+                *slot_a.borrow_mut() = Some(app.clone());
+                gpui_kit::base::Root::new(app, window, cx)
+            });
+            let win = vcx.update(|window, _| window.window_handle());
+            (root, win)
+        };
+        let app_a = mounted_a.borrow_mut().take().expect("window A mounted App");
+        let id_a = app_a.entity_id();
+
+        let mounted_b = Rc::new(RefCell::new(None));
+        let slot_b = mounted_b.clone();
+        let (_root_b, _win_b) = {
+            let (root, vcx) = cx.add_window_view(move |window, cx| {
+                let app = App::new(fixtures_b, CoreBridge::offline(), window, cx);
+                *slot_b.borrow_mut() = Some(app.clone());
+                gpui_kit::base::Root::new(app, window, cx)
+            });
+            let win = vcx.update(|window, _| window.window_handle());
+            (root, win)
+        };
+        let app_b = mounted_b.borrow_mut().take().expect("window B mounted App");
+        let id_b = app_b.entity_id();
+        assert_ne!(id_a, id_b);
+
+        // 1. Both Apps get distinct BlockKitState entries without clobbering each other.
+        let (kit_a, kit_b) = cx.update(|cx| {
+            let ka = app_a.update(cx, |a, cx| a.pins_kit(cx));
+            let kb = app_b.update(cx, |b, cx| b.pins_kit(cx));
+            (ka, kb)
+        });
+        assert_ne!(kit_a.entity_id(), kit_b.entity_id());
+        cx.read(|cx| {
+            let store = cx
+                .try_global::<PinsBlockKitGlobal>()
+                .expect("PinsBlockKitGlobal initialized");
+            assert!(store.entries.contains_key(&id_a));
+            assert!(store.entries.contains_key(&id_b));
+        });
+
+        // 2. Mutations on App A and App B remain strictly isolated.
+        cx.update(|cx| {
+            app_a.update(cx, |a, cx| {
+                a.set_pins_call_info(
+                    "R0A".into(),
+                    slackless_core::api::CallInfo {
+                        id: "R0A".into(),
+                        title: Some("App A Call".into()),
+                        ..Default::default()
+                    },
+                    cx,
+                );
+            });
+            app_b.update(cx, |b, cx| {
+                b.set_pins_call_info(
+                    "R0B".into(),
+                    slackless_core::api::CallInfo {
+                        id: "R0B".into(),
+                        title: Some("App B Call".into()),
+                        ..Default::default()
+                    },
+                    cx,
+                );
+            });
+        });
+        cx.read(|cx| {
+            assert!(kit_a.read(cx).call_info("R0A").is_some());
+            assert!(kit_a.read(cx).call_info("R0B").is_none());
+            assert!(kit_b.read(cx).call_info("R0B").is_some());
+            assert!(kit_b.read(cx).call_info("R0A").is_none());
+        });
+
+        // 3. Advancing workspace_epoch on App A resets App A's kit on render without touching App B.
+        cx.update(|cx| {
+            app_a.update(cx, |a, cx| {
+                a.workspace_epoch = a.workspace_epoch.wrapping_add(1);
+                cx.notify();
+            });
+        });
+        let _ = cx.update_window(win_a, |_, window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.read(|cx| {
+            assert!(
+                kit_a.read(cx).call_info("R0A").is_none(),
+                "workspace_epoch advance on App A must clear App A's pins BlockKitState"
+            );
+            assert!(
+                kit_b.read(cx).call_info("R0B").is_some(),
+                "workspace_epoch advance on App A must NOT affect App B's pins BlockKitState"
+            );
+        });
+
+        // 4. Releasing App A cleans up its PinsBlockKitGlobal entry via on_release while keeping App B.
+        let _ = cx.update_window(win_a, |_, window, _| {
+            window.remove_window();
+        });
+        drop(root_a);
+        drop(app_a);
+        cx.update(|_| {});
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let store = cx
+                .try_global::<PinsBlockKitGlobal>()
+                .expect("PinsBlockKitGlobal still present for App B");
+            assert!(
+                !store.entries.contains_key(&id_a),
+                "releasing App A must remove its PinsBlockKitGlobal entry"
+            );
+            assert!(
+                store.entries.contains_key(&id_b),
+                "releasing App A must keep App B's PinsBlockKitGlobal entry"
+            );
+            assert!(kit_b.read(cx).call_info("R0B").is_some());
         });
     }
 }

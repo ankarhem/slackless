@@ -11,14 +11,17 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    App, AppContext as _, Context, Div, Entity, EventEmitter, FontWeight, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, Stateful,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    App, AppContext as _, ClipboardItem, Context, Div, Entity, EventEmitter, FocusHandle,
+    Focusable, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
+    ParentElement as _, Render, SharedString, Stateful, StatefulInteractiveElement as _,
+    Styled as _, Task, Window, div, px,
 };
 use slackless_core::types::{Presence, Team, UserId};
 
@@ -57,13 +60,25 @@ pub struct ProfilePanel {
     preview_as_other: bool,
     /// Whether the signed-in user's pronouns are displayed publicly (`F-SHELL-010`, default true).
     show_pronouns: bool,
+    /// Whether the profile panel is currently visible on screen (paused when hidden via `Cmd+.`).
+    visible: bool,
+    /// Focus handle for Escape-to-close / Escape-to-back keyboard handling.
+    focus: FocusHandle,
+    /// Minute-aligned ticker keeping the user's displayed local time fresh while open.
+    clock_task: Option<Task<()>>,
 }
 
 impl EventEmitter<ProfileEvent> for ProfilePanel {}
 
+impl Focusable for ProfilePanel {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
 impl ProfilePanel {
     pub fn new(fixtures: Arc<Fixtures>, cx: &mut App) -> Entity<ProfilePanel> {
-        cx.new(|_| ProfilePanel {
+        cx.new(|cx| ProfilePanel {
             fixtures,
             user: None,
             back: false,
@@ -71,7 +86,36 @@ impl ProfilePanel {
             loaded_profiles: HashMap::new(),
             preview_as_other: false,
             show_pronouns: true,
+            visible: false,
+            focus: cx.focus_handle(),
+            clock_task: None,
         })
+    }
+
+    fn sync_clock_task(&mut self, cx: &mut Context<Self>) {
+        let needs_clock = self.visible
+            && self
+                .user
+                .as_ref()
+                .and_then(|id| self.fixtures.user(id))
+                .is_some_and(|u| !u.deleted && u.tz_offset.is_some());
+        if needs_clock {
+            if self.clock_task.is_none() {
+                self.clock_task = Some(cx.spawn(async move |this, cx| {
+                    loop {
+                        let secs_to_next_min = (60 - now_secs().rem_euclid(60)).max(1) as u64;
+                        cx.background_executor()
+                            .timer(Duration::from_secs(secs_to_next_min))
+                            .await;
+                        if this.update(cx, |_, cx| cx.notify()).is_err() {
+                            break;
+                        }
+                    }
+                }));
+            }
+        } else {
+            self.clock_task = None;
+        }
     }
 
     /// Read live-hydrated pronouns & custom fields for `user`, if fetched.
@@ -120,8 +164,19 @@ impl ProfilePanel {
     }
 
     /// Live refresh: the shown profile stays open, drawn from `fixtures`.
+    /// Drops cached hydrated profiles and closes any shown profile when switching workspaces.
     pub fn set_fixtures(&mut self, fixtures: Arc<Fixtures>, cx: &mut Context<Self>) {
+        let workspace_changed = self.fixtures.own_team_id() != fixtures.own_team_id()
+            || self.fixtures.sample != fixtures.sample;
+        if workspace_changed {
+            self.loaded_profiles.clear();
+            self.preview_as_other = false;
+            self.visible = false;
+            self.user = None;
+            self.clock_task = None;
+        }
         self.fixtures = fixtures;
+        self.sync_clock_task(cx);
         cx.notify();
     }
 
@@ -130,8 +185,46 @@ impl ProfilePanel {
     pub fn open(&mut self, user: UserId, back: bool, cx: &mut Context<Self>) {
         self.user = Some(user);
         self.back = back;
+        self.visible = true;
         self.preview_as_other = false;
+        self.sync_clock_task(cx);
         cx.notify();
+    }
+
+    /// Pause the local-time ticker while the panel is temporarily hidden (e.g. `Cmd+.`),
+    /// keeping `user` intact so toggling the right pane back restores the same profile.
+    pub fn pause_clock(&mut self) {
+        self.visible = false;
+        self.clock_task = None;
+    }
+
+    /// Mark the profile panel visible again (e.g. when restored by `Cmd+.`) and re-arm its
+    /// local-time ticker if the active user has a timezone offset.
+    pub fn resume_clock(&mut self, cx: &mut Context<Self>) {
+        self.visible = true;
+        self.sync_clock_task(cx);
+    }
+
+    /// Close the profile panel, clearing the active user and cancelling its local-time ticker
+    /// so later `set_fixtures` refreshes cannot restart it while hidden.
+    pub fn close(&mut self, cx: &mut Context<Self>) {
+        let had_user = self.user.take().is_some();
+        let had_clock = self.clock_task.take().is_some();
+        let was_visible = std::mem::replace(&mut self.visible, false);
+        self.preview_as_other = false;
+        if had_user || had_clock || was_visible {
+            cx.notify();
+        }
+    }
+
+    /// Whether a user profile is currently open in this panel.
+    pub fn is_open(&self) -> bool {
+        self.user.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_clock_task_for_test(&self) -> bool {
+        self.clock_task.is_some()
     }
 
     pub fn set_self_state(&mut self, state: SelfState, cx: &mut Context<Self>) {
@@ -163,6 +256,10 @@ pub(crate) struct DerivedUserProfile {
     pub local_time: Option<(String, Option<String>)>,
     pub is_self: bool,
     pub is_bot: bool,
+    /// True when the resolved user account is deactivated (`user.deleted`).
+    pub is_deleted: bool,
+    /// True when the user record is present in `fixtures` (false while resolving).
+    pub is_resolved: bool,
     pub can_message: bool,
     /// True when the user belongs to an external Slack Connect organization (`F-COLLAB-800`).
     pub is_external: bool,
@@ -179,6 +276,8 @@ pub(crate) fn derive_user_profile(
 ) -> DerivedUserProfile {
     let is_self = *user_id == fixtures.self_user;
     let user = fixtures.user(user_id);
+    let is_resolved = user.is_some();
+    let is_deleted = user.is_some_and(|u| u.deleted);
     let is_bot = user.is_some_and(|u| u.is_bot || u.is_app_user);
     let name = user
         .map(|user| fixtures.name_of(user).to_owned())
@@ -201,8 +300,10 @@ pub(crate) fn derive_user_profile(
             }),
     };
     let title = user
-        .and_then(|user| user.profile.title.clone())
-        .filter(|title| !title.is_empty());
+        .and_then(|user| user.profile.title.as_deref())
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .map(str::to_owned);
     let away = if is_self {
         self_state.away
     } else {
@@ -210,7 +311,9 @@ pub(crate) fn derive_user_profile(
     };
     let active = user.filter(|user| !user.deleted).map(|_| !away);
     let now = now_secs();
-    let status = if is_self {
+    let status = if is_deleted {
+        None
+    } else if is_self {
         self_state
             .status
             .as_ref()
@@ -257,7 +360,9 @@ pub(crate) fn derive_user_profile(
             }
         })
     };
-    let local_time = user.and_then(|user| user.tz_offset).map(local_time);
+    let local_time = (!is_deleted)
+        .then(|| user.and_then(|user| user.tz_offset).map(local_time))
+        .flatten();
     let is_external = !is_self && fixtures.is_external_user(user_id);
     let external_team = (!is_self)
         .then(|| fixtures.external_team(user_id).cloned())
@@ -272,25 +377,80 @@ pub(crate) fn derive_user_profile(
         local_time,
         is_self,
         is_bot,
+        is_deleted,
+        is_resolved,
         can_message: !is_self && user.is_some_and(|user| !user.deleted),
         is_external,
         external_team,
     }
 }
 
+/// Format the relative timezone difference in seconds (preserving half-hour / 45-minute zones
+/// like IST or NPT).
+fn relative_offset_label(diff_secs: i64) -> Option<String> {
+    let diff_mins = diff_secs / 60;
+    if diff_mins == 0 {
+        return None;
+    }
+    let dir = if diff_mins > 0 { "ahead" } else { "behind" };
+    let abs_mins = diff_mins.unsigned_abs();
+    let hours = abs_mins / 60;
+    let mins = abs_mins % 60;
+    Some(match (hours, mins) {
+        (0, m) => format!("{m} min {dir}"),
+        (1, 0) => format!("1 hour {dir}"),
+        (h, 0) => format!("{h} hours {dir}"),
+        (h, m) => format!("{h}h {m}m {dir}"),
+    })
+}
+
 /// `4:12 PM local time`, plus how far it is from this machine's clock.
 fn local_time(offset: i64) -> (String, Option<String>) {
     let now = now_secs();
     let time = format!("{} local time", clock(now, Some(offset)));
-    let diff = (offset - local_offset_now()) / 3_600;
-    let relative = match diff {
-        0 => None,
-        1 => Some("1 hour ahead".to_owned()),
-        -1 => Some("1 hour behind".to_owned()),
-        d if d > 0 => Some(format!("{d} hours ahead")),
-        d => Some(format!("{} hours behind", -d)),
-    };
+    let relative = relative_offset_label(offset - local_offset_now());
     (time, relative)
+}
+
+/// Validate that a profile field value is a clickable URL with an allowed protocol scheme
+/// (`https`, `http`, `mailto`, `slack`), rejecting `javascript:`, `file:`, `smb:`, etc.
+pub(crate) fn safe_profile_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return None;
+    }
+    if !crate::zoom::is_protocol_allowed(trimmed, crate::zoom::DEFAULT_PROTOCOL_ALLOWLIST) {
+        return None;
+    }
+    let (scheme, rest) = trimmed.split_once(':')?;
+    let scheme = scheme.to_ascii_lowercase();
+    match scheme.as_str() {
+        "http" | "https" | "slack" => {
+            let after_slashes = rest.strip_prefix("//")?;
+            (!after_slashes.is_empty()).then(|| trimmed.to_owned())
+        }
+        "mailto" => (!rest.is_empty() && rest.contains('@')).then(|| trimmed.to_owned()),
+        _ => None,
+    }
+}
+
+/// Build a safe `mailto:` URL from an email address, validating against the protocol allowlist.
+fn safe_mailto_url(email: &str) -> Option<String> {
+    let trimmed = email.trim();
+    if trimmed.is_empty()
+        || !trimmed.contains('@')
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, '?' | '#'))
+    {
+        return None;
+    }
+    let href = format!("mailto:{trimmed}");
+    crate::zoom::is_protocol_allowed(&href, crate::zoom::DEFAULT_PROTOCOL_ALLOWLIST).then_some(href)
 }
 
 /// A labeled detail line with a leading icon.
@@ -371,7 +531,10 @@ impl Render for ProfilePanel {
                                 .text_color(muted)
                                 .size(px(16.)),
                         )
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(ProfileEvent::Back))),
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.close(cx);
+                            cx.emit(ProfileEvent::Back);
+                        })),
                 )
             })
             .child(
@@ -421,8 +584,34 @@ impl Render for ProfilePanel {
                     .cursor_pointer()
                     .hover(|el| el.bg(hover))
                     .child(Icon::new(IconName::X).text_color(muted).size(px(16.)))
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(ProfileEvent::Close))),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.close(cx);
+                        cx.emit(ProfileEvent::Close);
+                    })),
             );
+
+        let root_shell = v_flex()
+            .size_full()
+            .bg(background)
+            .track_focus(&self.focus)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.focus.focus(window, cx);
+                }),
+            )
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if !event.keystroke.modifiers.modified() && event.keystroke.key == "escape" {
+                    let back = this.back;
+                    this.close(cx);
+                    if back {
+                        cx.emit(ProfileEvent::Back);
+                    } else {
+                        cx.emit(ProfileEvent::Close);
+                    }
+                    cx.stop_propagation();
+                }
+            }));
 
         let Some(user) = self
             .user
@@ -430,7 +619,43 @@ impl Render for ProfilePanel {
             .and_then(|id| self.fixtures.user(id))
             .cloned()
         else {
-            return v_flex().size_full().bg(background).child(header);
+            let fallback = self.user.as_ref().map(|uid| {
+                let copy_id = uid.as_str().to_owned();
+                v_flex()
+                    .debug_selector(|| "profile-unresolved-fallback".to_owned())
+                    .flex_1()
+                    .p_4()
+                    .gap_3()
+                    .items_center()
+                    .child(crate::avatars::user_chip(&self.fixtures, uid, 120.))
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::BOLD)
+                            .child(uid.as_str().to_owned()),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(muted)
+                            .child("Profile details are unavailable or still loading."),
+                    )
+                    .child(
+                        action(
+                            "profile-copy-id",
+                            IconName::Copy,
+                            "Copy member ID",
+                            border,
+                            hover,
+                        )
+                        .debug_selector(|| "profile-copy-id".to_owned())
+                        .on_click(move |_, window, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_id.clone()));
+                            crate::actions::notify("Copied member ID", copy_id.clone(), window, cx);
+                        }),
+                    )
+            });
+            return root_shell.child(header).children(fallback);
         };
         let extras = self.fixtures.profile_extras.get(&user.id);
         let loaded = self.loaded_profiles.get(&user.id);
@@ -496,30 +721,49 @@ impl Render for ProfilePanel {
             .items_center()
             .gap_2()
             .text_sm()
-            .child(if is_external && !user.deleted {
+            .child(if user.deleted {
+                Icon::new(IconName::CircleX)
+                    .text_color(muted)
+                    .size(px(14.))
+                    .into_any_element()
+            } else if is_bot {
+                Icon::new(IconName::Bot)
+                    .text_color(muted)
+                    .size(px(14.))
+                    .into_any_element()
+            } else if is_external {
                 div()
                     .size(px(10.))
                     .rounded(px(2.5))
                     .border_1()
                     .border_color(muted)
+                    .into_any_element()
             } else {
                 div()
                     .size(px(10.))
                     .rounded_full()
-                    .when(!user.deleted && !away, |dot| dot.bg(success))
-                    .when(!user.deleted && away, |dot| {
-                        dot.border_1().border_color(muted)
-                    })
+                    .when(!away, |dot| dot.bg(success))
+                    .when(away, |dot| dot.border_1().border_color(muted))
+                    .into_any_element()
             })
-            // Slack marks deactivated accounts and external members distinctly.
+            // Slack marks deactivated accounts, apps/bots, and external members distinctly.
             .child(if user.deleted {
-                "Deactivated account"
+                div()
+                    .debug_selector(|| "profile-deactivated-badge".to_owned())
+                    .text_color(muted)
+                    .child("Deactivated account")
+                    .into_any_element()
+            } else if is_bot {
+                div()
+                    .text_color(muted)
+                    .child("App \u{b7} Automated account")
+                    .into_any_element()
             } else if is_external {
-                "External member"
+                div().child("External member").into_any_element()
             } else if away {
-                "Away"
+                div().child("Away").into_any_element()
             } else {
-                "Active"
+                div().child("Active").into_any_element()
             })
             .when(is_self, |row| {
                 row.children(self.self_state.pause_label().map(|label| {
@@ -542,11 +786,14 @@ impl Render for ProfilePanel {
                 None => time,
             };
             detail(IconName::Clock, text, foreground, muted)
+                .debug_selector(|| "profile-local-time".to_owned())
         });
 
         let target = user.id.clone();
+        let copy_member_id = user.id.as_str().to_owned();
         let viewing_self = is_self && !self.preview_as_other;
         let actions = h_flex()
+            .flex_wrap()
             .gap_2()
             .when(viewing_self, |row| {
                 row.child(
@@ -587,7 +834,21 @@ impl Render for ProfilePanel {
                         cx.emit(ProfileEvent::Message(target.clone()))
                     })),
                 )
-            });
+            })
+            .child(
+                action(
+                    "profile-copy-id",
+                    IconName::Copy,
+                    "Copy member ID",
+                    border,
+                    hover,
+                )
+                .debug_selector(|| "profile-copy-id".to_owned())
+                .on_click(move |_, window, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy_member_id.clone()));
+                    crate::actions::notify("Copied member ID", copy_member_id.clone(), window, cx);
+                }),
+            );
 
         let section = |title: &'static str| {
             div()
@@ -598,53 +859,215 @@ impl Render for ProfilePanel {
                 .border_color(border)
                 .child(title)
         };
-        let contact = v_flex()
-            .gap_2()
-            .child(section("Contact information"))
-            .children(user.profile.email.clone().map(|email| {
-                v_flex()
-                    .child(div().text_xs().text_color(muted).child("Email address"))
-                    .child(div().text_sm().text_color(link).child(email))
-            }))
-            .children(
-                user.profile
-                    .phone
-                    .clone()
-                    .filter(|p| !p.is_empty())
-                    .map(|phone| {
-                        v_flex()
-                            .child(div().text_xs().text_color(muted).child("Phone"))
-                            .child(div().text_sm().text_color(link).child(phone))
-                    }),
-            );
+        let email = user
+            .profile
+            .email
+            .as_deref()
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+            .map(str::to_owned);
+        let phone = user
+            .profile
+            .phone
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned);
+        let contact = (email.is_some() || phone.is_some()).then(|| {
+            v_flex()
+                .debug_selector(|| "profile-contact-section".to_owned())
+                .gap_2()
+                .child(section("Contact information"))
+                .children(email.map(|email| {
+                    let email_copy = email.clone();
+                    let mailto = safe_mailto_url(&email);
+                    let email_el = if let Some(href) = mailto {
+                        div()
+                            .id("profile-email-link")
+                            .debug_selector(|| "profile-email-link".to_owned())
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .cursor_pointer()
+                            .text_sm()
+                            .text_color(link)
+                            .hover(|el| el.underline())
+                            .child(email)
+                            .on_click(move |_, _, cx| cx.open_url(&href))
+                            .into_any_element()
+                    } else {
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .text_color(foreground)
+                            .child(email)
+                            .into_any_element()
+                    };
+                    v_flex()
+                        .child(div().text_xs().text_color(muted).child("Email address"))
+                        .child(
+                            h_flex().items_center().gap_1().child(email_el).child(
+                                Button::new("profile-copy-email")
+                                    .debug_selector(|| "profile-copy-email".to_owned())
+                                    .ghost()
+                                    .with_size(Size::XSmall)
+                                    .icon(IconName::Copy)
+                                    .tooltip("Copy email address")
+                                    .on_click(move |_, window, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            email_copy.clone(),
+                                        ));
+                                        crate::actions::notify(
+                                            "Copied email address",
+                                            email_copy.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                            ),
+                        )
+                }))
+                .children(phone.map(|phone| {
+                    let phone_click = phone.clone();
+                    let phone_copy = phone.clone();
+                    v_flex()
+                        .child(div().text_xs().text_color(muted).child("Phone"))
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .id("profile-phone-link")
+                                        .debug_selector(|| "profile-phone-link".to_owned())
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .cursor_pointer()
+                                        .text_sm()
+                                        .text_color(link)
+                                        .hover(|el| el.underline())
+                                        .child(phone)
+                                        .on_click(move |_, window, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                phone_click.clone(),
+                                            ));
+                                            crate::actions::notify(
+                                                "Copied phone number",
+                                                phone_click.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                )
+                                .child(
+                                    Button::new("profile-copy-phone")
+                                        .debug_selector(|| "profile-copy-phone".to_owned())
+                                        .ghost()
+                                        .with_size(Size::XSmall)
+                                        .icon(IconName::Copy)
+                                        .tooltip("Copy phone number")
+                                        .on_click(move |_, window, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                phone_copy.clone(),
+                                            ));
+                                            crate::actions::notify(
+                                                "Copied phone number",
+                                                phone_copy.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                ),
+                        )
+                }))
+        });
+        let tz_label = user
+            .tz_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|z| !z.is_empty())
+            .map(str::to_owned);
         let about = v_flex()
             .gap_2()
             // Like Slack, the section only shows when it has something in it.
-            .when(
-                user.tz_label.is_some() || !custom_fields.is_empty(),
-                |about| about.child(section("About me")),
-            )
-            .children(user.tz_label.clone().map(|zone| {
+            .when(tz_label.is_some() || !custom_fields.is_empty(), |about| {
+                about.child(section("About me"))
+            })
+            .children(tz_label.map(|zone| {
                 v_flex()
                     .child(div().text_xs().text_color(muted).child("Time zone"))
                     .child(div().text_sm().child(zone))
             }))
-            .children(custom_fields.into_iter().map(|(label, value)| {
-                let locked = locked_field_keys.contains(&label.to_ascii_lowercase());
-                v_flex()
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_1()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(label)
-                            .when(locked, |row| {
-                                row.child(Icon::new(IconName::Lock).size(px(11.)).text_color(muted))
-                            }),
-                    )
-                    .child(div().text_sm().child(value))
-            }));
+            .children(
+                custom_fields
+                    .into_iter()
+                    .enumerate()
+                    .map(|(ix, (label, value))| {
+                        let locked = locked_field_keys.contains(&label.to_ascii_lowercase());
+                        let value_el = if let Some(safe_url) = safe_profile_url(&value) {
+                            let open_url = safe_url.clone();
+                            let copy_url = safe_url;
+                            h_flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .id(("profile-custom-link", ix))
+                                        .debug_selector(move || format!("profile-custom-link-{ix}"))
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .cursor_pointer()
+                                        .text_sm()
+                                        .text_color(link)
+                                        .hover(|el| el.underline())
+                                        .child(value)
+                                        .on_click(move |_, _, cx| cx.open_url(&open_url)),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "profile-copy-field-{ix}"
+                                    )))
+                                    .ghost()
+                                    .with_size(Size::XSmall)
+                                    .icon(IconName::Copy)
+                                    .tooltip("Copy link")
+                                    .on_click(
+                                        move |_, window, cx| {
+                                            crate::actions::copy_url(&copy_url, window, cx);
+                                        },
+                                    ),
+                                )
+                                .into_any_element()
+                        } else {
+                            div()
+                                .debug_selector(move || format!("profile-custom-text-{ix}"))
+                                .text_sm()
+                                .child(value)
+                                .into_any_element()
+                        };
+                        v_flex()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(label)
+                                    .when(locked, |row| {
+                                        row.child(
+                                            Icon::new(IconName::Lock)
+                                                .size(px(11.))
+                                                .text_color(muted),
+                                        )
+                                    }),
+                            )
+                            .child(value_el)
+                    }),
+            );
 
         let body = v_flex()
             .id("profile-body")
@@ -721,12 +1144,7 @@ impl Render for ProfilePanel {
                     .when(!real_name.is_empty() && real_name != name, |col| {
                         col.child(div().text_sm().text_color(muted).child(real_name.clone()))
                     })
-                    .children(
-                        user.profile
-                            .title
-                            .clone()
-                            .map(|title| div().text_sm().child(title)),
-                    ),
+                    .children(derived.title.map(|title| div().text_sm().child(title))),
             )
             .when(is_external, |col| {
                 let org_label = external_team
@@ -851,14 +1269,10 @@ impl Render for ProfilePanel {
             .child(presence)
             .children(time)
             .child(actions)
-            .child(contact)
+            .children(contact)
             .child(about);
 
-        v_flex()
-            .size_full()
-            .bg(background)
-            .child(header)
-            .child(body)
+        root_shell.child(header).child(body)
     }
 }
 
@@ -1117,5 +1531,326 @@ mod tests {
             *events.borrow(),
             vec!["edit_status", "edit_profile", "message", "close"]
         );
+    }
+
+    #[test]
+    fn relative_offset_and_safe_profile_url_validation() {
+        assert_eq!(relative_offset_label(0), None);
+        assert_eq!(
+            relative_offset_label(3_600).as_deref(),
+            Some("1 hour ahead")
+        );
+        assert_eq!(
+            relative_offset_label(-3_600).as_deref(),
+            Some("1 hour behind")
+        );
+        assert_eq!(
+            relative_offset_label(7_200).as_deref(),
+            Some("2 hours ahead")
+        );
+        assert_eq!(
+            relative_offset_label(1_800).as_deref(),
+            Some("30 min ahead")
+        );
+        assert_eq!(
+            relative_offset_label(19_800).as_deref(),
+            Some("5h 30m ahead")
+        );
+        assert_eq!(
+            relative_offset_label(-12_600).as_deref(),
+            Some("3h 30m behind")
+        );
+
+        assert_eq!(
+            safe_profile_url("https://github.com/ankarhem/slackless").as_deref(),
+            Some("https://github.com/ankarhem/slackless")
+        );
+        assert_eq!(
+            safe_profile_url("  http://example.com/docs  ").as_deref(),
+            Some("http://example.com/docs")
+        );
+        assert_eq!(
+            safe_profile_url("mailto:alice@example.com").as_deref(),
+            Some("mailto:alice@example.com")
+        );
+        assert_eq!(
+            safe_profile_url("slack://channel?id=C123").as_deref(),
+            Some("slack://channel?id=C123")
+        );
+        for unsafe_or_plain in [
+            "",
+            "Engineering",
+            "https:",
+            "https://",
+            "javascript:alert(1)",
+            "JAVASCRIPT:alert(1)",
+            "file:///etc/passwd",
+            "smb://evil.local/share",
+            "data:text/html,<script>alert(1)</script>",
+            "https://example.com/with space",
+        ] {
+            assert_eq!(
+                safe_profile_url(unsafe_or_plain),
+                None,
+                "must reject unsafe or non-URL custom field value {unsafe_or_plain:?}"
+            );
+        }
+
+        assert_eq!(
+            safe_mailto_url("alice@example.com").as_deref(),
+            Some("mailto:alice@example.com")
+        );
+        assert_eq!(safe_mailto_url("not-an-email"), None);
+        assert_eq!(safe_mailto_url("alice@example.com?subject=inject"), None);
+    }
+
+    #[gpui_kit::gpui::test]
+    fn profile_panel_copy_actions_safe_links_escape_and_fallbacks(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{Modifiers, VisualTestContext, size};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let mut fixtures = crate::fixtures::load();
+        let peer_id = UserId::from("U_CONTACT_PEER");
+        let gone_id = UserId::from("U_DEACT_PEER");
+        let missing_id = UserId::from("U_MISSING_PEER");
+        fixtures.users_mut().extend([
+            User {
+                id: peer_id.clone(),
+                name: "contact_peer".into(),
+                real_name: Some("Contact Peer".into()),
+                tz_offset: Some(19_800),
+                profile: Profile {
+                    email: Some("peer@example.com".into()),
+                    phone: Some("+1-555-0199".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            User {
+                id: gone_id.clone(),
+                name: "gone_peer".into(),
+                real_name: Some("Gone Peer".into()),
+                deleted: true,
+                tz_offset: Some(3_600),
+                profile: Profile {
+                    status_text: Some("Stale status".into()),
+                    status_emoji: Some(":coffee:".into()),
+                    email: Some(String::new()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ]);
+        let fixtures = Arc::new(fixtures);
+
+        let events: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+        let ev_cb = events.clone();
+        let slot = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let fx_in = fixtures.clone();
+        let win = cx.open_window(size(px(420.), px(900.)), move |window, cx| {
+            let panel = ProfilePanel::new(fx_in, cx);
+            cx.subscribe(&panel, move |_, _, ev: &ProfileEvent, _| {
+                let tag = match ev {
+                    ProfileEvent::Close => "close",
+                    ProfileEvent::Back => "back",
+                    ProfileEvent::Message(_) => "message",
+                    ProfileEvent::EditStatus => "edit_status",
+                    ProfileEvent::EditProfile => "edit_profile",
+                };
+                ev_cb.borrow_mut().push(tag);
+            })
+            .detach();
+            *slot_in.borrow_mut() = Some(panel.clone());
+            gpui_kit::base::Root::new(panel, window, cx)
+        });
+        let panel = slot.borrow_mut().take().expect("mounted ProfilePanel");
+        let mut vcx = VisualTestContext::from_window(win.into(), cx);
+
+        // 1. Contact copy actions + safe vs unsafe custom profile links + live local time.
+        vcx.update(|window, cx| {
+            panel.update(cx, |p, cx| {
+                p.set_user_profile(
+                    peer_id.clone(),
+                    None,
+                    vec![
+                        ("GitHub".into(), "https://github.com/peer".into()),
+                        ("Blocked".into(), "javascript:alert(1)".into()),
+                    ],
+                    Vec::new(),
+                    cx,
+                );
+                p.open(peer_id.clone(), true, cx);
+                p.focus_handle(cx).focus(window, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        assert!(vcx.debug_bounds("profile-local-time").is_some());
+        assert!(vcx.debug_bounds("profile-contact-section").is_some());
+        assert!(
+            vcx.debug_bounds("profile-custom-link-0").is_some(),
+            "safe https:// custom field must render as a clickable link"
+        );
+        assert!(
+            vcx.debug_bounds("profile-custom-link-1").is_none(),
+            "unsafe javascript: custom field must NOT render as a clickable link"
+        );
+        assert!(
+            vcx.debug_bounds("profile-custom-text-1").is_some(),
+            "unsafe javascript: custom field must fall back to plain text"
+        );
+
+        for (selector, expected_clip) in [
+            ("profile-copy-email", "peer@example.com"),
+            ("profile-copy-phone", "+1-555-0199"),
+            ("profile-copy-id", "U_CONTACT_PEER"),
+        ] {
+            let pt = vcx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{selector} must render"))
+                .center();
+            vcx.simulate_click(pt, Modifiers::default());
+            vcx.run_until_parked();
+            let clip = vcx.read(|cx| cx.read_from_clipboard().and_then(|c| c.text()));
+            assert_eq!(
+                clip.as_deref(),
+                Some(expected_clip),
+                "clicking {selector} must copy {expected_clip:?}"
+            );
+        }
+
+        // Opening a user with `tz_offset` arms the local-time ticker.
+        assert!(
+            vcx.read(|cx| panel.read(cx).clock_task.is_some()),
+            "opening a user with a timezone offset must start clock_task"
+        );
+
+        // Escape while focused with `back = true` emits ProfileEvent::Back, clears `user` &
+        // `clock_task`, and a subsequent `set_fixtures` refresh must NOT restart `clock_task`.
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        assert_eq!(*events.borrow(), vec!["back"]);
+        vcx.update(|_, cx| {
+            assert!(
+                !panel.read(cx).is_open(),
+                "Escape must clear active user on ProfilePanel"
+            );
+            assert!(
+                panel.read(cx).clock_task.is_none(),
+                "Escape must cancel clock_task"
+            );
+            panel.update(cx, |p, cx| p.set_fixtures(fixtures.clone(), cx));
+            assert!(
+                panel.read(cx).clock_task.is_none(),
+                "set_fixtures after closing ProfilePanel must not restart clock_task"
+            );
+        });
+
+        // 2. Deactivated user omits stale status/local time/empty Contact header & Message button,
+        //    renders deactivated badge + Copy member ID, and Escape with `back = false` emits Close.
+        vcx.update(|window, cx| {
+            let derived = derive_user_profile(&fixtures, &SelfState::default(), &gone_id, None);
+            assert!(derived.is_deleted);
+            assert!(derived.status.is_none());
+            assert!(derived.local_time.is_none());
+            panel.update(cx, |p, cx| {
+                p.open(gone_id.clone(), false, cx);
+                p.focus_handle(cx).focus(window, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        assert!(vcx.debug_bounds("profile-deactivated-badge").is_some());
+        assert!(vcx.debug_bounds("profile-message").is_none());
+        assert!(
+            vcx.debug_bounds("profile-contact-section").is_none(),
+            "empty email/phone must not render an empty Contact information header"
+        );
+        assert!(vcx.debug_bounds("profile-copy-id").is_some());
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        assert_eq!(*events.borrow(), vec!["back", "close"]);
+
+        // 3. Unresolved user renders a clean fallback card with Copy member ID (not a blank panel).
+        vcx.update(|window, cx| {
+            panel.update(cx, |p, cx| p.open(missing_id.clone(), false, cx));
+            let _ = window.draw(cx);
+        });
+        assert!(vcx.debug_bounds("profile-unresolved-fallback").is_some());
+        assert!(vcx.debug_bounds("profile-copy-id").is_some());
+
+        // 4. `pause_clock` cancels `clock_task` while preserving `is_open()` so `Cmd+.` can
+        //    restore the profile, `set_fixtures` while paused must NOT restart `clock_task`, and
+        //    `resume_clock` re-arms it. Direct `close` clears `user` & `clock_task` so
+        //    `set_fixtures` stays idle, and switching workspace in `set_fixtures` clears cached
+        //    `loaded_profiles`, `user`, and `clock_task`.
+        vcx.update(|_, cx| {
+            panel.update(cx, |p, cx| p.open(peer_id.clone(), false, cx));
+            assert!(panel.read(cx).clock_task.is_some());
+
+            panel.update(cx, |p, _| p.pause_clock());
+            assert!(
+                panel.read(cx).is_open(),
+                "pause_clock must keep active user intact so Cmd+. can restore Profile"
+            );
+            assert!(
+                panel.read(cx).clock_task.is_none(),
+                "pause_clock must cancel clock_task while hidden"
+            );
+            panel.update(cx, |p, cx| p.set_fixtures(fixtures.clone(), cx));
+            assert!(
+                panel.read(cx).is_open(),
+                "same-workspace set_fixtures while paused must preserve active user"
+            );
+            assert!(
+                panel.read(cx).clock_task.is_none(),
+                "set_fixtures while paused must not restart clock_task"
+            );
+            panel.update(cx, |p, cx| p.resume_clock(cx));
+            assert!(
+                panel.read(cx).clock_task.is_some(),
+                "resume_clock must restart clock_task for a user with a timezone offset"
+            );
+
+            panel.update(cx, |p, cx| p.close(cx));
+            assert!(!panel.read(cx).is_open());
+            assert!(panel.read(cx).clock_task.is_none());
+            panel.update(cx, |p, cx| p.set_fixtures(fixtures.clone(), cx));
+            assert!(
+                panel.read(cx).clock_task.is_none(),
+                "set_fixtures on a closed ProfilePanel must not restart clock_task"
+            );
+
+            panel.update(cx, |p, cx| p.open(peer_id.clone(), false, cx));
+            assert!(panel.read(cx).clock_task.is_some());
+            let mut other = crate::fixtures::load();
+            other.teams = vec![Team {
+                id: "T_OTHER_PROF".into(),
+                name: "Other".into(),
+                domain: "other".into(),
+                ..Default::default()
+            }];
+            panel.update(cx, |p, cx| p.set_fixtures(Arc::new(other), cx));
+            assert!(
+                panel.read(cx).loaded_profile(&peer_id).1.is_empty(),
+                "workspace switch must clear cached hydrated profiles"
+            );
+            assert!(
+                !panel.read(cx).is_open(),
+                "workspace switch must clear the open profile user"
+            );
+            assert!(
+                panel.read(cx).clock_task.is_none(),
+                "workspace switch must cancel clock_task"
+            );
+        });
     }
 }

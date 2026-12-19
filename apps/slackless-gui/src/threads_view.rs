@@ -36,10 +36,11 @@ use slackless_core::api::{MessageContent, ThreadsView as SlackThreads};
 use slackless_core::types::{ChannelId, Message, Ts};
 
 use crate::actions::{self, MessageAction};
+use crate::blockkit::BlockKitState;
 use crate::composer::{self, AlsoSendTarget, Composer, ComposerEvent, PendingAttachment};
 use crate::fixtures::Fixtures;
 use crate::image_viewer::{self, ImageOrigin, ViewerImage};
-use crate::messages::{BodyCache, LinkTarget};
+use crate::messages::{BodyCache, LinkTarget, MessageSuggestHandler};
 use crate::slash::{Invocation, SlashKind};
 use crate::threads_cards::{
     ListItemThreadMeta, ThreadCard, ThreadRow, ThreadRowKey, ThreadRowRenderArgs,
@@ -188,6 +189,14 @@ pub struct ThreadsView {
     rows: Vec<ThreadRow>,
     /// Per-message modeled body cache reused across scroll and hover frames.
     body_cache: RefCell<BodyCache>,
+    /// Interactive Block Kit control state for blocks rendered in followed thread cards.
+    kit: Entity<BlockKitState>,
+    /// Optional Block Kit callback for live `external_select` suggestions in Threads.
+    on_block_suggestions: Option<MessageSuggestHandler>,
+    /// Optional Block Kit callback for opening the Workflow Details dialog from Threads.
+    on_workflow_details: Option<crate::blockkit::WorkflowDetailsHandler>,
+    /// Optional Block Kit callback for hydrating `call` blocks via `calls.info` in Threads.
+    on_call_refresh: Option<crate::blockkit::CallRefreshHandler>,
     /// Cached quick-reaction list refreshed once per render frame for virtualized rows.
     quick_reactions: Rc<Vec<String>>,
     composer: Entity<Composer>,
@@ -204,47 +213,51 @@ impl EventEmitter<ThreadsEvent> for ThreadsView {}
 impl ThreadsView {
     pub fn new(fixtures: Arc<Fixtures>, window: &mut Window, cx: &mut App) -> Entity<Self> {
         cx.new(|cx| {
+            let kit = cx.new(|_| BlockKitState::default());
             let composer = Composer::new("Reply...".into(), fixtures.clone(), window, cx);
             composer.update(cx, |composer, cx| composer.set_scheduling(false, cx));
-            let subscriptions = vec![cx.subscribe(
-                &composer,
-                |this: &mut ThreadsView, _, event: &ComposerEvent, cx| match event {
-                    ComposerEvent::Submit(content) => this.reply(content.clone(), cx),
-                    ComposerEvent::SubmitWithFiles { content, files } => {
-                        if let Some((channel, thread_ts)) = this.active_thread() {
-                            this.drafts.remove(&(channel.clone(), thread_ts.clone()));
-                            cx.emit(ThreadsEvent::ReplyWithFiles {
-                                channel,
-                                thread_ts,
-                                content: content.clone(),
-                                files: files.clone(),
-                            });
-                        }
-                    }
-                    ComposerEvent::OpenEmojiPicker(position) => {
-                        cx.emit(ThreadsEvent::PickEmoji(*position));
-                    }
-                    ComposerEvent::OpenGifPicker(position) => {
-                        cx.emit(ThreadsEvent::PickGif(*position));
-                    }
-                    ComposerEvent::SlashCommand(invocation) => {
-                        match invocation.command.map(|command| command.kind) {
-                            Some(SlashKind::Shrug) => {
-                                let text = crate::composer::format_shrug(&invocation.args);
-                                this.reply(MessageContent::plain(text), cx);
+            let subscriptions = vec![
+                cx.observe(&kit, |_, _, cx| cx.notify()),
+                cx.subscribe(
+                    &composer,
+                    |this: &mut ThreadsView, _, event: &ComposerEvent, cx| match event {
+                        ComposerEvent::Submit(content) => this.reply(content.clone(), cx),
+                        ComposerEvent::SubmitWithFiles { content, files } => {
+                            if let Some((channel, thread_ts)) = this.active_thread() {
+                                this.drafts.remove(&(channel.clone(), thread_ts.clone()));
+                                cx.emit(ThreadsEvent::ReplyWithFiles {
+                                    channel,
+                                    thread_ts,
+                                    content: content.clone(),
+                                    files: files.clone(),
+                                });
                             }
-                            _ => cx.emit(ThreadsEvent::SlashCommand(invocation.clone())),
                         }
-                    }
-                    // Scheduling is turned off in the reply composer, and a card has no single
-                    // "last message" for Up to edit.
-                    ComposerEvent::Schedule { .. }
-                    | ComposerEvent::ScheduleCustom(_)
-                    | ComposerEvent::EditLast
-                    | ComposerEvent::Typing
-                    | ComposerEvent::Cancel => {}
-                },
-            )];
+                        ComposerEvent::OpenEmojiPicker(position) => {
+                            cx.emit(ThreadsEvent::PickEmoji(*position));
+                        }
+                        ComposerEvent::OpenGifPicker(position) => {
+                            cx.emit(ThreadsEvent::PickGif(*position));
+                        }
+                        ComposerEvent::SlashCommand(invocation) => {
+                            match invocation.command.map(|command| command.kind) {
+                                Some(SlashKind::Shrug) => {
+                                    let text = crate::composer::format_shrug(&invocation.args);
+                                    this.reply(MessageContent::plain(text), cx);
+                                }
+                                _ => cx.emit(ThreadsEvent::SlashCommand(invocation.clone())),
+                            }
+                        }
+                        // Scheduling is turned off in the reply composer, and a card has no single
+                        // "last message" for Up to edit.
+                        ComposerEvent::Schedule { .. }
+                        | ComposerEvent::ScheduleCustom(_)
+                        | ComposerEvent::EditLast
+                        | ComposerEvent::Typing
+                        | ComposerEvent::Cancel => {}
+                    },
+                ),
+            ];
             ThreadsView {
                 fixtures,
                 cards: Vec::new(),
@@ -260,11 +273,71 @@ impl ThreadsView {
                 list_state: ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW)),
                 rows: Vec::new(),
                 body_cache: RefCell::new(BodyCache::default()),
+                kit,
+                on_block_suggestions: None,
+                on_workflow_details: None,
+                on_call_refresh: None,
                 quick_reactions: Rc::new(Vec::new()),
                 composer,
                 _subscriptions: subscriptions,
             }
         })
+    }
+
+    /// Wire live `blocks.suggestions` / `chat.attachmentSuggestion` fetching for Block Kit
+    /// `external_select` elements rendered inside Threads cards.
+    pub fn set_block_suggestions_handler(&mut self, handler: MessageSuggestHandler) {
+        self.on_block_suggestions = Some(handler);
+    }
+
+    /// Deliver fetched `blocks.suggestions` options into Threads' Block Kit state.
+    pub fn set_block_suggestions(
+        &mut self,
+        key: String,
+        options: Vec<(String, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.kit.update(cx, |kit, cx| {
+            kit.set_suggestions(key, options);
+            cx.notify();
+        });
+    }
+
+    /// Wire the Workflow Details dialog callback for workflow buttons and chips in Threads.
+    pub fn set_workflow_details_handler(
+        &mut self,
+        handler: crate::blockkit::WorkflowDetailsHandler,
+    ) {
+        self.on_workflow_details = Some(handler);
+    }
+
+    /// Wire live `calls.info` hydration for `call` blocks rendered inside Threads.
+    pub fn set_call_refresh_handler(&mut self, handler: crate::blockkit::CallRefreshHandler) {
+        self.on_call_refresh = Some(handler);
+    }
+
+    /// Store a hydrated `calls.info` payload in Threads' Block Kit state.
+    pub fn set_call_info(
+        &mut self,
+        call_id: String,
+        info: slackless_core::api::CallInfo,
+        cx: &mut Context<Self>,
+    ) {
+        self.kit.update(cx, |kit, cx| {
+            kit.set_call_info(call_id, info);
+            cx.notify();
+        });
+    }
+
+    pub(crate) fn has_block_kit_handlers(&self) -> bool {
+        self.on_block_suggestions.is_some()
+            && self.on_workflow_details.is_some()
+            && self.on_call_refresh.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn block_kit_for_test(&self) -> Entity<BlockKitState> {
+        self.kit.clone()
     }
 
     fn recompute_participant_summaries(&mut self) {
@@ -388,12 +461,18 @@ impl ThreadsView {
     fn render_list_row(
         &mut self,
         ix: usize,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(row) = self.rows.get(ix).cloned() else {
             return div().into_any_element();
         };
+        if let ThreadRow::RootMessage { message, .. } | ThreadRow::ReplyMessage { message, .. } =
+            &row
+            && crate::blockkit::needs_prepare_inputs(message)
+        {
+            crate::blockkit::prepare_inputs(&self.kit, message, window, cx);
+        }
         let editing = self
             .editing
             .as_ref()
@@ -402,6 +481,10 @@ impl ThreadsView {
             ThreadRowRenderArgs {
                 fixtures: &self.fixtures,
                 body_cache: &self.body_cache,
+                kit: &self.kit,
+                on_block_suggestions: self.on_block_suggestions.as_ref(),
+                on_workflow_details: self.on_workflow_details.as_ref(),
+                on_call_refresh: self.on_call_refresh.as_ref(),
                 cards: &self.cards,
                 participant_summaries: &self.participant_summaries,
                 row: &row,
@@ -484,6 +567,10 @@ impl ThreadsView {
         self.active = None;
         self.drafts.clear();
         self.body_cache.borrow_mut().clear();
+        self.kit.update(cx, |kit, cx| {
+            *kit = BlockKitState::default();
+            cx.notify();
+        });
         self.sync_rows(true, false);
         self.composer.update(cx, |composer, cx| {
             composer.set_fixtures(fixtures, cx);
@@ -3073,6 +3160,220 @@ mod tests {
                     .bounds_for_item(footer_ix)
                     .is_some_and(|b| b.bottom() > vp_after.top() && b.top() < vp_after.bottom()),
                 "ReplyFooter (ix={footer_ix}) must be painted inside the viewport after re-activation"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn block_kit_state_and_callbacks_work_and_clear_on_workspace_switch(cx: &mut TestAppContext) {
+        use gpui::Modifiers;
+        use gpui_kit::VisualTestContext;
+        use serde_json::json;
+        use slackless_core::types::{Block, UserId};
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let fixtures = Arc::new(crate::fixtures::load());
+        let eng = ChannelId::from("C0ENG");
+        let root_ts = Ts::from("1700092000.000100");
+        let root = Message {
+            channel: Some(eng.clone()),
+            ts: root_ts.clone(),
+            user: Some(UserId::from("U0OTHER")),
+            text: "interactive threads block kit".into(),
+            blocks: vec![
+                Block::Unknown {
+                    r#type: "actions".into(),
+                    raw: json!({
+                        "type": "actions",
+                        "block_id": "act_blk",
+                        "elements": [{
+                            "type": "checkboxes",
+                            "action_id": "chk1",
+                            "options": [{
+                                "text": { "type": "plain_text", "text": "Approve" },
+                                "value": "approve"
+                            }]
+                        }]
+                    }),
+                },
+                Block::Unknown {
+                    r#type: "input".into(),
+                    raw: json!({
+                        "type": "input",
+                        "block_id": "b_ext",
+                        "label": { "type": "plain_text", "text": "Owner" },
+                        "element": {
+                            "type": "external_select",
+                            "action_id": "a_ext",
+                            "placeholder": { "type": "plain_text", "text": "Pick owner" }
+                        }
+                    }),
+                },
+                Block::Unknown {
+                    r#type: "context".into(),
+                    raw: json!({
+                        "type": "context",
+                        "elements": [{
+                            "type": "workflow",
+                            "title": "Release",
+                            "trigger": {
+                                "id": "Ft09THREADS",
+                                "url": "https://slack.com/shortcuts/Ft09THREADS/xyz"
+                            }
+                        }]
+                    }),
+                },
+            ],
+            ..Default::default()
+        };
+
+        let block_actions: Rc<RefCell<Vec<serde_json::Value>>> = Rc::new(RefCell::new(Vec::new()));
+        let suggests: Rc<RefCell<Vec<(ChannelId, Ts, String)>>> = Rc::new(RefCell::new(Vec::new()));
+        let wf_reqs: Rc<RefCell<Vec<crate::blockkit::WorkflowDetailsRequest>>> =
+            Rc::new(RefCell::new(Vec::new()));
+        let actions_in = Rc::clone(&block_actions);
+        let suggests_in = Rc::clone(&suggests);
+        let wf_in = Rc::clone(&wf_reqs);
+        let slot: Rc<RefCell<Option<Entity<ThreadsView>>>> = Rc::new(RefCell::new(None));
+        let slot_in = Rc::clone(&slot);
+        let fx_in = fixtures.clone();
+
+        let win = cx.open_window(gpui::size(px(800.), px(640.)), move |window, cx| {
+            let view = ThreadsView::new(fx_in, window, cx);
+            view.update(cx, |v, _| {
+                v.set_block_suggestions_handler(Rc::new(move |ev, _| {
+                    suggests_in.borrow_mut().push((
+                        ev.channel,
+                        ev.message_ts,
+                        ev.request.action_id,
+                    ));
+                }));
+                v.set_workflow_details_handler(Rc::new(move |req, _, _| {
+                    wf_in.borrow_mut().push(req);
+                }));
+            });
+            cx.subscribe(&view, move |_, _, ev: &ThreadsEvent, _| {
+                if let ThreadsEvent::MessageAction {
+                    action: MessageAction::BlockAction { action, .. },
+                    ..
+                } = ev
+                {
+                    actions_in.borrow_mut().push(action.clone());
+                }
+            })
+            .detach();
+            *slot_in.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let view = slot.borrow_mut().take().expect("mounted ThreadsView");
+        let mut vcx = VisualTestContext::from_window(win.into(), cx);
+
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.show_local(
+                    vec![ThreadCard {
+                        channel: eng.clone(),
+                        thread_ts: root_ts.clone(),
+                        root,
+                        replies: Vec::new(),
+                        reply_total: 0,
+                        unread: 0,
+                        last_read: None,
+                        list_item: None,
+                    }],
+                    cx,
+                );
+            });
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+        });
+
+        // 1. Clicking checkbox twice toggles persisted BlockKitState: checked then unchecked.
+        let chk_pt = vcx
+            .debug_bounds("bk-1700092000.000100/act_blk/chk1-approve")
+            .expect("checkbox rendered in ThreadsView")
+            .center();
+        vcx.simulate_click(chk_pt, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.simulate_click(chk_pt, Modifiers::default());
+        vcx.run_until_parked();
+        {
+            let fired = block_actions.borrow();
+            assert_eq!(
+                fired.len(),
+                2,
+                "two checkbox clicks must emit two BlockActions"
+            );
+            assert_eq!(
+                fired[0]["selected_options"].as_array().map(Vec::len),
+                Some(1),
+                "first click must check option in BlockKitState"
+            );
+            assert_eq!(
+                fired[1]["selected_options"].as_array().map(Vec::len),
+                Some(0),
+                "second click must toggle persisted BlockKitState back to unchecked"
+            );
+        }
+
+        // 2. External select search button forwards suggestions with channel and ts.
+        let ext_pt = vcx
+            .debug_bounds("bk-ext-load-1700092000.000100/b_ext/a_ext")
+            .expect("external_select button rendered in ThreadsView")
+            .center();
+        vcx.simulate_click(ext_pt, Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(
+            suggests.borrow().as_slice(),
+            &[(eng, root_ts, "a_ext".to_owned())],
+            "ThreadsView must forward external_select suggestions"
+        );
+
+        // 3. Workflow chip info button invokes on_workflow_details (block ix=2, element n=0 -> 38).
+        let wf_pt = vcx
+            .debug_bounds("bk-wf-info-1700092000.000100-38")
+            .expect("workflow info button rendered in ThreadsView")
+            .center();
+        vcx.simulate_click(wf_pt, Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(wf_reqs.borrow().len(), 1);
+        assert_eq!(
+            wf_reqs.borrow()[0].trigger_id.as_deref(),
+            Some("Ft09THREADS")
+        );
+
+        // 4. clear_for_workspace resets BlockKitState completely.
+        vcx.update(|_, cx| {
+            let kit = view.read(cx).block_kit_for_test();
+            view.update(cx, |v, cx| {
+                v.set_call_info(
+                    "R0THREAD".into(),
+                    slackless_core::api::CallInfo {
+                        id: "R0THREAD".into(),
+                        title: Some("Sync".into()),
+                        ..Default::default()
+                    },
+                    cx,
+                );
+            });
+            kit.update(cx, |k, _| {
+                k.set_block_errors(HashMap::from([("b_ext".into(), "Required".into())]));
+            });
+            assert!(kit.read(cx).call_info("R0THREAD").is_some());
+            assert!(kit.read(cx).block_error("b_ext").is_some());
+
+            view.update(cx, |v, cx| v.clear_for_workspace(fixtures.clone(), cx));
+            assert!(
+                kit.read(cx).call_info("R0THREAD").is_none(),
+                "clear_for_workspace must reset ThreadsView BlockKitState call info"
+            );
+            assert!(
+                kit.read(cx).block_error("b_ext").is_none(),
+                "clear_for_workspace must reset ThreadsView BlockKitState block errors"
             );
         });
     }

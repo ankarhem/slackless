@@ -3,6 +3,7 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::gpui::{
@@ -67,7 +68,71 @@ fn extract_staged_gif(attachments: &[Attachment], cached: Option<&GifItem>) -> O
     None
 }
 
+/// Deterministic offline suggestions for `external_select` controls in sample/fixture mode.
+fn sample_external_suggestions(query: &str) -> Vec<(String, String)> {
+    const CATALOG: [(&str, &str); 4] = [
+        ("ENG-101 · Fix OAuth redirect", "ENG-101"),
+        ("ENG-204 · Upgrade GPUI renderer", "ENG-204"),
+        ("OPS-42 · Rotate staging certs", "OPS-42"),
+        ("DES-19 · Modal validation polish", "DES-19"),
+    ];
+    let q = query.trim().to_ascii_lowercase();
+    let mut out: Vec<(String, String)> = CATALOG
+        .iter()
+        .filter(|(label, val)| {
+            q.is_empty()
+                || label.to_ascii_lowercase().contains(&q)
+                || val.to_ascii_lowercase().contains(&q)
+        })
+        .map(|(l, v)| ((*l).to_owned(), (*v).to_owned()))
+        .collect();
+    if out.is_empty() && !q.is_empty() {
+        out.push((
+            format!("Match for \u{201C}{}\u{201D}", query.trim()),
+            query.trim().to_owned(),
+        ));
+    }
+    out
+}
+
 impl PopoutWindow {
+    /// Build interactive [`crate::messages::BlockKitHooks`] for message rows rendered inside this
+    /// popout window.
+    ///
+    /// - `on_suggest`: hydrates `self.kit` directly with deterministic sample options in fixture
+    ///   mode. In live mode, `Event::BlockSuggestions` is not yet broadcast from `App` into popout
+    ///   windows, so leaving `on_suggest` as `None` prevents `external_select` from remaining
+    ///   stuck in a loading state.
+    /// - `on_workflow_details`: `None` because `PopoutWindow` does not hold an `Entity<App>` to
+    ///   open the main window's workflow details modal.
+    /// - `on_call_refresh`: in live mode, forwards `CollabCommand::FetchCallInfo` through
+    ///   `self.send`.
+    pub(super) fn block_kit_hooks(&self) -> crate::messages::BlockKitHooks<'_> {
+        let on_suggest: Option<crate::blockkit::SuggestHandler> = self.fixtures.sample.then(|| {
+            let kit = self.kit.clone();
+            Rc::new(move |req: crate::blockkit::SuggestRequest, cx: &mut App| {
+                let options = sample_external_suggestions(&req.value);
+                kit.update(cx, |state, cx| {
+                    state.set_suggestions(req.key, options);
+                    cx.notify();
+                });
+            }) as crate::blockkit::SuggestHandler
+        });
+        let on_call_refresh: Option<crate::blockkit::CallRefreshHandler> = (!self.fixtures.sample)
+            .then(|| {
+                let send = Arc::clone(&self.send);
+                Rc::new(move |call_id: String, _cx: &mut App| {
+                    (send)(CollabCommand::FetchCallInfo { call_id }.into());
+                }) as crate::blockkit::CallRefreshHandler
+            });
+        crate::messages::BlockKitHooks {
+            kit: Some(&self.kit),
+            on_suggest,
+            on_workflow_details: None,
+            on_call_refresh,
+        }
+    }
+
     pub(super) fn open_picker(
         &mut self,
         target: PopoutPickerTarget,
@@ -113,6 +178,8 @@ impl PopoutWindow {
         if !self.toggled_deleted.remove(ts) {
             self.toggled_deleted.insert(ts.clone());
         }
+        let show_deleted = crate::preferences::display_prefs(cx).show_deleted_messages;
+        self.sync_rows(show_deleted, false);
         cx.notify();
     }
 
@@ -148,6 +215,7 @@ impl PopoutWindow {
                 if let Some(msg) = self.find_message_mut(&ts)
                     && actions::add_reaction(msg, &self_user, &choice.name)
                 {
+                    self.invalidate_row_for_ts(&ts);
                     (self.send)(
                         MessagingCommand::AddReaction {
                             channel,
@@ -453,16 +521,32 @@ impl PopoutWindow {
             },
         );
         input.read(cx).focus_handle(cx).focus(window, cx);
-        self.editing = Some((channel, message.ts.clone(), input, sub));
+        let edit_ts = message.ts.clone();
+        self.editing = Some((channel, edit_ts.clone(), input, sub));
+        let show_deleted = crate::preferences::display_prefs(cx).show_deleted_messages;
+        self.sync_rows(show_deleted, false);
+        self.reveal_ts(&edit_ts);
         cx.notify();
+    }
+
+    pub(super) fn cancel_edit(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.editing.take().is_none() {
+            return false;
+        }
+        let show_deleted = crate::preferences::display_prefs(cx).show_deleted_messages;
+        self.sync_rows(show_deleted, false);
+        cx.notify();
+        true
     }
 
     pub(super) fn save_edit(&mut self, cx: &mut Context<Self>) {
         let Some((channel, ts, input, _sub)) = self.editing.take() else {
             return;
         };
+        let show_deleted = crate::preferences::display_prefs(cx).show_deleted_messages;
         let text = input.read(cx).value().trim().to_owned();
         if text.is_empty() {
+            self.sync_rows(show_deleted, false);
             cx.notify();
             return;
         }
@@ -471,6 +555,8 @@ impl PopoutWindow {
         if let Some(msg) = self.find_message_mut(&ts) {
             actions::apply_edit(msg, &self_user, content.clone());
         }
+        self.sync_rows(show_deleted, false);
+        self.invalidate_row_for_ts(&ts);
         (self.send)(
             MessagingCommand::EditMessage {
                 channel,
@@ -662,6 +748,7 @@ impl PopoutWindow {
                 if let Some(msg) = self.find_message_mut(&ts)
                     && actions::add_reaction(msg, &self_user, &name)
                 {
+                    self.invalidate_row_for_ts(&ts);
                     (self.send)(MessagingCommand::AddReaction { channel, ts, name }.into());
                     cx.notify();
                 }
@@ -670,6 +757,7 @@ impl PopoutWindow {
                 let self_user = self.fixtures.self_user.clone();
                 if let Some(msg) = self.find_message_mut(&ts) {
                     let add = actions::toggle_reaction(msg, &self_user, &name);
+                    self.invalidate_row_for_ts(&ts);
                     if add {
                         (self.send)(MessagingCommand::AddReaction { channel, ts, name }.into());
                     } else {
@@ -729,6 +817,7 @@ impl PopoutWindow {
                         .into(),
                     );
                 }
+                self.invalidate_row_for_ts(&ts);
                 self.sync_later_item(&channel, &message, saved, None, cx);
                 actions::notify_saved_toggled(saved, String::new(), window, cx);
                 cx.notify();
@@ -736,6 +825,7 @@ impl PopoutWindow {
             MessageAction::RemindMe(remind) => {
                 let due = remind.at(crate::drafts::now_secs());
                 self.saved.insert(ts.clone());
+                self.invalidate_row_for_ts(&ts);
                 (self.send)(
                     MessagingCommand::SaveItem {
                         channel: channel.clone(),
@@ -762,6 +852,7 @@ impl PopoutWindow {
                         let _ = this.update(cx, |win, cx| {
                             let due = request.due;
                             win.saved.insert(request.ts.clone());
+                            win.invalidate_row_for_ts(&request.ts);
                             (win.send)(
                                 MessagingCommand::SaveItem {
                                     channel: request.channel.clone(),
@@ -780,6 +871,7 @@ impl PopoutWindow {
             MessageAction::TogglePin => {
                 if let Some(msg) = self.find_message_mut(&ts) {
                     let pinned = actions::toggle_pin(msg, &channel);
+                    self.invalidate_row_for_ts(&ts);
                     (self.send)(
                         MessagingCommand::SetPinned {
                             channel,
@@ -860,6 +952,9 @@ impl PopoutWindow {
                         win.messages.retain(|m| m.ts != ts);
                         win.huddle_thread_store_msgs.retain(|m| m.ts != ts);
                         win.huddle_thread_local.retain(|m| m.ts != ts);
+                        let show_deleted =
+                            crate::preferences::display_prefs(cx).show_deleted_messages;
+                        win.sync_rows(show_deleted, false);
                         (win.send)(
                             MessagingCommand::DeleteMessage {
                                 channel: channel.clone(),
@@ -931,6 +1026,8 @@ impl PopoutWindow {
                 self.messages.retain(|m| m.ts != ts);
                 self.huddle_thread_store_msgs.retain(|m| m.ts != ts);
                 self.huddle_thread_local.retain(|m| m.ts != ts);
+                let show_deleted = crate::preferences::display_prefs(cx).show_deleted_messages;
+                self.sync_rows(show_deleted, false);
                 cx.notify();
             }
             MessageAction::AddToList => {}
@@ -1194,7 +1291,11 @@ impl PopoutWindow {
         local.blocks = content.blocks.clone();
         local.attachments = content.attachments.clone();
         self.messages.push(local);
-        self.scroll.scroll_to_bottom();
+        let show_deleted = crate::preferences::display_prefs(cx).show_deleted_messages;
+        self.sync_rows(show_deleted, false);
+        if !self.rows.is_empty() {
+            self.list_state.scroll_to_end();
+        }
         (self.send)(
             MessagingCommand::SendMessage {
                 channel,
