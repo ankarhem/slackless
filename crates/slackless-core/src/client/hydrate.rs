@@ -568,6 +568,7 @@ pub(super) async fn hydrate_missing_dm_metadata<B: Backend>(
         if !std::mem::take(&mut first) {
             tokio::time::sleep(PAGE_DELAY).await;
         }
+        let pre_read_state = snapshot_read_state(&ctx, &id).await;
         let (conv, members_incomplete) =
             match fetch_hydrated_conversation(&ctx.backend, &id, true).await {
                 Ok(res) => res,
@@ -589,8 +590,7 @@ pub(super) async fn hydrate_missing_dm_metadata<B: Backend>(
                     continue;
                 }
             };
-        let ws2 = ctx.workspace.clone();
-        with_store(&ctx.store, move |s| s.merge_conversation(&ws2, &conv)).await?;
+        merge_conversation_preserving_read_state(&ctx, conv, pre_read_state).await?;
         if !members_incomplete {
             conversations_asked
                 .lock()
@@ -644,8 +644,7 @@ pub(super) async fn hydrate_missing_dm_metadata<B: Backend>(
             members: listed,
             ..Default::default()
         };
-        let ws2 = ctx.workspace.clone();
-        with_store(&ctx.store, move |s| s.merge_conversation(&ws2, &patch)).await?;
+        merge_conversation_preserving_read_state(&ctx, patch, None).await?;
         conversations_asked
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -2454,6 +2453,90 @@ mod tests {
                 Some("fresh dm topic"),
                 "non-read metadata from dm_list must still merge"
             );
+        }
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn hydrate_missing_dm_metadata_preserves_newer_stored_read_state() {
+        use crate::client::regression_test_support::{RegressionBackend, new_core};
+        use crate::types::Conversation;
+        use crate::types::conversation::Latest;
+
+        let ws = TeamId::from("T1");
+        let d_stale = ChannelId::from("D_STALE");
+        let peer = UserId::from("U_PEER");
+        let t50 = Ts::from("1700000050.000100");
+        let t100 = Ts::from("1700000100.000100");
+
+        let backend = RegressionBackend::default();
+        let (mut core, store, _rx) = new_core(backend.clone()).await;
+
+        {
+            let store_hook = Arc::clone(&store);
+            let ws_hook = ws.clone();
+            let d_hook = d_stale.clone();
+            let t100_hook = t100.clone();
+            let mut st = backend.state.lock().expect("backend state lock");
+            st.on_conversation_info = Some(Arc::new(move || {
+                // Simulate a concurrent RTM/boot write seeding newer read state before
+                // `conversations.info` returns its stale snapshot.
+                store_hook
+                    .lock()
+                    .expect("store lock")
+                    .upsert_conversation(
+                        &ws_hook,
+                        &Conversation {
+                            id: d_hook.clone(),
+                            is_im: true,
+                            last_read: Some(t100_hook.clone()),
+                            unread_count: Some(0),
+                            unread_count_display: Some(0),
+                            latest: Some(Latest::Ts(t100_hook.clone())),
+                            ..Default::default()
+                        },
+                    )
+                    .expect("seed newer DM read state");
+            }));
+            st.info_response = Some(Conversation {
+                id: d_stale.clone(),
+                is_im: true,
+                user: Some(peer.clone()),
+                last_read: Some(t50.clone()),
+                unread_count: Some(3),
+                unread_count_display: Some(3),
+                latest: Some(Latest::Ts(t50)),
+                ..Default::default()
+            });
+        }
+
+        hydrate_missing_dm_metadata(
+            core.ctx(),
+            Arc::clone(&core.conversations_asked),
+            vec![d_stale.clone()],
+        )
+        .await
+        .expect("hydrate_missing_dm_metadata succeeded");
+
+        {
+            let s = store.lock().expect("store lock");
+            let stored = s
+                .conversation(&ws, &d_stale)
+                .expect("read DM")
+                .expect("DM stored");
+            assert_eq!(
+                stored.last_read,
+                Some(t100),
+                "stale DM hydration snapshot must not rewind newer last_read"
+            );
+            assert_eq!(stored.unread_count, Some(0));
+            assert_eq!(stored.unread_count_display, Some(0));
+            assert_eq!(
+                stored.user,
+                Some(peer),
+                "non-read DM metadata from conversations.info must still merge"
+            );
+            assert!(stored.is_open);
         }
         core.shutdown().await;
     }

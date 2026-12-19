@@ -509,9 +509,11 @@ pub async fn walk_history<S: HistorySink>(
             walked.get_or_insert_with(HistorySpan::empty).complete = true;
         }
         // Nothing newer than the top of history exists: stretches stored above it hold messages
-        // deleted since.
+        // deleted since. Do not widen an empty history sentinel, or `Synced::newest`/`oldest`
+        // will report a phantom timestamp for an emptied channel.
         if from_top
             && let Some(w) = &mut walked
+            && w.oldest.as_str() != EMPTY_HISTORY_TS
             && let Some(top) = synced.history.newest().filter(|top| **top > w.newest)
         {
             w.newest = top.clone();
@@ -522,8 +524,12 @@ pub async fn walk_history<S: HistorySink>(
             let mut covered = Coverage(below.to_vec());
             covered.insert(w.clone());
             if opts.include_threads {
-                synced.threads = covered;
-                synced.history.insert(w.clone());
+                synced.threads = covered.clone();
+                if ended && w.oldest.as_str() == EMPTY_HISTORY_TS {
+                    synced.history = covered;
+                } else {
+                    synced.history.insert(w.clone());
+                }
             } else {
                 synced.history = covered;
             }
@@ -599,6 +605,10 @@ struct BackfillSink<'a, B: Backend> {
     channel: &'a ChannelId,
     channel_name: Option<&'a str>,
     explicit: bool,
+    /// Highest message timestamp actually returned by Slack during this walk. Used to bound
+    /// `extend_history_floor_with_span` so a widened deleted-message ceiling in `Synced` never
+    /// pushes `history_floor.tail` past the real top of history or unverifies `tail_verified`.
+    fetched_newest: Option<Ts>,
 }
 
 impl<B: Backend> BackfillSink<'_, B> {
@@ -690,6 +700,14 @@ impl<B: Backend> HistorySink for BackfillSink<'_, B> {
         epoch: Option<u64>,
         from_top: bool,
     ) -> Result<(), CoreError> {
+        let page_newest = items.iter().map(|m| &m.ts).max().cloned();
+        if from_top {
+            self.fetched_newest = page_newest;
+        } else if let Some(newest) = page_newest
+            && self.fetched_newest.as_ref().is_none_or(|cur| newest > *cur)
+        {
+            self.fetched_newest = Some(newest);
+        }
         self.backfill
             .store_history_page(self.channel, items, fetched_at, epoch, from_top)
             .await?;
@@ -708,11 +726,18 @@ impl<B: Backend> HistorySink for BackfillSink<'_, B> {
     }
 
     async fn record_span(&mut self, span: &Synced) -> Result<(), CoreError> {
+        let emptied = self.fetched_newest.is_none() && span.complete() && span.newest().is_none();
         let top_span = {
             let mut synced = self.backfill.lock();
             let entry = synced
                 .entry(self.channel.clone())
-                .and_modify(|stored| stored.absorb(span))
+                .and_modify(|stored| {
+                    if emptied {
+                        *stored = span.clone();
+                    } else {
+                        stored.absorb(span);
+                    }
+                })
                 .or_insert_with(|| span.clone());
             entry
                 .history
@@ -723,13 +748,22 @@ impl<B: Backend> HistorySink for BackfillSink<'_, B> {
                 })
                 .map(|s| (s.oldest.clone(), s.newest.clone()))
         };
-        if let Some((oldest, newest)) = top_span {
-            let ws = self.backfill.workspace.clone();
-            let ch = self.channel.clone();
-            with_store(&self.backfill.store, move |store| {
-                store.extend_history_floor_with_span(&ws, &ch, &oldest, &newest)
-            })
-            .await?;
+        if let Some((oldest, span_newest)) = top_span
+            && let Some(fetched_newest) = &self.fetched_newest
+        {
+            let newest = if fetched_newest < &span_newest {
+                fetched_newest.clone()
+            } else {
+                span_newest
+            };
+            if oldest <= newest {
+                let ws = self.backfill.workspace.clone();
+                let ch = self.channel.clone();
+                with_store(&self.backfill.store, move |store| {
+                    store.extend_history_floor_with_span(&ws, &ch, &oldest, &newest)
+                })
+                .await?;
+            }
         }
         self.backfill.persist_synced().await;
         Ok(())
@@ -935,8 +969,8 @@ impl BackfillControl {
 
     /// Suspend active backfill workers cleanly between API pages without losing progress.
     pub(crate) fn pause(&self) -> WorkspaceBackfillProgress {
-        self.paused.store(true, Ordering::Release);
         let mut p = self.lock();
+        self.paused.store(true, Ordering::Release);
         p.paused = true;
         if p.status == BackfillStatus::Running {
             p.status = BackfillStatus::Paused;
@@ -951,9 +985,9 @@ impl BackfillControl {
 
     /// Resume any paused backfill workers immediately.
     pub(crate) fn resume(&self) -> WorkspaceBackfillProgress {
-        self.paused.store(false, Ordering::Release);
         let snap = {
             let mut p = self.lock();
+            self.paused.store(false, Ordering::Release);
             p.paused = false;
             if p.status == BackfillStatus::Paused {
                 p.status = BackfillStatus::Running;
@@ -976,55 +1010,79 @@ impl BackfillControl {
         channel: Option<&ChannelId>,
         emit_progress: bool,
     ) {
+        enum Action {
+            Wait(Option<WorkspaceBackfillProgress>),
+            Resume(Option<WorkspaceBackfillProgress>),
+        }
+
         if !self.is_paused() {
             return;
         }
-        let snap = {
-            let mut p = self.lock();
-            p.paused = true;
-            if p.status == BackfillStatus::Running {
-                p.status = BackfillStatus::Paused;
+        let mut announced_paused = false;
+        loop {
+            let action = {
+                let mut p = self.lock();
+                if self.is_paused() {
+                    p.paused = true;
+                    if p.status == BackfillStatus::Running {
+                        p.status = BackfillStatus::Paused;
+                    }
+                    if let Some(ch_id) = channel
+                        && let Some(entry) = p.channels.iter_mut().find(|c| c.channel == *ch_id)
+                        && entry.status == BackfillStatus::Running
+                    {
+                        entry.status = BackfillStatus::Paused;
+                    }
+                    let snap = if !announced_paused {
+                        announced_paused = true;
+                        Some(p.clone())
+                    } else {
+                        None
+                    };
+                    Action::Wait(snap)
+                } else if !announced_paused {
+                    // Resumed before entering the paused snapshot: avoid emitting a spurious
+                    // `Paused` update.
+                    Action::Resume(None)
+                } else {
+                    p.paused = false;
+                    if p.status == BackfillStatus::Paused {
+                        p.status = BackfillStatus::Running;
+                    }
+                    if let Some(ch_id) = channel
+                        && let Some(entry) = p.channels.iter_mut().find(|c| c.channel == *ch_id)
+                        && entry.status == BackfillStatus::Paused
+                    {
+                        entry.status = BackfillStatus::Running;
+                    }
+                    Action::Resume(Some(p.clone()))
+                }
+            };
+            match action {
+                Action::Resume(snap) => {
+                    if emit_progress && let Some(resumed) = snap {
+                        events.emit(Event::BackfillProgress(resumed));
+                    }
+                    return;
+                }
+                Action::Wait(snap) => {
+                    if emit_progress && let Some(paused) = snap {
+                        events.emit(Event::BackfillProgress(paused));
+                    }
+                }
             }
-            if let Some(ch_id) = channel
-                && let Some(entry) = p.channels.iter_mut().find(|c| c.channel == *ch_id)
-                && entry.status == BackfillStatus::Running
-            {
-                entry.status = BackfillStatus::Paused;
-            }
-            p.clone()
-        };
-        if emit_progress {
-            events.emit(Event::BackfillProgress(snap));
-        }
 
-        while self.is_paused() {
-            let notified = self.notify.notified();
-            tokio::pin!(notified);
-            // Register in the waiter list *before* re-checking `is_paused()` so a concurrent
-            // `resume()` (`notify_waiters()`) between the check and `.await` cannot be lost.
-            notified.as_mut().enable();
-            if !self.is_paused() {
-                break;
+            while self.is_paused() {
+                let notified = self.notify.notified();
+                tokio::pin!(notified);
+                // Register in the waiter list *before* re-checking `is_paused()` so a concurrent
+                // `resume()` (`notify_waiters()`) between the check and `.await` cannot be lost.
+                notified.as_mut().enable();
+                if !self.is_paused() {
+                    break;
+                }
+                notified.await;
             }
-            notified.await;
-        }
-
-        let resumed = {
-            let mut p = self.lock();
-            p.paused = false;
-            if p.status == BackfillStatus::Paused {
-                p.status = BackfillStatus::Running;
-            }
-            if let Some(ch_id) = channel
-                && let Some(entry) = p.channels.iter_mut().find(|c| c.channel == *ch_id)
-                && entry.status == BackfillStatus::Paused
-            {
-                entry.status = BackfillStatus::Running;
-            }
-            p.clone()
-        };
-        if emit_progress {
-            events.emit(Event::BackfillProgress(resumed));
         }
     }
 
@@ -1667,6 +1725,7 @@ impl<B: Backend> Backfill<B> {
             channel,
             channel_name,
             explicit,
+            fetched_newest: None,
         };
         walk_history(
             prior,
@@ -1782,6 +1841,7 @@ impl<B: Backend> Backfill<B> {
             channel: &channel,
             channel_name: None,
             explicit: false,
+            fetched_newest: None,
         };
         walk_thread(&thread_ts, &mut sink).await
     }
@@ -1882,6 +1942,7 @@ impl<B: Backend> ReplySweepSink for BackfillSweep<'_, B> {
             channel,
             channel_name: None,
             explicit: true,
+            fetched_newest: None,
         };
         let replies = walk_thread(thread_ts, &mut sink).await?;
         let snap = bf.control.update_channel(channel, None, |c| {
@@ -1907,6 +1968,7 @@ impl<B: Backend> ReplySweepSink for BackfillSweep<'_, B> {
             channel,
             channel_name: None,
             explicit: true,
+            fetched_newest: None,
         };
         sink.await_resume().await?;
         Ok(sink.fetch(None, cursor).await?)
@@ -2965,6 +3027,7 @@ mod tests {
             channel: &ch,
             channel_name: None,
             explicit: false,
+            fetched_newest: None,
         };
         let stats = walk_history(
             Some(prior.clone()),
@@ -2993,6 +3056,7 @@ mod tests {
             channel: &ch,
             channel_name: None,
             explicit: false,
+            fetched_newest: None,
         };
         let stats = walk_history(
             Some(history_only.clone()),
@@ -3080,6 +3144,7 @@ mod tests {
                             channel: &ch,
                             channel_name: None,
                             explicit: false,
+                            fetched_newest: None,
                         };
                         let opts = HistoryWalk {
                             include_threads,
@@ -3275,6 +3340,7 @@ mod tests {
                     channel: ch,
                     channel_name: None,
                     explicit: false,
+                    fetched_newest: None,
                 };
                 let opts = HistoryWalk {
                     include_threads: false,
@@ -3470,6 +3536,7 @@ mod tests {
                 channel: &ch,
                 channel_name: None,
                 explicit: false,
+                fetched_newest: None,
             };
             let opts = HistoryWalk {
                 include_threads: true,
@@ -3670,6 +3737,7 @@ mod tests {
             channel: &ch,
             channel_name: None,
             explicit: false,
+            fetched_newest: None,
         };
         let opts = HistoryWalk {
             include_threads: false,
@@ -3700,6 +3768,7 @@ mod tests {
             channel: &ch,
             channel_name: None,
             explicit: false,
+            fetched_newest: None,
         };
         // Never held anything, or emptied on Slack since a walk left a stretch: either way the
         // whole (empty) history is covered.
@@ -4047,6 +4116,205 @@ mod tests {
                 .expect("verified state")
                 .tail_verified,
             "top backfill page in matching epoch should verify tail"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn wait_if_paused_keeps_atomic_and_progress_paused_state_consistent_across_rapid_transitions()
+     {
+        let control = Arc::new(BackfillControl::new(TeamId::from("T1")));
+        let ch = ChannelId::from("C_PAUSE_RACE");
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        let events = Emitter(tx);
+        control.begin_channel(&ch, Some("race"));
+
+        // Deterministic check: wait_if_paused emits Paused while parked and Running on resume,
+        // matching atomic state at each step.
+        {
+            control.pause();
+            let c_wait = Arc::clone(&control);
+            let e_wait = events.clone();
+            let ch_wait = ch.clone();
+            let waiter = tokio::spawn(async move {
+                c_wait.wait_if_paused(&e_wait, Some(&ch_wait), true).await;
+            });
+            let ev = tokio::time::timeout(std::time::Duration::from_secs(2), rx.next())
+                .await
+                .expect("paused event")
+                .expect("stream open");
+            match ev {
+                Event::BackfillProgress(p) => {
+                    assert!(p.paused);
+                    assert_eq!(p.status, BackfillStatus::Paused);
+                }
+                other => panic!("expected BackfillProgress(Paused), got {other:?}"),
+            }
+            control.resume();
+            tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+                .await
+                .expect("waiter resumed")
+                .expect("waiter join");
+            let ev = tokio::time::timeout(std::time::Duration::from_secs(2), rx.next())
+                .await
+                .expect("resumed event")
+                .expect("stream open");
+            match ev {
+                Event::BackfillProgress(p) => {
+                    assert!(!p.paused);
+                    assert_eq!(p.status, BackfillStatus::Running);
+                }
+                other => panic!("expected BackfillProgress(Running), got {other:?}"),
+            }
+        }
+
+        for _ in 0..150 {
+            control.pause();
+            let c_wait = Arc::clone(&control);
+            let e_wait = events.clone();
+            let ch_wait = ch.clone();
+            let waiter = tokio::spawn(async move {
+                c_wait.wait_if_paused(&e_wait, Some(&ch_wait), true).await;
+            });
+
+            // Rapidly flip resume -> pause to trigger post-wait / pre-wait lock races.
+            let c_flip = Arc::clone(&control);
+            let flipper = tokio::spawn(async move {
+                c_flip.resume();
+                c_flip.pause();
+            });
+            flipper.await.expect("flipper task");
+
+            // While paused, atomic state and snapshot must agree.
+            assert_eq!(
+                control.is_paused(),
+                control.snapshot().paused,
+                "atomic paused flag and snapshot.paused must agree while paused"
+            );
+            assert!(control.is_paused());
+
+            // Final resume releases the waiter cleanly.
+            control.resume();
+            tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+                .await
+                .expect("waiter must resume without deadlock")
+                .expect("waiter join");
+
+            let snap = control.snapshot();
+            assert_eq!(control.is_paused(), snap.paused);
+            assert!(!snap.paused);
+            assert_eq!(snap.status, BackfillStatus::Running);
+        }
+
+        // Every emitted BackfillProgress snapshot must be internally consistent with its paused flag.
+        while let Ok(ev) = rx.try_recv() {
+            if let Event::BackfillProgress(p) = ev {
+                if p.paused {
+                    assert_ne!(
+                        p.status,
+                        BackfillStatus::Running,
+                        "paused snapshot must not report Running status"
+                    );
+                } else {
+                    assert_ne!(
+                        p.status,
+                        BackfillStatus::Paused,
+                        "unpaused snapshot must not report Paused status"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn walk_history_deleted_messages_keep_empty_span_clean_and_tail_verified() {
+        let ch = ChannelId::from("C_DEL");
+        let prior = Synced::from(HistorySpan {
+            newest: Ts::from("20.0"),
+            oldest: Ts::from("10.0"),
+            complete: true,
+        });
+
+        // (a) All messages deleted on Slack: `(newest, oldest)` must be `(None, None)` and
+        //     `complete()` must stay true for both history-only and thread walks.
+        for include_threads in [false, true] {
+            let fake_empty = FakeBackend::default();
+            let (bf, _rx) = backfill(&fake_empty);
+            bf.synced
+                .lock()
+                .expect("synced lock")
+                .insert(ch.clone(), prior.clone());
+            let mut sink = BackfillSink {
+                backfill: &bf,
+                channel: &ch,
+                channel_name: None,
+                explicit: false,
+                fetched_newest: None,
+            };
+            let stats = walk_history(
+                Some(prior.clone()),
+                HistoryWalk {
+                    include_threads,
+                    max_pages: 0,
+                },
+                &mut sink,
+            )
+            .await
+            .expect("empty walk");
+            let span = stats.span.expect("empty span");
+            assert!(span.complete(), "include_threads={include_threads}");
+            assert_eq!(
+                (span.newest(), span.oldest()),
+                (None, None),
+                "emptied channel must not widen HistorySpan::empty() (include_threads={include_threads})"
+            );
+            let stored_span = bf.synced.lock().expect("synced lock")[&ch].clone();
+            assert_eq!(
+                (stored_span.newest(), stored_span.oldest()),
+                (None, None),
+                "recorded synced span must report (None, None) for emptied channel"
+            );
+        }
+
+        // (b) Only the newest message (20.0) deleted on Slack (10.0..=19.0 remain): walking with
+        //     `include_threads: true` triggers `record_span` -> `extend_history_floor_with_span`,
+        //     which must use the actual fetched top `19.0` (not deleted ceiling `20.0`) so
+        //     `tail_verified` stays `true` with `tail == 19.0`.
+        let fake_partial = FakeBackend::with_history(10..=19);
+        let (bf, _rx) = backfill(&fake_partial);
+        bf.synced
+            .lock()
+            .expect("synced lock")
+            .insert(ch.clone(), prior.clone());
+        let mut sink = BackfillSink {
+            backfill: &bf,
+            channel: &ch,
+            channel_name: None,
+            explicit: false,
+            fetched_newest: None,
+        };
+        let stats = walk_history(
+            Some(prior),
+            HistoryWalk {
+                include_threads: true,
+                max_pages: 0,
+            },
+            &mut sink,
+        )
+        .await
+        .expect("partial deletion walk");
+        assert!(stats.reached_end);
+        let floor = bf
+            .store
+            .lock()
+            .expect("store lock")
+            .history_floor_state(&bf.workspace, &ch)
+            .expect("read floor state")
+            .expect("floor state present");
+        assert_eq!(floor.floor, Ts::from("10.0"));
+        assert_eq!(floor.tail, Ts::from("19.0"));
+        assert!(
+            floor.tail_verified,
+            "deleting newest message 20.0 must not unverify tail_verified"
         );
     }
 }

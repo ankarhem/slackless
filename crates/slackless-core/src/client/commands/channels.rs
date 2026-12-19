@@ -660,10 +660,10 @@ impl<B: Backend> Core<B> {
     pub(super) fn join_conversation(&self, channel: ChannelId) {
         let ctx = self.ctx();
         self.spawn("conversations.join", async move {
+            let pre_read_state = snapshot_read_state(&ctx, &channel).await;
             let mut joined = ctx.backend.join_conversation(channel.clone()).await?;
             joined.is_member = true;
-            let ws = ctx.workspace.clone();
-            with_store(&ctx.store, move |s| s.merge_conversation(&ws, &joined)).await?;
+            merge_conversation_preserving_read_state(&ctx, joined, pre_read_state).await?;
             ctx.events.emit(Event::Conversations(vec![channel]));
             Ok(())
         });
@@ -672,9 +672,9 @@ impl<B: Backend> Core<B> {
     pub(super) fn set_channel_topic(&self, channel: ChannelId, topic: String) {
         let ctx = self.ctx();
         self.spawn("conversations.setTopic", async move {
+            let pre_read_state = snapshot_read_state(&ctx, &channel).await;
             let updated = ctx.backend.set_topic(channel.clone(), topic).await?;
-            let ws = ctx.workspace.clone();
-            with_store(&ctx.store, move |s| s.merge_conversation(&ws, &updated)).await?;
+            merge_conversation_preserving_read_state(&ctx, updated, pre_read_state).await?;
             ctx.events.emit(Event::Conversations(vec![channel]));
             Ok(())
         });
@@ -683,9 +683,9 @@ impl<B: Backend> Core<B> {
     pub(super) fn set_channel_purpose(&self, channel: ChannelId, purpose: String) {
         let ctx = self.ctx();
         self.spawn("conversations.setPurpose", async move {
+            let pre_read_state = snapshot_read_state(&ctx, &channel).await;
             let updated = ctx.backend.set_purpose(channel.clone(), purpose).await?;
-            let ws = ctx.workspace.clone();
-            with_store(&ctx.store, move |s| s.merge_conversation(&ws, &updated)).await?;
+            merge_conversation_preserving_read_state(&ctx, updated, pre_read_state).await?;
             ctx.events.emit(Event::Conversations(vec![channel]));
             Ok(())
         });
@@ -802,8 +802,7 @@ impl<B: Backend> Core<B> {
                 }
             }
             let channel = dm.id.clone();
-            let ws = ctx.workspace.clone();
-            with_store(&ctx.store, move |s| s.merge_conversation(&ws, &dm)).await?;
+            merge_conversation_preserving_read_state(&ctx, dm, None).await?;
             ctx.events.emit(Event::Conversations(vec![channel.clone()]));
             ctx.events.emit(Event::ConversationOpened(channel));
             Ok(())
@@ -936,9 +935,9 @@ impl<B: Backend> Core<B> {
     pub(super) fn rename_channel(&self, channel: ChannelId, name: String) {
         let ctx = self.ctx();
         self.spawn("conversations.rename", async move {
+            let pre_read_state = snapshot_read_state(&ctx, &channel).await;
             let updated = ctx.backend.rename_channel(channel.clone(), name).await?;
-            let ws = ctx.workspace.clone();
-            with_store(&ctx.store, move |s| s.merge_conversation(&ws, &updated)).await?;
+            merge_conversation_preserving_read_state(&ctx, updated, pre_read_state).await?;
             ctx.events.emit(Event::Conversations(vec![channel]));
             Ok(())
         });
@@ -981,12 +980,12 @@ impl<B: Backend> Core<B> {
     pub(super) fn convert_channel_to_private(&self, channel: ChannelId) {
         let ctx = self.ctx();
         self.spawn("conversations.convertToPrivate", async move {
+            let pre_read_state = snapshot_read_state(&ctx, &channel).await;
             let updated = ctx
                 .backend
                 .convert_channel_to_private(channel.clone())
                 .await?;
-            let ws = ctx.workspace.clone();
-            with_store(&ctx.store, move |s| s.merge_conversation(&ws, &updated)).await?;
+            merge_conversation_preserving_read_state(&ctx, updated, pre_read_state).await?;
             ctx.events.emit(Event::Conversations(vec![channel]));
             ctx.events.emit(Event::SidebarChanged);
             Ok(())
@@ -999,15 +998,12 @@ impl<B: Backend> Core<B> {
         }
         let ctx = self.ctx();
         self.spawn("conversations.invite", async move {
+            let pre_read_state = snapshot_read_state(&ctx, &channel).await;
             let updated = ctx
                 .backend
                 .invite_to_channel(channel.clone(), users)
                 .await?;
-            let ws_merge = ctx.workspace.clone();
-            with_store(&ctx.store, move |s| {
-                s.merge_conversation(&ws_merge, &updated)
-            })
-            .await?;
+            merge_conversation_preserving_read_state(&ctx, updated, pre_read_state).await?;
             if let Ok(members) = ctx.backend.conversation_members(channel.clone()).await {
                 let for_counts = members.clone();
                 let ws_counts = ctx.workspace.clone();
@@ -1381,6 +1377,7 @@ impl<B: Backend> Core<B> {
             if to_invite.is_empty() {
                 return Ok(());
             }
+            let pre_read_state = snapshot_read_state(&ctx, &channel).await;
             let mut latest_conv = None;
             for chunk in to_invite.chunks(MAX_INVITE_BATCH) {
                 let updated = ctx
@@ -1390,8 +1387,7 @@ impl<B: Backend> Core<B> {
                 latest_conv = Some(updated);
             }
             if let Some(updated) = latest_conv {
-                let ws = ctx.workspace.clone();
-                with_store(&ctx.store, move |s| s.merge_conversation(&ws, &updated)).await?;
+                merge_conversation_preserving_read_state(&ctx, updated, pre_read_state).await?;
                 ctx.events.emit(Event::Conversations(vec![channel]));
             }
             Ok(())
@@ -1681,10 +1677,10 @@ async fn refresh_conversation_if_ok<B: Backend>(
     ctx: &TaskCtx<B>,
     channel: ChannelId,
 ) -> Result<(), CoreError> {
+    let pre_read_state = snapshot_read_state(ctx, &channel).await;
     match ctx.backend.conversation_info(channel.clone()).await {
         Ok(fresh) => {
-            let ws = ctx.workspace.clone();
-            with_store(&ctx.store, move |s| s.merge_conversation(&ws, &fresh)).await?;
+            merge_conversation_preserving_read_state(ctx, fresh, pre_read_state).await?;
         }
         Err(e) if e.is_auth_expired() => return Err(e.into()),
         Err(e) => tracing::debug!(%channel, %e, "post-tab-edit conversations.info failed"),
@@ -1864,6 +1860,144 @@ mod tests {
             !state.tail_verified,
             "forward scroll page with reached_tail = false must not verify tail"
         );
+
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn set_channel_topic_preserves_newer_and_in_flight_read_state() {
+        use crate::client::regression_test_support::{RegressionBackend, new_core, next_event};
+        use crate::types::Conversation;
+        use crate::types::conversation::{Latest, TopicPurpose};
+
+        let ws = TeamId::from("T1");
+        let ch = ChannelId::from("C_TOPIC");
+        let t50 = Ts::from("1700000050.000100");
+        let t100 = Ts::from("1700000100.000100");
+
+        let backend = RegressionBackend::default();
+        let (mut core, store, mut rx) = new_core(backend.clone()).await;
+
+        // 1. Stale snapshot returned by conversations.setTopic must not rewind T100 -> T50 or
+        //    overwrite unread_count = 0 with 3.
+        {
+            store
+                .lock()
+                .expect("store lock")
+                .upsert_conversation(
+                    &ws,
+                    &Conversation {
+                        id: ch.clone(),
+                        is_channel: true,
+                        is_member: true,
+                        last_read: Some(t100.clone()),
+                        unread_count: Some(0),
+                        unread_count_display: Some(0),
+                        latest: Some(Latest::Ts(t100.clone())),
+                        ..Default::default()
+                    },
+                )
+                .expect("seed channel");
+        }
+        {
+            backend
+                .state
+                .lock()
+                .expect("backend lock")
+                .set_topic_response = Some(Conversation {
+                id: ch.clone(),
+                is_channel: true,
+                is_member: true,
+                topic: Some(TopicPurpose {
+                    value: "updated topic".into(),
+                    ..Default::default()
+                }),
+                last_read: Some(t50.clone()),
+                unread_count: Some(3),
+                unread_count_display: Some(3),
+                latest: Some(Latest::Ts(t50.clone())),
+                ..Default::default()
+            });
+        }
+
+        core.set_channel_topic(ch.clone(), "updated topic".into());
+        assert_eq!(
+            next_event(&mut rx).await,
+            Event::Conversations(vec![ch.clone()])
+        );
+
+        {
+            let s = store.lock().expect("store lock");
+            let stored = s
+                .conversation(&ws, &ch)
+                .expect("read channel")
+                .expect("channel exists");
+            assert_eq!(stored.last_read, Some(t100.clone()));
+            assert_eq!(stored.unread_count, Some(0));
+            assert_eq!(stored.unread_count_display, Some(0));
+            assert_eq!(
+                stored.topic.as_ref().map(|t| t.value.as_str()),
+                Some("updated topic"),
+                "updated topic metadata must still merge"
+            );
+        }
+
+        // 2. An in-flight Mark Unread rewinding T100 -> T50 while set_topic is in flight must not
+        //    be clobbered back to T100 when set_topic returns its pre-rewind snapshot.
+        {
+            let store_hook = Arc::clone(&store);
+            let ws_hook = ws.clone();
+            let ch_hook = ch.clone();
+            let t50_hook = t50.clone();
+            let mut st = backend.state.lock().expect("backend lock");
+            st.on_set_topic = Some(Arc::new(move || {
+                let mut s = store_hook.lock().expect("store lock");
+                crate::reducer::update_conversation_last_read(
+                    &mut s,
+                    &ws_hook,
+                    &ch_hook,
+                    t50_hook.clone(),
+                    None,
+                )
+                .expect("apply in-flight mark unread");
+            }));
+            st.set_topic_response = Some(Conversation {
+                id: ch.clone(),
+                is_channel: true,
+                is_member: true,
+                topic: Some(TopicPurpose {
+                    value: "second topic".into(),
+                    ..Default::default()
+                }),
+                last_read: Some(t100),
+                unread_count: Some(0),
+                unread_count_display: Some(0),
+                ..Default::default()
+            });
+        }
+
+        core.set_channel_topic(ch.clone(), "second topic".into());
+        assert_eq!(
+            next_event(&mut rx).await,
+            Event::Conversations(vec![ch.clone()])
+        );
+
+        {
+            let s = store.lock().expect("store lock");
+            let stored = s
+                .conversation(&ws, &ch)
+                .expect("read channel")
+                .expect("channel exists");
+            assert_eq!(
+                stored.last_read,
+                Some(t50),
+                "in-flight Mark Unread must survive concurrent set_channel_topic"
+            );
+            assert_eq!(
+                stored.topic.as_ref().map(|t| t.value.as_str()),
+                Some("second topic")
+            );
+        }
 
         core.shutdown().await;
     }

@@ -456,11 +456,18 @@ impl<B: Backend> Core<B> {
     pub(super) fn refresh_conversation(&self, channel: ChannelId) {
         let ctx = self.ctx();
         self.spawn("conversations.info", async move {
-            let conversation = ctx.backend.conversation_info(channel.clone()).await?;
+            let pre_read_state = snapshot_read_state(&ctx, &channel).await;
+            let mut conversation = ctx.backend.conversation_info(channel.clone()).await?;
             let ws = ctx.workspace.clone();
             let ch = channel.clone();
             let changed = with_store(&ctx.store, move |s| {
                 let before = s.conversation(&ws, &ch)?;
+                if let Some(stored) = before.as_ref() {
+                    let changed_in_flight = pre_read_state
+                        .as_ref()
+                        .is_some_and(|pre| read_state(stored) != *pre);
+                    preserve_newer_read_state(stored, &mut conversation, changed_in_flight);
+                }
                 s.merge_conversation(&ws, &conversation)?;
                 let after = s.conversation(&ws, &ch)?;
                 Ok(conversation_snapshot_changed(
@@ -493,6 +500,7 @@ impl<B: Backend> Core<B> {
         let ctx = self.ctx();
         let conversations_asked = Arc::clone(&self.conversations_asked);
         self.spawn("conversations.info", async move {
+            let pre_read_state = snapshot_read_state(&ctx, &channel).await;
             let (conversation, members_incomplete) =
                 match fetch_hydrated_conversation(&ctx.backend, &channel, mark_open_if_dm).await {
                     Ok(res) => res,
@@ -506,11 +514,7 @@ impl<B: Backend> Core<B> {
                         return Err(e.into());
                     }
                 };
-            let ws = ctx.workspace.clone();
-            with_store(&ctx.store, move |s| {
-                s.merge_conversation(&ws, &conversation)
-            })
-            .await?;
+            merge_conversation_preserving_read_state(&ctx, conversation, pre_read_state).await?;
             if !members_incomplete {
                 conversations_asked
                     .lock()

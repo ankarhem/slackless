@@ -354,7 +354,8 @@ async fn search_pages<S: ReplySweepSink>(
     query: &str,
     until: i64,
 ) -> Result<Searched, CoreError> {
-    let (mut fetched, mut newest) = (0, None);
+    let mut fetched = 0usize;
+    let mut observed: Option<(i64, i64)> = None;
     let mut page = 1;
     loop {
         let hits = sink.search(query.to_owned(), page).await?;
@@ -362,16 +363,23 @@ async fn search_pages<S: ReplySweepSink>(
         // Slack may count no more pages than it pages through: at the cap, the total tells.
         let more = page < hits.page_count || (page >= SEARCH_PAGE_CAP && fetched < hits.total);
         let stamps = || hits.hits.iter().filter_map(|hit| hit.message.ts.secs());
-        newest = newest.max(stamps().max());
-        let oldest = stamps().min();
+        let page_newest = stamps().max();
+        let page_oldest = stamps().min();
+        if let (Some(pn), Some(po)) = (page_newest, page_oldest) {
+            observed = Some(match observed {
+                Some((n, o)) => (n.max(pn), o.min(po)),
+                None => (pn, po),
+            });
+        }
         note_missing(sink, sweep, hits.hits).await?;
-        match (oldest, newest) {
-            (Some(oldest), Some(newest)) if oldest >= until && more => {
-                if page >= SEARCH_PAGE_CAP {
-                    return Ok(Searched::Capped { newest, oldest });
-                }
-            }
-            _ => return Ok(Searched::Done),
+        if !more || page_oldest.is_some_and(|o| o < until) {
+            return Ok(Searched::Done);
+        }
+        if page >= SEARCH_PAGE_CAP {
+            return Ok(match observed {
+                Some((newest, oldest)) => Searched::Capped { newest, oldest },
+                None => Searched::Done,
+            });
         }
         page += 1;
     }
@@ -583,5 +591,128 @@ mod tests {
             });
             assert_eq!(plan, expected, "{targets:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn empty_intermediate_search_page_continues_to_later_pages() {
+        struct MockSweepSink {
+            store: Store,
+            pages: Vec<Vec<RemoteMessageHit>>,
+            page_count: usize,
+            total: usize,
+            requested_pages: Vec<usize>,
+        }
+
+        impl ReplySweepSink for MockSweepSink {
+            async fn search(
+                &mut self,
+                _query: String,
+                page: usize,
+            ) -> Result<RemoteMessagePage, CoreError> {
+                self.requested_pages.push(page);
+                let hits = self.pages.get(page - 1).cloned().unwrap_or_default();
+                Ok(RemoteMessagePage {
+                    hits,
+                    total: self.total,
+                    page,
+                    page_count: self.page_count,
+                })
+            }
+
+            async fn read<T: Send + 'static>(
+                &mut self,
+                read: impl FnOnce(&Store) -> crate::store::Result<T> + Send + 'static,
+            ) -> Result<T, CoreError> {
+                read(&self.store).map_err(CoreError::Store)
+            }
+
+            async fn walk_thread(
+                &mut self,
+                _channel: &ChannelId,
+                _thread_ts: &Ts,
+            ) -> Result<u64, CoreError> {
+                Ok(0)
+            }
+
+            async fn history(
+                &mut self,
+                _channel: &ChannelId,
+                _cursor: Option<String>,
+            ) -> Result<Page<Message>, CoreError> {
+                Ok(Page {
+                    items: Vec::new(),
+                    next_cursor: None,
+                })
+            }
+        }
+
+        let ws = TeamId::from("T1");
+        let ch = ChannelId::from("C1");
+        let since = 1_800_000_000_i64;
+        let page1_ts = Ts::from("1800000300.000100");
+        let page3_root = Ts::from("1800000100.000100");
+        let page3_reply = Ts::from("1800000200.000100");
+
+        let mut store = Store::open_in_memory().expect("in-memory store");
+        store
+            .upsert_message(
+                &ws,
+                &ch,
+                &Message {
+                    ts: page1_ts.clone(),
+                    thread_ts: Some(Ts::from("1800000050.000100")),
+                    ..Default::default()
+                },
+            )
+            .expect("seed page1 hit");
+
+        let mut sink = MockSweepSink {
+            store,
+            pages: vec![
+                // Page 1: non-empty hit already in store, newer than `until`.
+                vec![RemoteMessageHit {
+                    channel: ch.clone(),
+                    channel_name: None,
+                    message: Message {
+                        ts: page1_ts,
+                        thread_ts: Some(Ts::from("1800000050.000100")),
+                        ..Default::default()
+                    },
+                }],
+                // Page 2: empty intermediate page while `page_count = 3`.
+                Vec::new(),
+                // Page 3: missing reply that must still be discovered and noted.
+                vec![RemoteMessageHit {
+                    channel: ch.clone(),
+                    channel_name: None,
+                    message: Message {
+                        ts: page3_reply,
+                        thread_ts: Some(page3_root.clone()),
+                        ..Default::default()
+                    },
+                }],
+            ],
+            page_count: 3,
+            total: 2,
+            requested_pages: Vec::new(),
+        };
+        let plan = SweepPlan {
+            targets: HashMap::from([(ch.clone(), since)]),
+        };
+
+        let (missing, covered) = threads_missing_replies(&mut sink, &ws, &plan)
+            .await
+            .expect("sweep succeeds");
+        assert_eq!(
+            sink.requested_pages,
+            vec![1, 2, 3],
+            "empty intermediate page 2 must not stop paging before page 3"
+        );
+        assert_eq!(
+            missing,
+            vec![(ch.clone(), page3_root)],
+            "missing reply on page 3 must have its thread noted"
+        );
+        assert!(covered.contains(&ch));
     }
 }

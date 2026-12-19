@@ -9236,9 +9236,10 @@ async fn command_groups_slash_block_mark_all_close_and_channel_admin() {
         payload: att_payload.clone(),
     }))
     .await;
-    // MarkAllRead calls mark_all_read + emits Counts.
+    // MarkAllRead calls mark_all_read + emits Conversations for updated rows + Counts.
     core.handle(Command::Messaging(MessagingCommand::MarkAllRead))
         .await;
+    assert_eq!(next(&mut rx).await, Event::Conversations(vec![c1()]));
     assert!(matches!(next(&mut rx).await, Event::Counts(_)));
     assert_eq!(
         fake.state.lock().unwrap().block_action_calls,

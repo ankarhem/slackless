@@ -887,72 +887,75 @@ impl<B: Backend> Core<B> {
             }
             return;
         }
-        let ws = self.workspace.clone();
-        let item = match with_store(&self.store, move |s| s.get_outbox_item(id)).await {
-            Ok(Some(item)) if item.workspace_id == ws => item,
-            Ok(_) => return,
-            Err(err) => {
-                tracing::warn!(id, %err, "failed to read outbox item for retry");
-                return;
-            }
-        };
         if self.is_offline {
             let ws = self.workspace.clone();
             match with_store(&self.store, move |s| {
+                let retryable = s.get_outbox_item(id)?.is_some_and(|cur| {
+                    cur.workspace_id == ws && cur.status != crate::store::OutboxStatus::Sending
+                });
+                if !retryable {
+                    return Ok(None);
+                }
                 s.reset_outbox_item_pending(id)?;
-                s.list_outbox(&ws)
+                Ok(Some(s.list_outbox(&ws)?))
             })
             .await
             {
-                Ok(all) => {
+                Ok(Some(all)) => {
                     self.events.emit(Event::OutboxUpdated(all));
                 }
+                Ok(None) => {}
                 Err(err) => tracing::warn!(id, %err, "failed to reset outbox item pending"),
             }
             return;
         }
-        let (ws_chk, ch_chk, th_chk, item_id) = (
-            self.workspace.clone(),
-            item.channel_id.clone(),
-            item.thread_ts.clone(),
-            item.id,
-        );
-        let has_earlier = match with_store(&self.store, move |s| {
-            let earlier = s.list_outbox(&ws_chk)?.into_iter().any(|other| {
-                other.id < item_id
-                    && other.channel_id == ch_chk
-                    && other.thread_ts == th_chk
+        enum RetryPlan {
+            Skip,
+            FlushAll(Vec<OutboxItem>),
+            FlushOne(OutboxItem),
+        }
+        let ws = self.workspace.clone();
+        let plan = match with_store(&self.store, move |s| {
+            let Some(item) = s.get_outbox_item(id)? else {
+                return Ok(RetryPlan::Skip);
+            };
+            if item.workspace_id != ws || item.status == crate::store::OutboxStatus::Sending {
+                return Ok(RetryPlan::Skip);
+            }
+            let earlier = s.list_outbox(&ws)?.into_iter().any(|other| {
+                other.id < item.id
+                    && other.channel_id == item.channel_id
+                    && other.thread_ts == item.thread_ts
                     && matches!(
                         other.status,
                         crate::store::OutboxStatus::Pending | crate::store::OutboxStatus::Sending
                     )
             });
             if earlier {
-                s.reset_outbox_item_pending(item_id)?;
-                let all = s.list_outbox(&ws_chk)?;
-                return Ok((true, Some(all)));
+                s.reset_outbox_item_pending(item.id)?;
+                let all = s.list_outbox(&ws)?;
+                return Ok(RetryPlan::FlushAll(all));
             }
-            Ok((false, None))
+            Ok(RetryPlan::FlushOne(item))
         })
         .await
         {
-            Ok((true, all)) => {
-                if let Some(items) = all {
-                    self.events.emit(Event::OutboxUpdated(items));
-                }
-                true
-            }
-            Ok((false, _)) => false,
+            Ok(plan) => plan,
             Err(err) => {
-                tracing::warn!(id, %err, "failed to check earlier outbox items for retry");
-                false
+                tracing::warn!(id, %err, "failed to prepare outbox item for retry");
+                return;
             }
         };
         let flush = self.outbox_flush();
-        if has_earlier {
-            self.tasks.spawn(async move { flush.run().await });
-        } else {
-            self.tasks.spawn(async move { flush.run_one(item).await });
+        match plan {
+            RetryPlan::Skip => {}
+            RetryPlan::FlushAll(items) => {
+                self.events.emit(Event::OutboxUpdated(items));
+                self.tasks.spawn(async move { flush.run().await });
+            }
+            RetryPlan::FlushOne(item) => {
+                self.tasks.spawn(async move { flush.run_one(item).await });
+            }
         }
     }
 
@@ -1794,6 +1797,133 @@ mod tests {
                 .map(|item| item.id)
                 .collect();
             assert_eq!(remaining, vec![sending_id]);
+        }
+
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn retry_outbox_item_ignores_sending_offline_and_behind_earlier_pending() {
+        let backend = RegressionBackend::default();
+        let ws = TeamId::from("T1");
+        let c1 = ChannelId::from("C1");
+        let (mut core, store, _rx) = new_core(backend.clone()).await;
+
+        let (earlier_id, sending_id) = {
+            let mut s = store.lock().expect("store lock");
+            let enqueue = |s: &mut Store, text: &str| {
+                let payload = OutboxPayload::Message {
+                    content: MessageContent::plain(text),
+                    client_msg_id: None,
+                };
+                s.enqueue_outbox(
+                    &ws,
+                    &NewOutboxItem {
+                        channel_id: &c1,
+                        thread_ts: None,
+                        kind: payload.kind(),
+                        payload_json: &payload.encode(),
+                        last_error: None,
+                    },
+                )
+                .expect("enqueue outbox")
+                .id
+            };
+            let earlier_id = enqueue(&mut s, "earlier pending");
+            let sending_id = enqueue(&mut s, "currently sending");
+            assert!(s.mark_outbox_sending(sending_id).expect("mark sending"));
+            (earlier_id, sending_id)
+        };
+
+        // 1. Offline retry of a `Sending` item must be a no-op and never reset it to `Pending`.
+        core.is_offline = true;
+        core.retry_outbox_item(sending_id).await;
+        {
+            let s = store.lock().expect("store lock");
+            let row = s
+                .get_outbox_item(sending_id)
+                .expect("read sending row")
+                .expect("sending row exists");
+            assert_eq!(
+                row.status,
+                crate::store::OutboxStatus::Sending,
+                "offline retry must not reset Sending item back to Pending"
+            );
+        }
+        assert!(
+            backend
+                .state
+                .lock()
+                .expect("backend lock")
+                .posted_messages
+                .is_empty()
+        );
+
+        // 2. Online retry of a `Sending` item behind an earlier `Pending` item must also be a
+        //    no-op: status stays `Sending` and no flush or duplicate send is spawned.
+        core.is_offline = false;
+        core.retry_outbox_item(sending_id).await;
+        assert_eq!(
+            core.tasks.active_count(),
+            0,
+            "retrying a Sending item must not spawn a flush task"
+        );
+        {
+            let s = store.lock().expect("store lock");
+            let row = s
+                .get_outbox_item(sending_id)
+                .expect("read sending row")
+                .expect("sending row exists");
+            assert_eq!(
+                row.status,
+                crate::store::OutboxStatus::Sending,
+                "online retry behind earlier pending item must keep Sending status"
+            );
+            let earlier = s
+                .get_outbox_item(earlier_id)
+                .expect("read earlier row")
+                .expect("earlier row exists");
+            assert_eq!(earlier.status, crate::store::OutboxStatus::Pending);
+        }
+        assert!(
+            backend
+                .state
+                .lock()
+                .expect("backend lock")
+                .posted_messages
+                .is_empty(),
+            "retrying a Sending item must not cause any send"
+        );
+
+        // 3. Online retry of a `Sending` item with no earlier pending item (direct-delivery branch)
+        //    must also be a no-op: status stays `Sending`, no task is spawned, and nothing is sent.
+        {
+            let mut s = store.lock().expect("store lock");
+            s.delete_outbox_item(earlier_id)
+                .expect("remove earlier pending row");
+        }
+        core.retry_outbox_item(sending_id).await;
+        assert_eq!(
+            core.tasks.active_count(),
+            0,
+            "direct online retry of a Sending item must not spawn a delivery task"
+        );
+        {
+            let s = store.lock().expect("store lock");
+            let row = s
+                .get_outbox_item(sending_id)
+                .expect("read sending row")
+                .expect("sending row still exists");
+            assert_eq!(row.status, crate::store::OutboxStatus::Sending);
+            assert!(
+                backend
+                    .state
+                    .lock()
+                    .expect("backend lock")
+                    .posted_messages
+                    .is_empty(),
+                "retrying a Sending item directly must not trigger a duplicate send"
+            );
         }
 
         core.shutdown().await;

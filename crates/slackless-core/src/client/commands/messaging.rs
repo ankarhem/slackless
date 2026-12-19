@@ -474,6 +474,7 @@ impl<B: Backend> Core<B> {
                 .collect();
             let ws = ctx.workspace.clone();
             match with_store(&ctx.store, move |s| {
+                let mut changed_ids = Vec::new();
                 for mut conv in s.conversations(&ws)? {
                     let mut changed = false;
                     if let Some((last_read, latest, mentions, is_unread)) = updates.get(&conv.id) {
@@ -494,16 +495,25 @@ impl<B: Backend> Core<B> {
                             conv.last_read = Some(lr);
                             changed = true;
                         }
-                        let target_unread = if *is_unread && *mentions == 0 {
+                        let target_unread_display = if *is_unread && *mentions == 0 {
                             None
                         } else {
                             Some(*mentions)
                         };
-                        if conv.unread_count_display != target_unread {
-                            conv.unread_count_display = target_unread;
+                        if conv.unread_count_display != target_unread_display {
+                            conv.unread_count_display = target_unread_display;
+                            changed = true;
+                        }
+                        let target_unread = if *is_unread { None } else { Some(0) };
+                        if conv.unread_count != target_unread {
+                            conv.unread_count = target_unread;
                             changed = true;
                         }
                     } else {
+                        if conv.unread_count != Some(0) {
+                            conv.unread_count = Some(0);
+                            changed = true;
+                        }
                         if conv.unread_count_display != Some(0) {
                             conv.unread_count_display = Some(0);
                             changed = true;
@@ -517,6 +527,7 @@ impl<B: Backend> Core<B> {
                     }
                     if changed {
                         s.upsert_conversation(&ws, &conv)?;
+                        changed_ids.push(conv.id);
                     }
                 }
                 let cleared = if let Some(max_id) = offline_max_id {
@@ -524,19 +535,23 @@ impl<B: Backend> Core<B> {
                 } else {
                     0
                 };
-                if cleared > 0 {
-                    let remaining = count_valid_offline_mutations(s, &ws)?;
-                    Ok(Some(remaining))
+                let remaining = if cleared > 0 {
+                    Some(count_valid_offline_mutations(s, &ws)?)
                 } else {
-                    Ok(None)
-                }
+                    None
+                };
+                Ok((changed_ids, remaining))
             })
             .await
             {
-                Ok(Some(remaining)) => {
-                    ctx.events.emit(Event::OfflineQueueChanged(remaining));
+                Ok((changed_ids, remaining)) => {
+                    if !changed_ids.is_empty() {
+                        ctx.events.emit(Event::Conversations(changed_ids));
+                    }
+                    if let Some(remaining) = remaining {
+                        ctx.events.emit(Event::OfflineQueueChanged(remaining));
+                    }
                 }
-                Ok(None) => {}
                 Err(err) => {
                     tracing::warn!(%err, "failed to persist conversations after users.markAllRead");
                 }
@@ -1083,23 +1098,28 @@ pub(super) async fn post_message_and_store<B: Backend>(
             client_msg_id,
         )
         .await?;
+    let target = if posted.channel.as_str().is_empty() {
+        channel
+    } else {
+        posted.channel
+    };
     if let Some(message) = posted.message {
         ctx.unfurls.resolve(std::slice::from_ref(&message));
-        let target = channel.clone();
+        let store_target = target.clone();
         let ws = ctx.workspace.clone();
         match with_store(&ctx.store, move |s| {
-            s.upsert_message(&ws, &target, &message)
+            s.upsert_message(&ws, &store_target, &message)
         })
         .await
         {
             Ok(()) => {
-                ctx.events.emit(Event::StoreChanged { channel });
+                ctx.events.emit(Event::StoreChanged { channel: target });
             }
             Err(err) => {
                 // Slack has already accepted the message: never fail delivery or trigger a
                 // duplicate retry when local caching fails (RTM/history will mirror it).
                 tracing::warn!(
-                    %channel,
+                    channel = %target,
                     %err,
                     "message posted to Slack but local store upsert failed"
                 );
@@ -1518,6 +1538,13 @@ mod tests {
 
         core.handle(Command::Messaging(MessagingCommand::MarkAllRead))
             .await;
+        match next_event(&mut rx).await {
+            Event::Conversations(ids) => {
+                assert!(ids.contains(&c1));
+                assert!(ids.contains(&d1));
+            }
+            other => panic!("expected Event::Conversations, got {other:?}"),
+        }
         assert!(matches!(next_event(&mut rx).await, Event::Counts(_)));
 
         let stored_c1 = store
@@ -1675,6 +1702,14 @@ mod tests {
 
         core.handle(Command::Messaging(MessagingCommand::MarkAllRead))
             .await;
+        match next_event(&mut rx).await {
+            Event::Conversations(ids) => {
+                assert!(ids.contains(&c_unread));
+                assert!(ids.contains(&c_mentions));
+                assert!(ids.contains(&c_read));
+            }
+            other => panic!("expected Event::Conversations, got {other:?}"),
+        }
         assert!(matches!(next_event(&mut rx).await, Event::Counts(_)));
 
         {
@@ -2211,6 +2246,201 @@ mod tests {
             assert!(rows[0].1.contains("MarkUnread"));
             assert!(rows[0].1.contains("C1"));
         }
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn post_message_and_store_uses_canonical_posted_channel_for_send_and_outbox_flush() {
+        let backend = RegressionBackend::default();
+        let ws = TeamId::from("T1");
+        let input_user = ChannelId::from("U123");
+        let canonical_dm = ChannelId::from("D999");
+        backend
+            .state
+            .lock()
+            .expect("backend lock")
+            .post_message_channel_override = Some(canonical_dm.clone());
+
+        let (mut core, store, mut rx) = new_core(backend.clone()).await;
+
+        // 1. Direct online SendMessage to "U123" must store & announce under canonical "D999".
+        core.handle(Command::Messaging(MessagingCommand::SendMessage {
+            channel: input_user.clone(),
+            content: MessageContent::plain("direct dm"),
+            thread_ts: None,
+            broadcast: false,
+        }))
+        .await;
+        assert_eq!(
+            next_event(&mut rx).await,
+            Event::StoreChanged {
+                channel: canonical_dm.clone()
+            }
+        );
+        {
+            let s = store.lock().expect("store lock");
+            let dm_msgs = s
+                .channel_history(&ws, &canonical_dm, None, 10)
+                .expect("read canonical dm messages");
+            assert_eq!(dm_msgs.len(), 1);
+            assert_eq!(dm_msgs[0].message.text, "direct dm");
+            assert!(
+                s.channel_history(&ws, &input_user, None, 10)
+                    .expect("read raw user channel")
+                    .is_empty(),
+                "message must not be stored under raw user id U123"
+            );
+        }
+
+        // 2. Offline SendMessage queued to outbox and flushed on reconnect must also store &
+        //    announce under canonical "D999".
+        core.on_rtm(RtmEvent::State(ConnectionState::Disconnected {
+            reason: "offline".into(),
+        }))
+        .await;
+        core.handle(Command::Messaging(MessagingCommand::SendMessage {
+            channel: input_user.clone(),
+            content: MessageContent::plain("outbox dm"),
+            thread_ts: None,
+            broadcast: false,
+        }))
+        .await;
+        core.on_rtm(RtmEvent::State(ConnectionState::Connected {
+            fast_reconnect: false,
+        }))
+        .await;
+
+        loop {
+            if let Event::StoreChanged { channel } = next_event(&mut rx).await {
+                assert_eq!(
+                    channel, canonical_dm,
+                    "outbox flush must emit StoreChanged for canonical channel D999"
+                );
+                break;
+            }
+        }
+        wait_until("outbox flushed", || {
+            store
+                .lock()
+                .expect("store lock")
+                .list_outbox(&ws)
+                .expect("list outbox")
+                .is_empty()
+        })
+        .await;
+        {
+            let s = store.lock().expect("store lock");
+            let dm_msgs = s
+                .channel_history(&ws, &canonical_dm, None, 10)
+                .expect("read canonical dm messages");
+            assert_eq!(dm_msgs.len(), 2);
+            assert!(dm_msgs.iter().any(|m| m.message.text == "outbox dm"));
+            assert!(
+                s.channel_history(&ws, &input_user, None, 10)
+                    .expect("read raw user channel")
+                    .is_empty(),
+                "outbox flush must not store message under raw user id U123"
+            );
+        }
+
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn mark_all_read_updates_unread_count_and_emits_conversations_event() {
+        let backend = RegressionBackend::default();
+        let ws = TeamId::from("T1");
+        let c_read = ChannelId::from("C_READ");
+        let c_absent = ChannelId::from("C_ABSENT");
+        let c_still_unread = ChannelId::from("C_UNREAD");
+        let t10 = Ts::from("1700000010.000100");
+        let t20 = Ts::from("1700000020.000100");
+
+        backend.state.lock().expect("backend lock").counts = ClientCounts {
+            channels: vec![
+                ConversationCounts {
+                    id: c_read.clone(),
+                    last_read: Some(t20.clone()),
+                    latest: Some(t20.clone()),
+                    mention_count: 0,
+                    dm_count: 0,
+                    has_unreads: false,
+                    ..Default::default()
+                },
+                ConversationCounts {
+                    id: c_still_unread.clone(),
+                    last_read: Some(t10.clone()),
+                    latest: Some(t20.clone()),
+                    mention_count: 0,
+                    dm_count: 0,
+                    has_unreads: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let (mut core, store, mut rx) = new_core(backend).await;
+        {
+            let mut s = store.lock().expect("store lock");
+            for (ch, unread) in [(&c_read, 4), (&c_absent, 2), (&c_still_unread, 5)] {
+                s.upsert_conversation(
+                    &ws,
+                    &Conversation {
+                        id: ch.clone(),
+                        last_read: Some(t10.clone()),
+                        latest: Some(Latest::Ts(t20.clone())),
+                        unread_count: Some(unread),
+                        unread_count_display: Some(unread),
+                        ..Default::default()
+                    },
+                )
+                .expect("seed conversation");
+            }
+        }
+
+        core.handle(Command::Messaging(MessagingCommand::MarkAllRead))
+            .await;
+
+        let mut conversations_event = None;
+        loop {
+            match next_event(&mut rx).await {
+                Event::Conversations(ids) => conversations_event = Some(ids),
+                Event::Counts(_) => break,
+                _ => {}
+            }
+        }
+        let changed = conversations_event.expect("MarkAllRead must emit Event::Conversations");
+        assert!(changed.contains(&c_read));
+        assert!(changed.contains(&c_absent));
+        assert!(changed.contains(&c_still_unread));
+
+        {
+            let s = store.lock().expect("store lock");
+            let read = s
+                .conversation(&ws, &c_read)
+                .expect("read c_read")
+                .expect("c_read exists");
+            assert_eq!(read.unread_count, Some(0));
+            assert_eq!(read.unread_count_display, Some(0));
+            assert_eq!(read.last_read, Some(t20.clone()));
+
+            let absent = s
+                .conversation(&ws, &c_absent)
+                .expect("read c_absent")
+                .expect("c_absent exists");
+            assert_eq!(absent.unread_count, Some(0));
+            assert_eq!(absent.unread_count_display, Some(0));
+            assert_eq!(absent.last_read, Some(t20));
+
+            let still_unread = s
+                .conversation(&ws, &c_still_unread)
+                .expect("read c_still_unread")
+                .expect("c_still_unread exists");
+            assert_eq!(still_unread.unread_count, None);
+            assert_eq!(still_unread.unread_count_display, None);
+        }
+
         core.shutdown().await;
     }
 }

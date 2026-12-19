@@ -914,6 +914,49 @@ pub(super) fn preserve_newer_read_state(
     }
 }
 
+/// Snapshot the stored read-cursor and unread-count fields for `channel` before a REST call so
+/// [`merge_conversation_preserving_read_state`] can detect in-flight read-state changes (including
+/// explicit Mark Unread rewinds). Returns `None` only if reading the store fails.
+pub(super) async fn snapshot_read_state<B: Backend>(
+    ctx: &TaskCtx<B>,
+    channel: &ChannelId,
+) -> Option<ReadState> {
+    let ws = ctx.workspace.clone();
+    let ch = channel.clone();
+    with_store(&ctx.store, move |s| {
+        Ok(s.conversation(&ws, &ch)?
+            .map(|c| read_state(&c))
+            .unwrap_or((None, None, None)))
+    })
+    .await
+    .ok()
+}
+
+/// Merge `fresh` into the local store without rewinding a newer stored `last_read` or clobbering
+/// an in-flight read-state change (compared against `pre_read_state` when captured before the REST
+/// call).
+pub(super) async fn merge_conversation_preserving_read_state<B: Backend>(
+    ctx: &TaskCtx<B>,
+    mut fresh: crate::types::Conversation,
+    pre_read_state: Option<ReadState>,
+) -> Result<(), CoreError> {
+    let ws = ctx.workspace.clone();
+    with_store(&ctx.store, move |s| {
+        match s.conversation(&ws, &fresh.id) {
+            Ok(Some(stored)) => {
+                let changed_in_flight = pre_read_state
+                    .as_ref()
+                    .is_some_and(|pre| read_state(&stored) != *pre);
+                preserve_newer_read_state(&stored, &mut fresh, changed_in_flight);
+            }
+            Ok(None) | Err(StoreError::Json(_)) => {}
+            Err(err) => return Err(err),
+        }
+        s.merge_conversation(&ws, &fresh)
+    })
+    .await
+}
+
 pub(super) fn spawn_tracked<F>(
     tasks: &TaskTracker,
     events: &Emitter,
@@ -1017,11 +1060,15 @@ pub(in crate::client) mod regression_test_support {
         pub save_file_error: Option<String>,
         pub saved_update_calls: Vec<SavedUpdateCall>,
         pub posted_messages: Vec<(ChannelId, String)>,
+        pub post_message_channel_override: Option<ChannelId>,
         pub on_post_message: Option<Arc<dyn Fn() + Send + Sync>>,
         pub reaction_events: Vec<(&'static str, ChannelId, Ts, String)>,
         pub reaction_gate: Option<Arc<tokio::sync::Notify>>,
         pub fail_next_add_reaction_transient: bool,
         pub info_response: Option<Conversation>,
+        pub on_conversation_info: Option<Arc<dyn Fn() + Send + Sync>>,
+        pub set_topic_response: Option<Conversation>,
+        pub on_set_topic: Option<Arc<dyn Fn() + Send + Sync>>,
         pub members_gate: Option<Arc<tokio::sync::Notify>>,
         pub members_entered: usize,
     }
@@ -1108,19 +1155,23 @@ pub(in crate::client) mod regression_test_support {
             _broadcast: bool,
             client_msg_id: Option<String>,
         ) -> api::Result<PostedMessage> {
-            let (seq, hook) = {
-                let mut st = self.state.lock().unwrap();
+            let (seq, hook, canonical_channel) = {
+                let mut st = self.state.lock().expect("regression state lock");
                 let seq = st.posted_messages.len() + 1;
                 st.posted_messages
                     .push((channel.clone(), content.text.clone()));
-                (seq, st.on_post_message.take())
+                (
+                    seq,
+                    st.on_post_message.take(),
+                    st.post_message_channel_override.clone(),
+                )
             };
             if let Some(hook) = hook {
                 hook();
             }
             let ts = Ts::from(format!("1700000{seq:03}.000100").as_str());
             Ok(PostedMessage {
-                channel,
+                channel: canonical_channel.unwrap_or(channel),
                 ts: ts.clone(),
                 message: Some(Message {
                     ts,
@@ -1292,7 +1343,14 @@ pub(in crate::client) mod regression_test_support {
 
     impl ChannelsBackend for RegressionBackend {
         async fn conversation_info(&self, channel: ChannelId) -> api::Result<Conversation> {
-            if let Some(conv) = self.state.lock().unwrap().info_response.clone() {
+            let (hook, resp) = {
+                let mut st = self.state.lock().expect("regression state lock");
+                (st.on_conversation_info.take(), st.info_response.clone())
+            };
+            if let Some(hook) = hook {
+                hook();
+            }
+            if let Some(conv) = resp {
                 return Ok(conv);
             }
             self.inner.conversation_info(channel).await
@@ -1322,6 +1380,16 @@ pub(in crate::client) mod regression_test_support {
             self.inner.join_conversation(channel).await
         }
         async fn set_topic(&self, channel: ChannelId, topic: String) -> api::Result<Conversation> {
+            let (hook, resp) = {
+                let mut st = self.state.lock().expect("regression state lock");
+                (st.on_set_topic.take(), st.set_topic_response.clone())
+            };
+            if let Some(hook) = hook {
+                hook();
+            }
+            if let Some(conv) = resp {
+                return Ok(conv);
+            }
             self.inner.set_topic(channel, topic).await
         }
         async fn set_purpose(

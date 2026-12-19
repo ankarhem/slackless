@@ -206,10 +206,10 @@ impl<B: Backend> Core<B> {
             // Refresh the stored conversation so `properties.canvas` lands; if the follow-up
             // refresh fails transiently, still announce `ChannelCanvasCreated` since Slack has
             // already created the canvas.
+            let pre_read_state = snapshot_read_state(&ctx, &channel).await;
             match ctx.backend.conversation_info(channel.clone()).await {
                 Ok(fresh) => {
-                    let ws = ctx.workspace.clone();
-                    with_store(&ctx.store, move |s| s.merge_conversation(&ws, &fresh)).await?;
+                    merge_conversation_preserving_read_state(&ctx, fresh, pre_read_state).await?;
                     ctx.events.emit(Event::Conversations(vec![channel.clone()]));
                 }
                 Err(e) if e.is_auth_expired() => {
