@@ -82,6 +82,11 @@ pub fn html_escape(raw: &str) -> String {
     out
 }
 
+/// Whether `url` uses a safe web scheme (`http://` or `https://`) for exported HTML attributes.
+fn is_safe_export_url(url: &str) -> bool {
+    slackless_core::domain::canvas_doc::is_http_url(url)
+}
+
 /// Format inline canvas text (resolving emoji & rendering mention pills) into escaped HTML.
 fn format_inline_html(text: &str) -> String {
     let segments = parse_inline_canvas_segments(text);
@@ -209,12 +214,21 @@ pub fn canvas_to_printable_html(doc: &CanvasDoc) -> String {
                 body.push_str("</tbody>\n</table>\n");
             }
             CanvasBlock::Image { url, alt, .. } => {
-                let esc_url = html_escape(url);
                 let esc_alt = html_escape(&resolve_canvas_emoji(alt));
                 let _ = writeln!(body, "<figure>");
-                let _ = writeln!(body, "  <img src=\"{esc_url}\" alt=\"{esc_alt}\" />");
-                if !alt.is_empty() {
-                    let _ = writeln!(body, "  <figcaption>{esc_alt}</figcaption>");
+                if is_safe_export_url(url) {
+                    let esc_url = html_escape(url.trim());
+                    let _ = writeln!(body, "  <img src=\"{esc_url}\" alt=\"{esc_alt}\" />");
+                    if !alt.is_empty() {
+                        let _ = writeln!(body, "  <figcaption>{esc_alt}</figcaption>");
+                    }
+                } else {
+                    let fallback = if esc_alt.is_empty() {
+                        "Image".to_owned()
+                    } else {
+                        esc_alt
+                    };
+                    let _ = writeln!(body, "  <figcaption>{fallback}</figcaption>");
                 }
                 let _ = writeln!(body, "</figure>");
             }
@@ -229,13 +243,21 @@ pub fn canvas_to_printable_html(doc: &CanvasDoc) -> String {
                     .as_deref()
                     .map(|d| format!(" ({})", html_escape(d)))
                     .unwrap_or_default();
-                let _ = writeln!(
-                    body,
-                    "<div class=\"embed-card\"><strong>{}:</strong> <a href=\"{}\">{}</a>{dur}</div>",
-                    kind.label(),
-                    html_escape(url),
-                    html_escape(&resolve_canvas_emoji(title)),
-                );
+                let esc_title = html_escape(&resolve_canvas_emoji(title));
+                if is_safe_export_url(url) {
+                    let _ = writeln!(
+                        body,
+                        "<div class=\"embed-card\"><strong>{}:</strong> <a href=\"{}\">{esc_title}</a>{dur}</div>",
+                        kind.label(),
+                        html_escape(url.trim()),
+                    );
+                } else {
+                    let _ = writeln!(
+                        body,
+                        "<div class=\"embed-card\"><strong>{}:</strong> {esc_title}{dur}</div>",
+                        kind.label(),
+                    );
+                }
             }
             CanvasBlock::ProfileCard {
                 user_id,
@@ -261,13 +283,21 @@ pub fn canvas_to_printable_html(doc: &CanvasDoc) -> String {
             CanvasBlock::DocEmbed {
                 kind, title, url, ..
             } => {
-                let _ = writeln!(
-                    body,
-                    "<div class=\"embed-card\"><strong>{}:</strong> <a href=\"{}\">{}</a></div>",
-                    kind.label(),
-                    html_escape(url),
-                    html_escape(&resolve_canvas_emoji(title)),
-                );
+                let esc_title = html_escape(&resolve_canvas_emoji(title));
+                if is_safe_export_url(url) {
+                    let _ = writeln!(
+                        body,
+                        "<div class=\"embed-card\"><strong>{}:</strong> <a href=\"{}\">{esc_title}</a></div>",
+                        kind.label(),
+                        html_escape(url.trim()),
+                    );
+                } else {
+                    let _ = writeln!(
+                        body,
+                        "<div class=\"embed-card\"><strong>{}:</strong> {esc_title}</div>",
+                        kind.label(),
+                    );
+                }
             }
             CanvasBlock::Divider => {
                 body.push_str("<hr />\n");
@@ -613,5 +643,136 @@ mod tests {
         assert!(html.contains("<hr />"));
         assert_eq!(canvas_export_stem("  Q4 / Launch!!  "), "q4-launch");
         assert_eq!(canvas_export_stem("!!!"), "canvas");
+    }
+
+    #[test]
+    fn canvas_html_export_rejects_unsafe_url_schemes_from_in_memory_blocks() {
+        use crate::canvas::model::{CanvasEmbedKind, MediaKind};
+
+        assert!(is_safe_export_url("https://files.slack.com/ok.png"));
+        assert!(is_safe_export_url("HTTP://files.slack.com/ok.mp4"));
+        for bad in [
+            "javascript:alert(1)",
+            "JaVaScRiPt:alert(1)",
+            "  javascript:alert(1)",
+            "vbscript:msgbox(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "file:///etc/passwd",
+            "",
+        ] {
+            assert!(
+                !is_safe_export_url(bad),
+                "expected unsafe export URL: {bad}"
+            );
+        }
+
+        let doc = CanvasDoc {
+            title: "XSS Export Guard".into(),
+            meta: String::new(),
+            section_ids: Vec::new(),
+            blocks: vec![
+                CanvasBlock::Image {
+                    url: "javascript:alert(1)".into(),
+                    alt: "JS <Img>".into(),
+                    width: None,
+                    height: None,
+                },
+                CanvasBlock::Image {
+                    url: "file:///etc/passwd".into(),
+                    alt: String::new(),
+                    width: None,
+                    height: None,
+                },
+                CanvasBlock::Image {
+                    url: "data:image/svg+xml,<svg onload=alert(1)>".into(),
+                    alt: "SVG".into(),
+                    width: None,
+                    height: None,
+                },
+                CanvasBlock::MediaEmbed {
+                    kind: MediaKind::Video,
+                    title: "Bad <Video>".into(),
+                    url: "  JaVaScRiPt:alert(1)".into(),
+                    file_id: None,
+                    duration: Some("0:10".into()),
+                    mime: Some("video/mp4".into()),
+                },
+                CanvasBlock::MediaEmbed {
+                    kind: MediaKind::Audio,
+                    title: "Local Audio".into(),
+                    url: "file:///etc/passwd".into(),
+                    file_id: None,
+                    duration: None,
+                    mime: Some("audio/mpeg".into()),
+                },
+                CanvasBlock::DocEmbed {
+                    kind: CanvasEmbedKind::Canvas,
+                    file_id: "F01BAD".into(),
+                    title: "Evil <Doc>".into(),
+                    url: "vbscript:msgbox(1)".into(),
+                },
+                CanvasBlock::DocEmbed {
+                    kind: CanvasEmbedKind::List,
+                    file_id: "F02BAD".into(),
+                    title: "Data List".into(),
+                    url: "data:text/html,<script>alert(1)</script>".into(),
+                },
+                // Safe blocks in the same doc still render normal `<img>` and `<a href=...>`.
+                CanvasBlock::Image {
+                    url: "  https://files.slack.com/safe.png  ".into(),
+                    alt: "Safe Img".into(),
+                    width: None,
+                    height: None,
+                },
+                CanvasBlock::MediaEmbed {
+                    kind: MediaKind::Video,
+                    title: "Safe Clip".into(),
+                    url: "http://files.slack.com/safe.mp4".into(),
+                    file_id: None,
+                    duration: None,
+                    mime: Some("video/mp4".into()),
+                },
+                CanvasBlock::DocEmbed {
+                    kind: CanvasEmbedKind::Canvas,
+                    file_id: "F01OK".into(),
+                    title: "Safe Doc".into(),
+                    url: "https://acme.slack.com/docs/T1/F01OK".into(),
+                },
+            ],
+        };
+
+        let html = canvas_to_printable_html(&doc);
+        let lower = html.to_ascii_lowercase();
+        for forbidden in [
+            "href=\"javascript:",
+            "href=\"vbscript:",
+            "href=\"data:",
+            "href=\"file:",
+            "src=\"javascript:",
+            "src=\"vbscript:",
+            "src=\"data:",
+            "src=\"file:",
+            "javascript:alert(1)",
+            "vbscript:msgbox(1)",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                !lower.contains(forbidden),
+                "exported HTML must not contain {forbidden:?}"
+            );
+        }
+
+        // Unsafe blocks fall back to plain escaped text.
+        assert!(html.contains("<figcaption>JS &lt;Img&gt;</figcaption>"));
+        assert!(html.contains("<figcaption>Image</figcaption>"));
+        assert!(html.contains("<strong>Video:</strong> Bad &lt;Video&gt; (0:10)</div>"));
+        assert!(html.contains("<strong>Audio:</strong> Local Audio</div>"));
+        assert!(html.contains("<strong>Canvas:</strong> Evil &lt;Doc&gt;</div>"));
+        assert!(html.contains("<strong>List:</strong> Data List</div>"));
+
+        // Safe blocks still render attributes cleanly (with trimmed URLs).
+        assert!(html.contains("<img src=\"https://files.slack.com/safe.png\" alt=\"Safe Img\" />"));
+        assert!(html.contains("<a href=\"http://files.slack.com/safe.mp4\">Safe Clip</a>"));
+        assert!(html.contains("<a href=\"https://acme.slack.com/docs/T1/F01OK\">Safe Doc</a>"));
     }
 }

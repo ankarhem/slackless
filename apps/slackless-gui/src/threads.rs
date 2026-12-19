@@ -359,7 +359,9 @@ impl ThreadPanel {
                             match invocation.command.map(|command| command.kind) {
                                 Some(SlashKind::Shrug) => {
                                     let text = crate::composer::format_shrug(&invocation.args);
-                                    this.reply(MessageContent::plain(text), cx);
+                                    let content =
+                                        crate::composer::content_of(&text, &this.fixtures);
+                                    this.reply(content, cx);
                                 }
                                 _ => cx.emit(ThreadPanelEvent::SlashCommand(invocation.clone())),
                             }
@@ -847,6 +849,18 @@ impl ThreadPanel {
         self.reply(content, cx);
     }
 
+    #[cfg(test)]
+    pub(crate) fn composer_text_for_test(&self, cx: &App) -> String {
+        self.composer.read(cx).text()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn draft_for_test(&self, channel: &ChannelId, thread_ts: &Ts) -> Option<String> {
+        self.drafts
+            .get(&(channel.clone(), thread_ts.clone()))
+            .cloned()
+    }
+
     /// Replace the open thread's messages (live mode: re-read from the store after it
     /// changed; the read is oldest first, so the root leads). A read for another thread, or
     /// one landing after the panel closed, is ignored.
@@ -1225,6 +1239,28 @@ impl ThreadPanel {
             && let Some(pos) = cached_replies.iter().rposition(|m| m.ts == opt_ts)
         {
             cached_replies.remove(pos);
+        }
+    }
+
+    /// Put `text` back into `(channel, thread_ts)`'s reply composer (or its saved per-thread
+    /// draft if another thread or no thread is open) without touching `pending_optimistic`,
+    /// `replies`, or `cache` — e.g. when canceling a scheduled thread reply's secret warning.
+    pub fn restore_reply_draft(
+        &mut self,
+        channel: &ChannelId,
+        thread_ts: &Ts,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (channel.clone(), thread_ts.clone());
+        if self.thread.as_ref() == Some(&key) {
+            self.composer
+                .update(cx, |composer, cx| composer.load_draft(text, cx));
+            cx.notify();
+        } else if !text.trim().is_empty() {
+            self.drafts.insert(key, text.to_owned());
+        } else {
+            self.drafts.remove(&key);
         }
     }
 
@@ -4559,6 +4595,120 @@ mod tests {
                 );
                 assert!(p.replies.iter().any(|m| m.ts == old_reply.ts));
                 assert!(p.replies.iter().any(|m| m.ts == echoed_ts));
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn restore_reply_draft_preserves_pending_optimistic_and_saves_when_switched_or_closed(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let mut fx = crate::fixtures::load();
+        fx.sample = false;
+        let ch = fx.channels[0].id.clone();
+        let me = fx.self_user.clone();
+        let fx = Arc::new(fx);
+
+        let panel_slot: Rc<RefCell<Option<Entity<ThreadPanel>>>> = Rc::new(RefCell::new(None));
+        let panel_in = panel_slot.clone();
+        let win = cx.open_window(gpui::size(px(440.), px(420.)), move |window, cx| {
+            let panel = ThreadPanel::new(fx, window, cx);
+            *panel_in.borrow_mut() = Some(panel.clone());
+            gpui_kit::base::Root::new(panel, window, cx)
+        });
+        let panel = panel_slot.borrow_mut().take().expect("ThreadPanel");
+        let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+        let root_a_ts = Ts::from("1700096000.000100");
+        let root_a = Message {
+            ts: root_a_ts.clone(),
+            user: Some(me.clone()),
+            text: "thread A root".into(),
+            ..Default::default()
+        };
+        let root_b_ts = Ts::from("1700096100.000100");
+        let root_b = Message {
+            ts: root_b_ts.clone(),
+            user: Some(me),
+            text: "thread B root".into(),
+            ..Default::default()
+        };
+
+        vcx.update(|_, cx| {
+            panel.update(cx, |p, cx| {
+                // (a) Normal reply leaves an entry in `pending_optimistic`; canceling a scheduled
+                //     reply restores the draft into the composer WITHOUT deleting that prior reply.
+                p.open(ch.clone(), root_a_ts.clone(), Some(root_a.clone()), cx);
+                p.set_thread(ch.clone(), root_a_ts.clone(), vec![root_a.clone()], cx);
+                p.reply(MessageContent::plain("already sent reply"), cx);
+                assert_eq!(p.replies.len(), 1);
+                assert_eq!(p.pending_optimistic.len(), 1);
+                let sent_ts = p.replies[0].ts.clone();
+
+                p.restore_reply_draft(&ch, &root_a_ts, "scheduled reply draft", cx);
+                assert_eq!(
+                    p.composer.read(cx).text(),
+                    "scheduled reply draft",
+                    "restore_reply_draft must load the canceled schedule into the active thread composer"
+                );
+                assert_eq!(
+                    p.replies.len(),
+                    1,
+                    "restore_reply_draft must NOT delete an earlier normal reply"
+                );
+                assert_eq!(p.replies[0].ts, sent_ts);
+                assert_eq!(
+                    p.pending_optimistic.len(),
+                    1,
+                    "restore_reply_draft must NOT pop pending_optimistic"
+                );
+
+                // (b) Switching away to thread B before canceling preserves the draft in `drafts`
+                //     without clobbering thread B's composer, and reopening thread A restores it.
+                p.composer.update(cx, |c, cx| c.load_draft("", cx));
+                p.open(ch.clone(), root_b_ts.clone(), Some(root_b.clone()), cx);
+                assert_eq!(p.composer.read(cx).text(), "");
+
+                p.restore_reply_draft(&ch, &root_a_ts, "preserved across switch", cx);
+                assert_eq!(
+                    p.composer.read(cx).text(),
+                    "",
+                    "restoring draft for thread A must not overwrite thread B's composer"
+                );
+                assert_eq!(
+                    p.drafts
+                        .get(&(ch.clone(), root_a_ts.clone()))
+                        .map(String::as_str),
+                    Some("preserved across switch"),
+                    "draft must be stored in panel.drafts when thread A is not open"
+                );
+
+                p.open(ch.clone(), root_a_ts.clone(), Some(root_a.clone()), cx);
+                assert_eq!(
+                    p.composer.read(cx).text(),
+                    "preserved across switch",
+                    "reopening thread A must restore its saved draft"
+                );
+
+                // (c) When no thread is open (e.g. closed/cleared), draft is still preserved in
+                //     `drafts` and restored when the thread reopens.
+                p.thread = None;
+                p.composer.update(cx, |c, cx| c.load_draft("", cx));
+                p.restore_reply_draft(&ch, &root_b_ts, "preserved while closed", cx);
+                assert_eq!(
+                    p.drafts
+                        .get(&(ch.clone(), root_b_ts.clone()))
+                        .map(String::as_str),
+                    Some("preserved while closed")
+                );
+                p.open(ch.clone(), root_b_ts.clone(), Some(root_b), cx);
+                assert_eq!(p.composer.read(cx).text(), "preserved while closed");
             });
         });
     }

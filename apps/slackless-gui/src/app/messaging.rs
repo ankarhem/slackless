@@ -619,6 +619,13 @@ impl App {
             .unwrap_or_else(|| channel.to_string())
     }
 
+    /// Header label of a conversation in `workspace` (active or parked).
+    fn label_in(&self, workspace: usize, channel: &ChannelId) -> String {
+        self.workspace_fixtures(workspace)
+            .and_then(|fx| fx.conversation(channel).map(|c| fx.conversation_label(c)))
+            .unwrap_or_else(|| channel.to_string())
+    }
+
     /// Store the composer's text as the open conversation's draft (blank removes it).
     pub(super) fn save_draft(&mut self, cx: &mut Context<Self>) {
         let text = self.composer.read(cx).text();
@@ -702,6 +709,13 @@ pub(in crate::app) struct ScheduleSpec {
     pub when_label: String,
 }
 
+struct PendingSchedule {
+    workspace: usize,
+    spec: ScheduleSpec,
+    content: MessageContent,
+    entry_text: String,
+}
+
 impl App {
     /// Queue a message (in a channel or inside `thread_ts`) for delivery at unix timestamp
     /// `post_at`, recording it in Drafts & sent and posting `chat.scheduleMessage` live.
@@ -711,44 +725,185 @@ impl App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let ScheduleSpec {
-            channel,
-            thread_ts,
-            text,
-            post_at,
-            when_label,
-        } = spec;
-        if !self.fixtures.sample {
-            let content = composer::content_of(&text, &self.fixtures);
-            self.bridge.send(MessagingCommand::ScheduleMessage {
+        let origin_workspace = self.workspace;
+        let mut content = composer::content_of(&spec.text, &self.fixtures);
+        composer::apply_outgoing_transforms(&mut content, &self.fixtures, cx);
+        let mut entry_text = spec.text.clone();
+        if crate::preferences::display_prefs(cx).convert_emoticons {
+            entry_text = composer::convert_emoticons(&entry_text);
+        }
+        if composer::outgoing_guard_prefs(cx).strip_tracking_params {
+            entry_text = slackless_core::strip_tracking_params_in_text(&entry_text);
+        }
+        let pending_schedule = PendingSchedule {
+            workspace: origin_workspace,
+            spec,
+            content,
+            entry_text,
+        };
+        if composer::outgoing_guard_prefs(cx).warn_before_sending_secrets {
+            let matches = slackless_core::detect_secrets(&pending_schedule.content.text);
+            if !matches.is_empty() {
+                let pending = Rc::new(Cell::new(Some(pending_schedule)));
+                let (this_send, this_cancel) = (cx.weak_entity(), cx.weak_entity());
+                composer::confirm_secret_send_dialog(
+                    matches,
+                    window,
+                    cx,
+                    {
+                        let pending = Rc::clone(&pending);
+                        move |window, cx| {
+                            if let Some(scheduled) = pending.take() {
+                                let _ = this_send.update(cx, |app, cx| {
+                                    app.finish_schedule_at(scheduled, window, cx);
+                                });
+                            }
+                        }
+                    },
+                    {
+                        let pending = Rc::clone(&pending);
+                        move |_, cx| {
+                            if let Some(scheduled) = pending.take() {
+                                let _ = this_cancel.update(cx, |app, cx| {
+                                    app.restore_canceled_schedule(
+                                        scheduled.workspace,
+                                        scheduled.spec,
+                                        cx,
+                                    );
+                                });
+                            }
+                        }
+                    },
+                );
+                return;
+            }
+        }
+        self.finish_schedule_at(pending_schedule, window, cx);
+    }
+
+    fn finish_schedule_at(
+        &mut self,
+        pending: PendingSchedule,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let PendingSchedule {
+            workspace: origin_workspace,
+            spec:
+                ScheduleSpec {
+                    channel,
+                    thread_ts,
+                    text: _,
+                    post_at,
+                    when_label,
+                },
+            content,
+            entry_text,
+        } = pending;
+        if origin_workspace != self.workspace && !self.rail.contains(&origin_workspace) {
+            return;
+        }
+        let is_sample = self
+            .workspace_fixtures(origin_workspace)
+            .map_or(self.fixtures.sample, |fx| fx.sample);
+        if !is_sample && let Some(bridge) = self.workspace_bridge(origin_workspace) {
+            bridge.send(MessagingCommand::ScheduleMessage {
                 channel: channel.clone(),
                 post_at,
                 content,
                 thread_ts: thread_ts.clone(),
             });
         }
+        let label = self.label_in(origin_workspace, &channel);
         let entry = Entry {
             id: None,
-            workspace: self.workspace,
+            workspace: origin_workspace,
             channel: channel.clone(),
             thread_ts,
-            label: self.label(&channel),
-            text,
+            label,
+            text: entry_text,
             at: post_at,
         };
         self.drafts
             .update(cx, |drafts, cx| drafts.schedule(entry, cx));
-        self.save_draft(cx);
+        if self.workspace == origin_workspace {
+            self.save_draft(cx);
+        }
         cx.notify();
         // In live mode, wait for Slack's `Event::MessageScheduled` confirmation (or surface
         // `Event::Error` on rejection) instead of showing a misleading success toast up front.
-        if self.fixtures.sample {
+        if is_sample {
             notify(
                 "Message scheduled",
                 format!("Sends {when_label}. See Drafts & sent."),
                 window,
                 cx,
             );
+        }
+    }
+
+    fn restore_canceled_schedule(
+        &mut self,
+        origin_workspace: usize,
+        spec: ScheduleSpec,
+        cx: &mut Context<Self>,
+    ) {
+        if origin_workspace == self.workspace {
+            if let Some(thread_ts) = &spec.thread_ts {
+                self.thread.update(cx, |panel, cx| {
+                    panel.restore_reply_draft(&spec.channel, thread_ts, &spec.text, cx);
+                });
+            } else {
+                self.restore_composer(&spec.channel, &spec.text, None, cx);
+                self.save_draft(cx);
+            }
+            return;
+        }
+        if !self.rail.contains(&origin_workspace) {
+            return;
+        }
+        if let Some(thread_ts) = &spec.thread_ts {
+            if let Some(thread) = self
+                .slots
+                .get(origin_workspace)
+                .and_then(|slot| slot.parked.as_ref())
+                .map(|parked| parked.views.thread.clone())
+            {
+                thread.update(cx, |panel, cx| {
+                    panel.restore_reply_draft(&spec.channel, thread_ts, &spec.text, cx);
+                });
+            }
+            return;
+        }
+        let is_sample = self
+            .workspace_fixtures(origin_workspace)
+            .map_or(self.fixtures.sample, |fx| fx.sample);
+        let entry = Entry {
+            id: None,
+            workspace: origin_workspace,
+            channel: spec.channel.clone(),
+            thread_ts: None,
+            label: self.label_in(origin_workspace, &spec.channel),
+            text: spec.text.clone(),
+            at: now_secs(),
+        };
+        self.drafts
+            .update(cx, |drafts, cx| drafts.set_draft(entry, cx));
+        if let Some(sidebar) = self
+            .slots
+            .get(origin_workspace)
+            .and_then(|slot| slot.parked.as_ref())
+            .map(|parked| parked.views.sidebar.clone())
+        {
+            let count = self.drafts.read(cx).draft_count_for(origin_workspace);
+            sidebar.update(cx, |sidebar, cx| sidebar.set_draft_count(count, cx));
+        }
+        self.persist_drafts_for(origin_workspace, cx);
+        if !is_sample && let Some(bridge) = self.workspace_bridge(origin_workspace) {
+            bridge.send(MessagingCommand::SyncDraft {
+                channel: spec.channel,
+                text: spec.text,
+            });
         }
     }
 
@@ -1346,7 +1501,8 @@ impl App {
         match command.kind {
             SlashKind::Shrug => {
                 let text = crate::composer::format_shrug(&invocation.args);
-                self.send(MessageContent::plain(text), window, cx);
+                let content = composer::content_of(&text, &self.fixtures);
+                self.send(content, window, cx);
             }
             SlashKind::Away => {
                 self.ws.self_state.away = !self.ws.self_state.away;
@@ -2974,5 +3130,618 @@ mod tests {
             )),
             "TogglePin on MessageSurface::Pins must never re-pin: {cmds:?}"
         );
+    }
+
+    #[gpui_kit::gpui::test]
+    fn schedule_at_strips_tracking_params_guards_secrets_and_shrug_sends_rich_mention(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+        use std::rc::Rc;
+        use std::sync::{Arc, Mutex};
+
+        use gpui_kit::base::Root;
+        use gpui_kit::component::WindowExt as _;
+        use slackless_core::auth::Session;
+        use slackless_core::store::Store;
+        use slackless_core::types::{Block, RichTextContainer, RichTextElement, Team, TeamId};
+        use slackless_core::{Command, MessagingCommand, SharedStore};
+
+        use super::{App, CoreBridge, ScheduleSpec};
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let ch = ChannelId::from("C0SCHED");
+        let (bridge, handle) = cx.update(|cx| {
+            let mut store = Store::open_in_memory().expect("in-memory store");
+            let team_id = TeamId::from("T0TEST");
+            store
+                .upsert_team(
+                    &team_id,
+                    &Team {
+                        id: team_id.clone(),
+                        name: "Test".into(),
+                        domain: "test".into(),
+                        ..Default::default()
+                    },
+                )
+                .expect("upsert team");
+            store
+                .upsert_conversation(
+                    &team_id,
+                    &Conversation {
+                        id: ch.clone(),
+                        name: Some("general".into()),
+                        is_channel: true,
+                        is_member: true,
+                        ..Default::default()
+                    },
+                )
+                .expect("upsert channel");
+            store
+                .upsert_user(
+                    &team_id,
+                    &User {
+                        id: UserId::from("U01ALICE"),
+                        name: "alice".into(),
+                        ..Default::default()
+                    },
+                )
+                .expect("upsert alice");
+            let shared: SharedStore = Arc::new(Mutex::new(store));
+            let session = Session {
+                team_id,
+                user_id: UserId::from("U0ME"),
+                workspace_url: "https://test.slack.com".into(),
+                xoxc_token: "xoxc-test".into(),
+                d_cookie: "xoxd-test".into(),
+            };
+            CoreBridge::test_harness(session, shared, cx)
+        });
+
+        let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new_multi(Arc::new(fx), vec![bridge], window, cx);
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted App");
+        vcx.run_until_parked();
+        handle.drain_commands();
+
+        // 1. `schedule_at` strips tracking params from both ScheduleMessage and the stored Entry.
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.schedule_at(
+                    ScheduleSpec {
+                        channel: ch.clone(),
+                        thread_ts: None,
+                        text: "Check https://example.com/post?utm_source=twitter and https://example.com/b?fbclid=abc"
+                            .into(),
+                        post_at: 1_900_000_000,
+                        when_label: "later".into(),
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        vcx.run_until_parked();
+        let cmds = handle.drain_commands();
+        let sched_content = cmds
+            .iter()
+            .find_map(|c| match c {
+                Command::Messaging(MessagingCommand::ScheduleMessage {
+                    channel,
+                    post_at: 1_900_000_000,
+                    content,
+                    ..
+                }) if channel == &ch => Some(content.clone()),
+                _ => None,
+            })
+            .expect("ScheduleMessage command emitted");
+        assert!(
+            !sched_content.text.contains("utm_source") && !sched_content.text.contains("fbclid"),
+            "tracking params must be stripped from ScheduleMessage: {:?}",
+            sched_content.text
+        );
+        assert_eq!(
+            sched_content.text,
+            "Check https://example.com/post and https://example.com/b"
+        );
+        let stored_entries =
+            vcx.read(|cx| app.read(cx).drafts.read(cx).scheduled_for_channel(0, &ch));
+        assert_eq!(stored_entries.len(), 1);
+        assert_eq!(
+            stored_entries[0].1.text,
+            "Check https://example.com/post and https://example.com/b"
+        );
+
+        // 1b. `schedule_at` receiving mrkdwn-escaped multi-param URLs from `Doc::to_draft()`
+        //     strips tracking params cleanly in both parameter orders without `amp%3B` corruption.
+        let escaped_draft = crate::editor::Doc::from(
+            "Check https://example.com/post?utm_source=twitter&id=42 and https://example.com/other?id=42&utm_source=twitter",
+        )
+        .to_draft();
+        assert!(
+            escaped_draft.contains("&amp;"),
+            "Doc::to_draft() must emit mrkdwn-escaped &amp; in multi-param URLs: {escaped_draft:?}"
+        );
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.schedule_at(
+                    ScheduleSpec {
+                        channel: ch.clone(),
+                        thread_ts: None,
+                        text: escaped_draft,
+                        post_at: 1_900_000_100,
+                        when_label: "later".into(),
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        vcx.run_until_parked();
+        let multi_cmds = handle.drain_commands();
+        let multi_content = multi_cmds
+            .iter()
+            .find_map(|c| match c {
+                Command::Messaging(MessagingCommand::ScheduleMessage {
+                    channel,
+                    post_at: 1_900_000_100,
+                    content,
+                    ..
+                }) if channel == &ch => Some(content.clone()),
+                _ => None,
+            })
+            .expect("multi-param ScheduleMessage emitted");
+        assert!(
+            !multi_content.text.contains("utm_source") && !multi_content.text.contains("amp%3B"),
+            "multi-param URL must not retain utm_source or corrupt to amp%3B: {:?}",
+            multi_content.text
+        );
+        assert_eq!(
+            multi_content.text,
+            "Check https://example.com/post?id=42 and https://example.com/other?id=42"
+        );
+        let multi_entries =
+            vcx.read(|cx| app.read(cx).drafts.read(cx).scheduled_for_channel(0, &ch));
+        let multi_entry = multi_entries
+            .iter()
+            .find(|(_, e)| e.at == 1_900_000_100)
+            .expect("stored multi-param scheduled entry");
+        assert!(
+            !multi_entry.1.text.contains("utm_source") && !multi_entry.1.text.contains("amp%3B"),
+            "stored scheduled entry must not retain utm_source or corrupt to amp%3B: {:?}",
+            multi_entry.1.text
+        );
+        assert_eq!(
+            multi_entry.1.text,
+            "Check https://example.com/post?id=42 and https://example.com/other?id=42"
+        );
+
+        // 2. `schedule_at` with a secret opens confirmation dialog, blocks ScheduleMessage,
+        //    restores the draft on cancel, and schedules only after confirmation.
+        let secret_text = format!("deploy with AKIA{}", "IOSFODNN7EXAMPLE");
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.schedule_at(
+                    ScheduleSpec {
+                        channel: ch.clone(),
+                        thread_ts: None,
+                        text: secret_text.clone(),
+                        post_at: 1_900_000_600,
+                        when_label: "tomorrow".into(),
+                    },
+                    window,
+                    cx,
+                );
+            });
+            let _ = window.draw(cx);
+            assert!(
+                window.has_active_dialog(cx),
+                "schedule_at with secret must open confirmation dialog"
+            );
+        });
+        assert!(
+            !handle.drain_commands().iter().any(|c| matches!(
+                c,
+                Command::Messaging(MessagingCommand::ScheduleMessage { .. })
+            )),
+            "ScheduleMessage must be blocked before secret confirmation"
+        );
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        assert!(
+            !handle.drain_commands().iter().any(|c| matches!(
+                c,
+                Command::Messaging(MessagingCommand::ScheduleMessage { .. })
+            )),
+            "canceling secret dialog must not emit ScheduleMessage"
+        );
+        assert_eq!(
+            vcx.read(|cx| app.read(cx).composer.read(cx).text()),
+            secret_text,
+            "canceling secret schedule dialog must restore draft cleanly"
+        );
+
+        // Confirming the dialog dispatches ScheduleMessage.
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.schedule_at(
+                    ScheduleSpec {
+                        channel: ch.clone(),
+                        thread_ts: None,
+                        text: secret_text.clone(),
+                        post_at: 1_900_000_700,
+                        when_label: "tomorrow".into(),
+                    },
+                    window,
+                    cx,
+                );
+            });
+            let _ = window.draw(cx);
+            assert!(window.has_active_dialog(cx));
+        });
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        assert!(
+            handle.drain_commands().iter().any(|c| matches!(
+                c,
+                Command::Messaging(MessagingCommand::ScheduleMessage {
+                    post_at: 1_900_000_700,
+                    ..
+                })
+            )),
+            "confirming secret dialog must emit ScheduleMessage"
+        );
+
+        // 3. `/shrug <@U01ALICE>` emits rich_text with a real User mention element.
+        let shrug_inv = crate::slash::parse("/shrug <@U01ALICE>").expect("valid /shrug");
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.run_slash(&shrug_inv, None, window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        let sent_cmds = handle.drain_commands();
+        let shrug_sent = sent_cmds
+            .iter()
+            .find_map(|c| match c {
+                Command::Messaging(MessagingCommand::SendMessage { content, .. }) => {
+                    Some(content.clone())
+                }
+                _ => None,
+            })
+            .expect("/shrug must emit SendMessage");
+        assert!(shrug_sent.text.contains("<@U01ALICE>"));
+        assert!(shrug_sent.text.contains(crate::slash::SHRUG));
+        let has_user_el = shrug_sent.blocks.iter().any(|block| {
+            let Block::RichText(rt) = block else {
+                return false;
+            };
+            rt.elements.iter().any(|container| {
+                let RichTextContainer::Section(sec) = container else {
+                    return false;
+                };
+                sec.elements.iter().any(
+                    |el| matches!(el, RichTextElement::User(u) if u.user_id.as_str() == "U01ALICE"),
+                )
+            })
+        });
+        assert!(
+            has_user_el,
+            "/shrug must emit rich_text User mention for U01ALICE: {:?}",
+            shrug_sent.blocks
+        );
+    }
+
+    #[gpui_kit::gpui::test]
+    fn schedule_secret_cancel_preserves_thread_reply_and_routes_cross_workspace_cleanly(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+        use std::rc::Rc;
+        use std::sync::{Arc, Mutex};
+
+        use gpui_kit::base::Root;
+        use gpui_kit::component::WindowExt as _;
+        use slackless_core::api::MessageContent;
+        use slackless_core::auth::Session;
+        use slackless_core::store::Store;
+        use slackless_core::types::{Message, Team, TeamId, Ts};
+        use slackless_core::{Command, MessagingCommand, SharedStore};
+
+        use super::{App, CoreBridge, PendingSchedule, ScheduleSpec};
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let make_bridge = |team: &str, name: &str, ch_id: &str, cx: &mut gpui::App| {
+            let mut store = Store::open_in_memory().expect("in-memory store");
+            let team_id = TeamId::from(team);
+            store
+                .upsert_team(
+                    &team_id,
+                    &Team {
+                        id: team_id.clone(),
+                        name: name.into(),
+                        domain: name.to_ascii_lowercase(),
+                        ..Default::default()
+                    },
+                )
+                .expect("upsert team");
+            store
+                .upsert_conversation(
+                    &team_id,
+                    &Conversation {
+                        id: ChannelId::from(ch_id),
+                        name: Some("general".into()),
+                        is_channel: true,
+                        is_member: true,
+                        ..Default::default()
+                    },
+                )
+                .expect("upsert channel");
+            let shared: SharedStore = Arc::new(Mutex::new(store));
+            let session = Session {
+                team_id,
+                user_id: UserId::from("U0ME"),
+                workspace_url: format!("https://{}.slack.com", name.to_ascii_lowercase()),
+                xoxc_token: "xoxc-test".into(),
+                d_cookie: "xoxd-test".into(),
+            };
+            CoreBridge::test_harness(session, shared, cx)
+        };
+
+        let ch_a = ChannelId::from("C0WS_A");
+        let ch_b = ChannelId::from("C0WS_B");
+        let (bridge_a, handle_a) = cx.update(|cx| make_bridge("T0WS_A", "Alpha", "C0WS_A", cx));
+        let (bridge_b, handle_b) = cx.update(|cx| make_bridge("T0WS_B", "Beta", "C0WS_B", cx));
+
+        let mut fx_a = bridge_a.snapshot(&HashMap::new()).expect("snapshot A");
+        fx_a.set_rail_workspaces(vec![
+            Team {
+                id: TeamId::from("T0WS_A"),
+                name: "Alpha".into(),
+                domain: "alpha".into(),
+                ..Default::default()
+            },
+            Team {
+                id: TeamId::from("T0WS_B"),
+                name: "Beta".into(),
+                domain: "beta".into(),
+                ..Default::default()
+            },
+        ]);
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new_multi(Arc::new(fx_a), vec![bridge_a, bridge_b], window, cx);
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted App");
+        vcx.run_until_parked();
+        handle_a.drain_commands();
+        handle_b.drain_commands();
+
+        // 1. Canceling a scheduled thread reply restores the draft via `restore_reply_draft`
+        //    without deleting an earlier sent reply in `pending_optimistic`.
+        let root_ts = Ts::from("1700097000.000100");
+        let secret_reply = format!("thread secret AKIA{}", "IOSFODNN7EXAMPLE");
+        vcx.update(|window, cx| {
+            let thread = app.read(cx).thread.clone();
+            let root = Message {
+                ts: root_ts.clone(),
+                user: Some(UserId::from("U0ME")),
+                text: "root".into(),
+                ..Default::default()
+            };
+            thread.update(cx, |panel, cx| {
+                panel.open(ch_a.clone(), root_ts.clone(), Some(root.clone()), cx);
+                panel.set_thread(ch_a.clone(), root_ts.clone(), vec![root], cx);
+                panel.reply_for_test(MessageContent::plain("prior normal reply"), cx);
+                assert_eq!(panel.reply_count_for_test(), 1);
+            });
+            app.update(cx, |a, cx| {
+                a.schedule_at(
+                    ScheduleSpec {
+                        channel: ch_a.clone(),
+                        thread_ts: Some(root_ts.clone()),
+                        text: secret_reply.clone(),
+                        post_at: 1_900_000_800,
+                        when_label: "later".into(),
+                    },
+                    window,
+                    cx,
+                );
+            });
+            let _ = window.draw(cx);
+            assert!(window.has_active_dialog(cx));
+        });
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.read(|cx| {
+            let panel = app.read(cx).thread.read(cx);
+            assert_eq!(
+                panel.reply_count_for_test(),
+                1,
+                "canceling scheduled thread reply must NOT delete an earlier optimistic reply"
+            );
+            assert_eq!(
+                panel.composer_text_for_test(cx),
+                secret_reply,
+                "canceling scheduled thread reply must restore its draft into the thread composer"
+            );
+        });
+
+        // 2. Switching to workspace 1 before confirm / cancel routes ScheduleMessage, Entry,
+        //    draft persistence, SyncDraft, and thread drafts to origin workspace 0 without
+        //    touching workspace 1.
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.switch_workspace(1, window, cx);
+                assert_eq!(a.workspace, 1);
+                a.composer
+                    .update(cx, |c, cx| c.load_draft("workspace B active draft", cx));
+            });
+        });
+        vcx.run_until_parked();
+        handle_a.drain_commands();
+        handle_b.drain_commands();
+
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.finish_schedule_at(
+                    PendingSchedule {
+                        workspace: 0,
+                        spec: ScheduleSpec {
+                            channel: ch_a.clone(),
+                            thread_ts: None,
+                            text: "ws A scheduled".into(),
+                            post_at: 1_900_000_900,
+                            when_label: "later".into(),
+                        },
+                        content: MessageContent::plain("ws A scheduled"),
+                        entry_text: "ws A scheduled".into(),
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        vcx.run_until_parked();
+        let cmds_a = handle_a.drain_commands();
+        let cmds_b = handle_b.drain_commands();
+        assert!(
+            cmds_a.iter().any(|c| matches!(
+                c,
+                Command::Messaging(MessagingCommand::ScheduleMessage {
+                    channel,
+                    post_at: 1_900_000_900,
+                    ..
+                }) if channel == &ch_a
+            )),
+            "confirming schedule for origin workspace 0 must dispatch to workspace 0 bridge: {cmds_a:?}"
+        );
+        assert!(
+            !cmds_b.iter().any(|c| matches!(
+                c,
+                Command::Messaging(MessagingCommand::ScheduleMessage { .. })
+            )),
+            "confirming schedule for origin workspace 0 must NOT dispatch to workspace 1 bridge: {cmds_b:?}"
+        );
+        vcx.read(|cx| {
+            let a = app.read(cx);
+            assert_eq!(a.drafts.read(cx).scheduled_for_channel(0, &ch_a).len(), 1);
+            assert!(a.drafts.read(cx).scheduled_for_channel(1, &ch_a).is_empty());
+            assert!(a.drafts.read(cx).scheduled_for_channel(1, &ch_b).is_empty());
+            assert_eq!(a.composer.read(cx).text(), "workspace B active draft");
+        });
+
+        // Cancel channel schedule for parked workspace 0: must save draft under workspace 0 and
+        // sync to workspace 0's bridge without touching workspace 1's composer or bridge.
+        vcx.update(|_, cx| {
+            app.update(cx, |a, cx| {
+                a.restore_canceled_schedule(
+                    0,
+                    ScheduleSpec {
+                        channel: ch_a.clone(),
+                        thread_ts: None,
+                        text: "canceled ws A channel draft".into(),
+                        post_at: 1_900_000_950,
+                        when_label: "later".into(),
+                    },
+                    cx,
+                );
+            });
+        });
+        vcx.run_until_parked();
+        let cancel_cmds_a = handle_a.drain_commands();
+        let cancel_cmds_b = handle_b.drain_commands();
+        assert!(
+            cancel_cmds_a.iter().any(|c| matches!(
+                c,
+                Command::Messaging(MessagingCommand::SyncDraft { channel, text })
+                    if channel == &ch_a && text == "canceled ws A channel draft"
+            )),
+            "canceling parked workspace 0 schedule must SyncDraft on workspace 0 bridge: {cancel_cmds_a:?}"
+        );
+        assert!(
+            !cancel_cmds_b
+                .iter()
+                .any(|c| matches!(c, Command::Messaging(MessagingCommand::SyncDraft { .. }))),
+            "canceling parked workspace 0 schedule must NOT SyncDraft on workspace 1 bridge: {cancel_cmds_b:?}"
+        );
+        vcx.read(|cx| {
+            let a = app.read(cx);
+            assert_eq!(
+                a.composer.read(cx).text(),
+                "workspace B active draft",
+                "workspace 1's active composer must not be overwritten"
+            );
+            assert_eq!(
+                a.drafts.read(cx).draft(0, &ch_a).as_deref(),
+                Some("canceled ws A channel draft")
+            );
+        });
+
+        // Cancel thread schedule for parked workspace 0: must store in workspace 0's parked
+        // ThreadPanel without touching workspace 1's ThreadPanel.
+        let other_thread_ts = Ts::from("1700097500.000100");
+        vcx.update(|_, cx| {
+            app.update(cx, |a, cx| {
+                a.restore_canceled_schedule(
+                    0,
+                    ScheduleSpec {
+                        channel: ch_a.clone(),
+                        thread_ts: Some(other_thread_ts.clone()),
+                        text: "canceled ws A thread draft".into(),
+                        post_at: 1_900_000_960,
+                        when_label: "later".into(),
+                    },
+                    cx,
+                );
+            });
+        });
+        vcx.read(|cx| {
+            let a = app.read(cx);
+            assert_eq!(a.thread.read(cx).composer_text_for_test(cx), "");
+            let parked_thread = a.slots[0]
+                .parked
+                .as_ref()
+                .expect("workspace 0 parked")
+                .views
+                .thread
+                .read(cx);
+            assert_eq!(
+                parked_thread
+                    .draft_for_test(&ch_a, &other_thread_ts)
+                    .as_deref(),
+                Some("canceled ws A thread draft")
+            );
+        });
+
+        // Switching back to workspace 0 loads the restored channel draft into the composer.
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.switch_workspace(0, window, cx);
+                assert_eq!(a.workspace, 0);
+                assert_eq!(a.composer.read(cx).text(), "canceled ws A channel draft");
+            });
+        });
     }
 }

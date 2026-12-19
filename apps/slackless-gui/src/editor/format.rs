@@ -295,7 +295,9 @@ impl Editor {
 
         if let Some(existing) = parsed.link_at(&range) {
             self.history.checkpoint(&self.now);
-            if let Some(label) = explicit_label {
+            if let Some(label) = explicit_label
+                && self.now.doc.text()[existing.inner.clone()] != *label
+            {
                 let outer = existing.outer.clone();
                 let replacement = format!("[{label}]({url})");
                 let end = outer.start + replacement.len();
@@ -351,7 +353,7 @@ impl Editor {
             }
             return;
         }
-        if start >= end || self.now.doc.text()[start..end].trim().is_empty() {
+        if self.now.doc.text()[start..end].trim().is_empty() {
             return;
         }
         let suffix = format!("]({url})");
@@ -409,5 +411,135 @@ mod regression_tests {
         ed2.select(0..text.len());
         ed2.toggle_block(LineKind::Code);
         assert_eq!(ed2.doc().text(), "a\nb");
+    }
+
+    #[test]
+    fn set_link_and_set_link_with_text_preserve_urls_for_inline_atoms() {
+        use std::sync::Arc;
+
+        use crate::editor::{Atom, Directory, from_mrkdwn};
+        use slackless_core::types::rich_text::LinkElement;
+        use slackless_core::types::{ChannelId, RichTextContainer, RichTextElement, UserId};
+
+        struct TestDir;
+        impl Directory for TestDir {
+            fn mention(&self, id: &UserId) -> String {
+                match id.as_str() {
+                    "U1" => "Alice".into(),
+                    other => other.into(),
+                }
+            }
+            fn channel_name(&self, id: &ChannelId) -> String {
+                id.as_str().to_owned()
+            }
+            fn emoji_text(&self, shortcode: &str) -> Option<String> {
+                match shortcode {
+                    "rocket" => Some("🚀".into()),
+                    _ => None,
+                }
+            }
+        }
+
+        // 1. Linking an emoji atom via `set_link` and `set_link_with_text` preserves the URL
+        //    across `to_mrkdwn`, `to_draft`, `from_mrkdwn(&doc.to_draft())`, and `to_rich_text`.
+        for use_explicit_label in [false, true] {
+            let mut ed = Editor::default();
+            ed.place_atom(0..0, Atom::Emoji(Arc::from("rocket")), "🚀");
+            ed.select(0.."🚀".len());
+            if use_explicit_label {
+                ed.set_link_with_text("https://example.com", Some("🚀"));
+            } else {
+                ed.set_link("https://example.com");
+            }
+            assert_eq!(ed.doc().to_mrkdwn(), "<https://example.com|:rocket:>");
+            let draft = ed.doc().to_draft();
+            assert_eq!(draft, "<https://example.com|:rocket:>");
+            let restored = from_mrkdwn(&draft, &TestDir);
+            assert_eq!(restored.text(), "[🚀](https://example.com)");
+            assert_eq!(
+                restored.parse().attrs_at(&restored, 1).link.as_deref(),
+                Some("https://example.com")
+            );
+            let rt = ed.doc().to_rich_text();
+            assert_eq!(
+                rt.elements,
+                vec![RichTextContainer::Section(
+                    slackless_core::types::rich_text::RichTextSection {
+                        elements: vec![RichTextElement::Link(LinkElement {
+                            url: "https://example.com".to_owned(),
+                            text: Some("🚀".to_owned()),
+                            style: None,
+                        })],
+                    }
+                )]
+            );
+        }
+
+        // 2. Linking a mention atom via `set_link` and `set_link_with_text` preserves the URL
+        //    across `to_mrkdwn`, `to_draft`, `from_mrkdwn(&doc.to_draft())`, and `to_rich_text`.
+        for use_explicit_label in [false, true] {
+            let mut ed = Editor::default();
+            ed.place_atom(0..0, Atom::User(UserId::from("U1")), "@Alice");
+            ed.select(0.."@Alice".len());
+            if use_explicit_label {
+                ed.set_link_with_text("https://example.com", Some("@Alice"));
+            } else {
+                ed.set_link("https://example.com");
+            }
+            assert_eq!(ed.doc().to_mrkdwn(), "<https://example.com|@Alice>");
+            let draft = ed.doc().to_draft();
+            assert_eq!(draft, "<https://example.com|@Alice>");
+            let restored = from_mrkdwn(&draft, &TestDir);
+            assert_eq!(restored.text(), "[@Alice](https://example.com)");
+            assert_eq!(
+                restored.parse().attrs_at(&restored, 1).link.as_deref(),
+                Some("https://example.com")
+            );
+            let rt = ed.doc().to_rich_text();
+            assert_eq!(
+                rt.elements,
+                vec![RichTextContainer::Section(
+                    slackless_core::types::rich_text::RichTextSection {
+                        elements: vec![RichTextElement::Link(LinkElement {
+                            url: "https://example.com".to_owned(),
+                            text: Some("@Alice".to_owned()),
+                            style: None,
+                        })],
+                    }
+                )]
+            );
+        }
+    }
+
+    #[test]
+    fn intraword_toggle_bold_and_strike_round_trip_through_draft() {
+        use crate::editor::from_mrkdwn;
+        use slackless_core::domain::mrkdwn::PlainDirectory;
+
+        for (style, expected) in [
+            (Style::BOLD, "foo**bar**baz"),
+            (Style::STRIKE, "foo~~bar~~baz"),
+        ] {
+            let mut ed = Editor::default();
+            ed.load(Doc::from("foobarbaz"));
+            ed.select(3..6);
+            ed.toggle_style(style);
+            assert_eq!(ed.doc().text(), expected);
+            let draft = ed.doc().to_draft();
+            assert_eq!(draft, expected);
+            let restored = from_mrkdwn(&draft, &PlainDirectory);
+            assert_eq!(restored.text(), expected);
+            let parsed = restored.parse();
+            assert!(parsed.attrs_at(&restored, 5).style.contains(style));
+            assert!(!parsed.attrs_at(&restored, 1).style.contains(style));
+            assert!(!parsed.attrs_at(&restored, 11).style.contains(style));
+        }
+
+        // Standalone word toggle still serializes with single markers in drafts.
+        let mut standalone = Editor::default();
+        standalone.load(Doc::from("hello bold world"));
+        standalone.select(6..10);
+        standalone.toggle_style(Style::BOLD);
+        assert_eq!(standalone.doc().to_draft(), "hello *bold* world");
     }
 }

@@ -331,6 +331,16 @@ impl Composer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let text = self.editor.doc().text();
+        if range.start > range.end
+            || range.end > text.len()
+            || !text.is_char_boundary(range.start)
+            || !text.is_char_boundary(range.end)
+        {
+            self.refresh_spellcheck();
+            cx.notify();
+            return;
+        }
         let end = range.start + replacement.len();
         self.spell_typing_end = None;
         self.editor.user_edit(range, replacement, end..end);
@@ -680,6 +690,48 @@ mod tests {
             let c = composer.read(cx);
             assert_eq!(c.text(), ":rocket:");
             assert_eq!(c.editor.doc().text(), "🚀");
+        });
+    }
+
+    #[::gpui::test]
+    fn apply_spelling_fix_guards_out_of_bounds_inverted_and_mid_utf8_ranges(
+        cx: &mut ::gpui::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::sync::Arc;
+
+        use super::super::Composer;
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let fx = Arc::new(crate::fixtures::load());
+        let slot: Rc<RefCell<Option<::gpui::Entity<Composer>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let composer = Composer::new("Message #general".into(), fx, window, &mut *cx);
+            *slot_in.borrow_mut() = Some(composer.clone());
+            gpui_kit::base::Root::new(composer, window, cx)
+        });
+        let composer = slot.borrow_mut().take().expect("mounted Composer");
+
+        vcx.update(|window, cx| {
+            composer.update(cx, |c, cx| {
+                // `"hi 👋"` is 7 bytes: `"hi "` (0..3) + `"👋"` (3..7).
+                c.editor.replace_all("hi 👋");
+                c.apply_spelling_fix(10..20, "fixed", window, cx);
+                c.apply_spelling_fix(std::ops::Range { start: 4, end: 2 }, "fixed", window, cx);
+                c.apply_spelling_fix(4..6, "fixed", window, cx);
+                c.apply_spelling_fix(0..4, "fixed", window, cx);
+            });
+            assert_eq!(composer.read(cx).editor.doc().text(), "hi 👋");
+
+            composer.update(cx, |c, cx| {
+                c.apply_spelling_fix(0..2, "hello", window, cx);
+            });
+            assert_eq!(composer.read(cx).editor.doc().text(), "hello 👋");
         });
     }
 }

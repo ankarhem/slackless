@@ -182,13 +182,27 @@ impl Composer {
         let url = pasted.trim();
         let is_url = (url.starts_with("https://") || url.starts_with("http://"))
             && !url.contains(char::is_whitespace);
+        let sel = self.editor.selection();
         if !is_url
-            || self.editor.selection().is_empty()
+            || sel.is_empty()
             || matches!(
                 self.editor.active_block(),
-                Some(LineKind::Code | LineKind::Fence)
+                Some(LineKind::Code | LineKind::Fence | LineKind::Divider)
             )
             || self.editor.active_style().contains(Style::CODE)
+        {
+            return false;
+        }
+        let doc = self.editor.doc();
+        let parsed = doc.parse();
+        let line = parsed.line_at(sel.start);
+        let start = sel.start.max(line.content.start);
+        let end = sel.end.min(line.content.end);
+        if start >= end
+            || !doc
+                .text()
+                .get(start..end)
+                .is_some_and(|s| !s.trim().is_empty())
         {
             return false;
         }
@@ -379,5 +393,68 @@ impl Composer {
         };
         cx.stop_propagation();
         self.run(tool, window, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    use gpui_kit::gpui::ClipboardItem;
+
+    use super::super::Composer;
+
+    #[::gpui::test]
+    fn url_paste_does_not_swallow_whitespace_or_block_prefix_selection(
+        cx: &mut ::gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let fx = Arc::new(crate::fixtures::load());
+        let slot: Rc<RefCell<Option<::gpui::Entity<Composer>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let composer = Composer::new("Message #general".into(), fx, window, &mut *cx);
+            *slot_in.borrow_mut() = Some(composer.clone());
+            gpui_kit::base::Root::new(composer, window, cx)
+        });
+        let composer = slot.borrow_mut().take().expect("mounted Composer");
+        let url_clip = ClipboardItem::new_string("https://example.com".to_owned());
+
+        vcx.update(|window, cx| {
+            // 1. Whitespace-only selection: do not swallow paste.
+            let taken = composer.update(cx, |c, cx| {
+                c.editor.replace_all("   ");
+                c.editor.select(0..3);
+                c.on_paste(&url_clip, window, cx)
+            });
+            assert!(!taken);
+            assert_eq!(composer.read(cx).editor.doc().text(), "   ");
+
+            // 2. Selection wholly inside a block prefix (`- `): do not swallow paste.
+            let taken_prefix = composer.update(cx, |c, cx| {
+                c.editor.replace_all("- hello");
+                c.editor.select(0..2);
+                c.on_paste(&url_clip, window, cx)
+            });
+            assert!(!taken_prefix);
+            assert_eq!(composer.read(cx).editor.doc().text(), "- hello");
+
+            // 3. Normal word selection (`docs`): still links the selected text.
+            let taken_word = composer.update(cx, |c, cx| {
+                c.editor.replace_all("read docs now");
+                c.editor.select(5..9);
+                c.on_paste(&url_clip, window, cx)
+            });
+            assert!(taken_word);
+            assert_eq!(
+                composer.read(cx).editor.doc().text(),
+                "read [docs](https://example.com) now"
+            );
+        });
     }
 }

@@ -331,7 +331,8 @@ impl PopoutWindow {
             && invocation.app_name.is_none();
         if is_builtin_shrug {
             let text = composer::format_shrug(&invocation.args);
-            self.send_content_guarded(MessageContent::plain(text), Some(window), cx);
+            let content = composer::content_of(&text, &self.fixtures);
+            self.send_content_guarded(content, Some(window), cx);
             return;
         }
         let is_main_window_only = invocation.command.is_some_and(|cmd| {
