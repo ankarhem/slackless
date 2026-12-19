@@ -20,12 +20,15 @@ mod tests;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{InputState, TextareaState};
-use gpui_kit::gpui::{App, Entity, FocusHandle, Global, ScrollHandle, Window};
+use gpui_kit::gpui::{
+    App, Entity, FocusHandle, Global, ListAlignment, ListOffset, ListState, Window, px,
+};
 use slackless_core::api::{CanvasAccessLevel, CanvasCommentThread, CanvasEditOp, CanvasMeta};
 use slackless_core::types::{ChannelId, Ts, UserId};
 
@@ -189,6 +192,42 @@ pub struct CanvasActions {
     pub on_dismiss_updated: Option<OpenBrowserFn>,
 }
 
+/// Overdraw past the virtualized canvas list's viewport edges (`px`).
+pub(super) const CANVAS_LIST_OVERDRAW: f32 = 200.;
+
+/// Structural slot kind for [`CanvasUiState::main_scroll`]'s virtualized `ListState`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CanvasListItemKind {
+    Header,
+    DeleteConfirm,
+    DraftBanner,
+    UpdatedBanner,
+    StatusBanner,
+    FindBar,
+    OutlineBar,
+    FilesStrip,
+    Editor,
+    EmptyState,
+    Block,
+}
+
+/// One virtualized item descriptor stored alongside [`CanvasUiState::main_scroll`] so surgical
+/// `ListState::splice` diffs can update modified, inserted, or deleted items without resetting
+/// the user's scroll position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CanvasListEntry {
+    pub(super) kind: CanvasListItemKind,
+    pub(super) fingerprint: u64,
+}
+
+/// Deferred scroll action re-applied right after `sync_canvas_list_state` splices so GPUI's
+/// `ListState::splice` never drops a pending reveal or outline jump queued in the same frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CanvasPendingScroll {
+    Top(usize),
+    Reveal(usize),
+}
+
 #[derive(Clone)]
 pub(super) struct CanvasUiState {
     pub(super) editing: bool,
@@ -252,7 +291,11 @@ pub(super) struct CanvasUiState {
     /// Keyboard focus region & section actions shortcut state (`F-COLLAB-194..196`).
     pub(super) keyboard: CanvasKeyboardState,
     pub(super) focus_handle: Option<FocusHandle>,
-    pub(super) scroll_handle: ScrollHandle,
+    pub(super) main_scroll: ListState,
+    pub(super) list_entries: Vec<CanvasListEntry>,
+    pub(super) list_reader_mode: bool,
+    pub(super) list_query: String,
+    pub(super) pending_scroll: Option<CanvasPendingScroll>,
     pub(super) pinned_tab: bool,
     /// Editor emoji quick-insert popover visibility (`F-COLLAB-139`).
     pub(super) emoji_popover_open: bool,
@@ -310,7 +353,11 @@ impl Default for CanvasUiState {
             image_alt_input: None,
             keyboard: CanvasKeyboardState::default(),
             focus_handle: None,
-            scroll_handle: ScrollHandle::new(),
+            main_scroll: ListState::new(0, ListAlignment::Top, px(CANVAS_LIST_OVERDRAW)),
+            list_entries: Vec::new(),
+            list_reader_mode: false,
+            list_query: String::new(),
+            pending_scroll: None,
             pinned_tab: false,
             emoji_popover_open: false,
             slash_menu_open: false,
@@ -337,9 +384,161 @@ pub(super) const TYPING_UNDO_DEBOUNCE: Duration = Duration::from_millis(800);
 /// Drop all cached per-canvas UI state (editor buffers, undo stacks, drawers) when switching
 /// workspaces so state from one workspace never leaks into or accumulates behind another.
 pub fn clear_ui_store(cx: &mut App) {
-    if let Some(store) = cx.try_global::<CanvasUiStore>() {
-        store.panels.borrow_mut().clear();
+    cx.default_global::<CanvasUiStore>()
+        .panels
+        .borrow_mut()
+        .clear();
+}
+
+/// Compute minimal `ListState::splice` ranges transforming `old` into `new` while preserving
+/// unaffected items (and therefore the user's scroll anchor) across in-place block edits,
+/// checkbox toggles, single-block insertions/deletions, and banner toggles.
+pub(super) fn diff_canvas_list_splices(
+    old: &[CanvasListEntry],
+    new: &[CanvasListEntry],
+) -> Vec<(Range<usize>, usize)> {
+    if old == new {
+        return Vec::new();
     }
+    if old.len() == new.len() {
+        let mut splices = Vec::new();
+        let mut ix = 0;
+        while ix < old.len() {
+            if old[ix] == new[ix] {
+                ix += 1;
+                continue;
+            }
+            let start = ix;
+            while ix < old.len() && old[ix] != new[ix] {
+                ix += 1;
+            }
+            splices.push((start..ix, ix - start));
+        }
+        return splices;
+    }
+
+    let start = old
+        .iter()
+        .zip(new.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let max_suffix = (old.len() - start).min(new.len() - start);
+    let suffix = old[old.len() - max_suffix..]
+        .iter()
+        .rev()
+        .zip(new[new.len() - max_suffix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let old_end = old.len() - suffix;
+    let new_end = new.len() - suffix;
+    if start < old_end || start < new_end {
+        vec![(start..old_end, new_end - start)]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Scroll `list_state` minimally so item `item_ix` is visible inside the viewport.
+///
+/// Uses `scroll_to_reveal_item` when `item_ix` is at/above the scroll top or already measured
+/// (visible or inside trailing overdraw), skips scrolling if `item_ix` is already completely
+/// inside the viewport, and falls back to `scroll_to` when jumping past unmeasured items beyond
+/// overdraw (whose SumTree height is `0`).
+pub(super) fn reveal_canvas_list_item(list_state: &ListState, item_ix: usize) {
+    if item_ix >= list_state.item_count() {
+        return;
+    }
+    let top = list_state.logical_scroll_top();
+    if item_ix <= top.item_ix {
+        list_state.scroll_to_reveal_item(item_ix);
+        return;
+    }
+    if let Some(bounds) = list_state.bounds_for_item(item_ix) {
+        let vp = list_state.viewport_bounds();
+        if vp.size.height > px(0.) && bounds.top() >= vp.top() && bounds.bottom() <= vp.bottom() {
+            return;
+        }
+        list_state.scroll_to_reveal_item(item_ix);
+    } else {
+        list_state.scroll_to(ListOffset {
+            item_ix,
+            offset_in_item: px(0.),
+        });
+    }
+}
+
+/// Synchronize `panel.main_scroll` with `new_entries`, using `reset` on initial load or query
+/// filter changes, `remeasure_items` on same-length in-place edits (preserving `offset_in_item`),
+/// and surgical `splice` ranges on insertions/deletions so the user's scroll position stays stable.
+pub(super) fn sync_canvas_list_state(
+    panel: &mut CanvasUiState,
+    new_entries: &[CanvasListEntry],
+    reader_mode: bool,
+    query: &str,
+) {
+    let query_changed = panel.list_query != query;
+    let reader_changed = panel.list_reader_mode != reader_mode;
+    let count_mismatch = panel.list_entries.len() != panel.main_scroll.item_count();
+    let initial = panel.list_entries.is_empty();
+
+    if initial || query_changed || count_mismatch {
+        panel.main_scroll.reset(new_entries.len());
+        if query_changed {
+            panel.pending_scroll = None;
+        }
+    } else {
+        let splices = diff_canvas_list_splices(&panel.list_entries, new_entries);
+        for (range, count) in splices {
+            if range.len() == count {
+                panel.main_scroll.remeasure_items(range);
+            } else {
+                panel.main_scroll.splice(range, count);
+            }
+        }
+        if reader_changed && !new_entries.is_empty() {
+            panel.main_scroll.remeasure_items(0..new_entries.len());
+        }
+    }
+
+    panel.list_entries.clear();
+    panel.list_entries.extend_from_slice(new_entries);
+    panel.list_reader_mode = reader_mode;
+    if query_changed {
+        panel.list_query.clear();
+        panel.list_query.push_str(query);
+    }
+
+    if let Some(pending) = panel.pending_scroll.take() {
+        let count = panel.main_scroll.item_count();
+        match pending {
+            CanvasPendingScroll::Top(item_ix) if item_ix < count => {
+                panel.main_scroll.scroll_to(ListOffset {
+                    item_ix,
+                    offset_in_item: px(0.),
+                });
+            }
+            CanvasPendingScroll::Reveal(item_ix) if item_ix < count => {
+                reveal_canvas_list_item(&panel.main_scroll, item_ix);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Ensure a persistent [`CanvasUiStore`] entry exists for `key`, synchronize its virtualized
+/// `main_scroll` [`ListState`] with `entries`, and return a shared handle to it.
+pub(super) fn sync_canvas_list(
+    key: &str,
+    entries: &[CanvasListEntry],
+    reader_mode: bool,
+    query: &str,
+    cx: &mut App,
+) -> ListState {
+    let store = cx.default_global::<CanvasUiStore>();
+    let mut panels = store.panels.borrow_mut();
+    let panel = panels.entry(key.to_owned()).or_default();
+    sync_canvas_list_state(panel, entries, reader_mode, query);
+    panel.main_scroll.clone()
 }
 
 /// Roll back pending optimistic live canvas edits (for example when `canvases.edit` fails),
@@ -1039,5 +1238,152 @@ mod state_reconciliation_tests {
             push_undo_snapshot(&mut panel.undo_stack, format!("snap-{i}"));
         }
         assert_eq!(panel.undo_stack.len(), MAX_CANVAS_UNDO_DEPTH);
+    }
+
+    #[test]
+    fn diff_and_sync_canvas_list_uses_surgical_splices_and_preserves_scroll() {
+        let blk = |fp: u64| CanvasListEntry {
+            kind: CanvasListItemKind::Block,
+            fingerprint: fp,
+        };
+        let hdr = CanvasListEntry {
+            kind: CanvasListItemKind::Header,
+            fingerprint: 1,
+        };
+        let banner = CanvasListEntry {
+            kind: CanvasListItemKind::UpdatedBanner,
+            fingerprint: 2,
+        };
+
+        let base = vec![hdr, blk(10), blk(20), blk(30), blk(40)];
+
+        // Unchanged entries emit zero splices.
+        assert!(diff_canvas_list_splices(&base, &base).is_empty());
+
+        // Single in-place block edit emits only `ix..ix+1 -> 1`.
+        let mut edited = base.clone();
+        edited[3] = blk(31);
+        assert_eq!(diff_canvas_list_splices(&base, &edited), vec![(3..4, 1)]);
+
+        // Two non-adjacent focus changes emit two surgical 1-item splices.
+        let mut focused = base.clone();
+        focused[1] = blk(11);
+        focused[4] = blk(41);
+        assert_eq!(
+            diff_canvas_list_splices(&base, &focused),
+            vec![(1..2, 1), (4..5, 1)]
+        );
+
+        // Single-block insert & banner insert emit 0-width splices.
+        let inserted = vec![hdr, banner, blk(10), blk(20), blk(30), blk(40)];
+        assert_eq!(diff_canvas_list_splices(&base, &inserted), vec![(1..1, 1)]);
+
+        // Single-block delete emits a 1-to-0 splice.
+        let deleted = vec![hdr, blk(10), blk(30), blk(40)];
+        assert_eq!(diff_canvas_list_splices(&base, &deleted), vec![(2..3, 0)]);
+
+        // Syncing an edit while scrolled down preserves the scroll anchor instead of resetting.
+        let mut panel = CanvasUiState::default();
+        sync_canvas_list_state(&mut panel, &base, false, "");
+        assert_eq!(panel.main_scroll.item_count(), base.len());
+
+        panel.main_scroll.scroll_to(ListOffset {
+            item_ix: 2,
+            offset_in_item: px(0.),
+        });
+        assert_eq!(panel.main_scroll.logical_scroll_top().item_ix, 2);
+
+        // Editing block at index 3 leaves scroll anchor at index 2 untouched.
+        sync_canvas_list_state(&mut panel, &edited, false, "");
+        assert_eq!(panel.main_scroll.item_count(), edited.len());
+        assert_eq!(panel.main_scroll.logical_scroll_top().item_ix, 2);
+
+        // Inserting a banner above index 2 shifts scroll anchor to index 3 cleanly.
+        let mut inserted_after_edit = edited.clone();
+        inserted_after_edit.insert(1, banner);
+        sync_canvas_list_state(&mut panel, &inserted_after_edit, false, "");
+        assert_eq!(panel.main_scroll.item_count(), inserted_after_edit.len());
+        assert_eq!(panel.main_scroll.logical_scroll_top().item_ix, 3);
+
+        // Changing the search filter resets scroll back to top.
+        let filtered = vec![hdr, blk(31)];
+        sync_canvas_list_state(&mut panel, &filtered, false, "31");
+        assert_eq!(panel.main_scroll.item_count(), filtered.len());
+        assert_eq!(panel.main_scroll.logical_scroll_top().item_ix, 0);
+    }
+
+    #[test]
+    fn sync_canvas_list_in_place_edit_preserves_offset_in_item() {
+        let blk = |fp: u64| CanvasListEntry {
+            kind: CanvasListItemKind::Block,
+            fingerprint: fp,
+        };
+        let hdr = CanvasListEntry {
+            kind: CanvasListItemKind::Header,
+            fingerprint: 1,
+        };
+        let base = vec![hdr, blk(10), blk(20), blk(30)];
+
+        let mut panel = CanvasUiState::default();
+        sync_canvas_list_state(&mut panel, &base, false, "");
+
+        // Scroll partway into item 2 (simulating a tall checklist/editor block).
+        panel.main_scroll.scroll_to(ListOffset {
+            item_ix: 2,
+            offset_in_item: px(120.),
+        });
+        assert_eq!(
+            panel.main_scroll.logical_scroll_top(),
+            ListOffset {
+                item_ix: 2,
+                offset_in_item: px(120.),
+            }
+        );
+
+        // Editing item 2 in place must call `remeasure_items` (not `splice`), keeping
+        // `offset_in_item` intact instead of snapping back to `px(0.)`.
+        let mut edited = base.clone();
+        edited[2] = blk(21);
+        sync_canvas_list_state(&mut panel, &edited, false, "");
+        assert_eq!(
+            panel.main_scroll.logical_scroll_top(),
+            ListOffset {
+                item_ix: 2,
+                offset_in_item: px(120.),
+            }
+        );
+    }
+
+    #[test]
+    fn reveal_canvas_list_item_falls_back_to_scroll_to_for_unmeasured_items() {
+        let entries: Vec<CanvasListEntry> = (0..200_u64)
+            .map(|fp| CanvasListEntry {
+                kind: CanvasListItemKind::Block,
+                fingerprint: fp,
+            })
+            .collect();
+
+        let mut panel = CanvasUiState::default();
+        sync_canvas_list_state(&mut panel, &entries, false, "");
+        assert!(panel.main_scroll.bounds_for_item(180).is_none());
+
+        // Pending reveal for an unmeasured off-screen item jumps directly to item 180.
+        panel.pending_scroll = Some(CanvasPendingScroll::Reveal(180));
+        sync_canvas_list_state(&mut panel, &entries, false, "");
+        assert_eq!(
+            panel.main_scroll.logical_scroll_top(),
+            ListOffset {
+                item_ix: 180,
+                offset_in_item: px(0.),
+            }
+        );
+
+        // Out-of-bounds reveal is a safe no-op.
+        reveal_canvas_list_item(&panel.main_scroll, 999);
+        assert_eq!(panel.main_scroll.logical_scroll_top().item_ix, 180);
+
+        // Revealing an item above the current scroll top scrolls back up via scroll_to_reveal_item.
+        reveal_canvas_list_item(&panel.main_scroll, 40);
+        assert_eq!(panel.main_scroll.logical_scroll_top().item_ix, 40);
     }
 }

@@ -4,6 +4,8 @@
 //! `F-COLLAB-145`, `F-COLLAB-152`, `F-COLLAB-155..156`, `F-COLLAB-158`, `F-COLLAB-160..174`,
 //! `F-COLLAB-182..185`, `F-COLLAB-194..196`).
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
@@ -15,10 +17,11 @@ use gpui_kit::component::{
 };
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    Anchor, AnyElement, App, AppContext as _, ClipboardItem, Div, Entity, FocusHandle,
-    Focusable as _, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
-    ParentElement as _, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
-    Window, div, px,
+    Anchor, AnyElement, App, AppContext as _, Bounds, ClipboardItem, Div, Element, ElementId,
+    Entity, FocusHandle, Focusable as _, FontWeight, GlobalElementId, InspectorElementId,
+    InteractiveElement as _, IntoElement, KeyDownEvent, LayoutId, ListOffset, MouseButton,
+    ParentElement as _, Pixels, SharedString, Stateful, StatefulInteractiveElement as _,
+    Styled as _, Window, div, list, px,
 };
 use slackless_core::api::CanvasEditOp;
 use slackless_core::types::UserId;
@@ -40,16 +43,17 @@ use crate::canvas::model::{CanvasBlock, CanvasDoc, fixture};
 use crate::canvas::parse::{classify_media_url, resolve_canvas_emoji};
 use crate::canvas::share::render_share_panel;
 use crate::canvas::{
-    CanvasActions, CanvasUiState, CanvasUploadCompleteFn, OpenBrowserFn, UploadedCanvasFile,
-    commit_block_edit, current_canvas_doc, editor_is_dirty, ensure_focus_handle, mutate_ui,
-    reconcile_live_doc, section_replace_op, sync_editor_change, ui_state,
+    CanvasActions, CanvasListEntry, CanvasListItemKind, CanvasPendingScroll, CanvasUiState,
+    CanvasUploadCompleteFn, OpenBrowserFn, UploadedCanvasFile, commit_block_edit,
+    current_canvas_doc, editor_is_dirty, ensure_focus_handle, mutate_ui, reconcile_live_doc,
+    reveal_canvas_list_item, section_replace_op, sync_canvas_list, sync_editor_change, ui_state,
 };
 
 /// Shared document-level render context passed to header, banner, body, drawer, and key helpers.
 struct CanvasDocCtx<'a> {
     key: &'a str,
     canvas: &'a CanvasDoc,
-    server_md: String,
+    server_md: &'a str,
     ui: &'a CanvasUiState,
     actions: &'a CanvasActions,
     can_edit: bool,
@@ -247,6 +251,250 @@ fn render_deleted_state(key: &str, is_fixture: bool, cx: &App) -> Stateful<Div> 
         })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CanvasListSlot {
+    Header,
+    DeleteConfirm,
+    DraftBanner,
+    UpdatedBanner,
+    StatusBanner,
+    FindBar,
+    OutlineBar,
+    FilesStrip,
+    Editor,
+    EmptyState,
+    Block(usize),
+}
+
+struct CanvasListRenderData {
+    key: String,
+    canvas: CanvasDoc,
+    server_md: String,
+    ui: CanvasUiState,
+    actions: CanvasActions,
+    can_edit: bool,
+    is_fixture: bool,
+    needle: String,
+    match_note: Option<String>,
+    search: Option<Entity<TextareaState>>,
+    outline_headings: Vec<(usize, u8, String)>,
+    visible_indices: Vec<usize>,
+    block_start_ix: usize,
+    max_w: Pixels,
+    slots: Vec<CanvasListSlot>,
+}
+
+/// Custom element that synchronizes [`CanvasUiState::main_scroll`] inside `request_layout`
+/// (where `&mut App` is available even before the first interaction creates `CanvasUiStore`)
+/// and delegates layout, prepaint, and paint directly to GPUI's virtualized [`list`].
+struct CanvasListElement {
+    key: String,
+    entries: Vec<CanvasListEntry>,
+    reader_mode: bool,
+    query: String,
+    data: Rc<CanvasListRenderData>,
+}
+
+impl Element for CanvasListElement {
+    type RequestLayoutState = AnyElement;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        Some(ElementId::Name(SharedString::from(format!(
+            "canvas-list-{}",
+            self.key
+        ))))
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let list_state =
+            sync_canvas_list(&self.key, &self.entries, self.reader_mode, &self.query, cx);
+        let data = Rc::clone(&self.data);
+        let mut list_el = list(list_state, move |ix, _window, cx| {
+            render_list_slot(&data, ix, cx)
+        })
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .py_6()
+        .into_any_element();
+        let layout_id = list_el.request_layout(window, cx);
+        (layout_id, list_el)
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        list_el: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        list_el.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        list_el: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        list_el.paint(window, cx);
+    }
+}
+
+fn hash_canvas_block(block: &CanvasBlock, h: &mut DefaultHasher) {
+    std::mem::discriminant(block).hash(h);
+    match block {
+        CanvasBlock::Heading { level, text } => {
+            level.hash(h);
+            text.hash(h);
+        }
+        CanvasBlock::Paragraph(text) | CanvasBlock::CodeBlock(text) | CanvasBlock::Quote(text) => {
+            text.hash(h);
+        }
+        CanvasBlock::Bullets(items) | CanvasBlock::NumberedList(items) => {
+            items.hash(h);
+        }
+        CanvasBlock::Checklist(items) => {
+            items.hash(h);
+        }
+        CanvasBlock::Table { header, rows } => {
+            header.hash(h);
+            rows.hash(h);
+        }
+        CanvasBlock::Image {
+            url,
+            alt,
+            width,
+            height,
+        } => {
+            url.hash(h);
+            alt.hash(h);
+            width.hash(h);
+            height.hash(h);
+        }
+        CanvasBlock::MediaEmbed {
+            kind,
+            title,
+            url,
+            file_id,
+            duration,
+            mime,
+        } => {
+            std::mem::discriminant(kind).hash(h);
+            title.hash(h);
+            url.hash(h);
+            file_id.hash(h);
+            duration.hash(h);
+            mime.hash(h);
+        }
+        CanvasBlock::ProfileCard {
+            user_id,
+            display_name,
+            title,
+            handle,
+        } => {
+            user_id.hash(h);
+            display_name.hash(h);
+            title.hash(h);
+            handle.hash(h);
+        }
+        CanvasBlock::DocEmbed {
+            kind,
+            file_id,
+            title,
+            url,
+        } => {
+            std::mem::discriminant(kind).hash(h);
+            file_id.hash(h);
+            title.hash(h);
+            url.hash(h);
+        }
+        CanvasBlock::Divider => {}
+    }
+}
+
+fn header_fingerprint(doc_ctx: &CanvasDocCtx<'_>) -> u64 {
+    let mut h = DefaultHasher::new();
+    let ui = doc_ctx.ui;
+    let actions = doc_ctx.actions;
+    doc_ctx.canvas.title.hash(&mut h);
+    doc_ctx.canvas.meta.hash(&mut h);
+    doc_ctx.can_edit.hash(&mut h);
+    ui.editing.hash(&mut h);
+    ui.reader_mode.hash(&mut h);
+    ui.share_open.hash(&mut h);
+    ui.comments_open.hash(&mut h);
+    (ui.keyboard.region == CanvasFocusRegion::Header).hash(&mut h);
+    ui.pinned_tab.hash(&mut h);
+    ui.access_requested.hash(&mut h);
+    ui.link_copied.hash(&mut h);
+    actions.on_pin_tab.is_some().hash(&mut h);
+    actions.on_upload_file.is_some().hash(&mut h);
+    actions.on_pop_out.is_some().hash(&mut h);
+    actions.open_browser.is_some().hash(&mut h);
+    actions.on_request_access.is_some().hash(&mut h);
+    h.finish()
+}
+
+fn editor_fingerprint(ui: &CanvasUiState, cx: &App) -> u64 {
+    let mut h = DefaultHasher::new();
+    ui.remote_changed_while_editing.hash(&mut h);
+    ui.confirm_discard.hash(&mut h);
+    ui.emoji_popover_open.hash(&mut h);
+    ui.slash_menu_open.hash(&mut h);
+    ui.slash_dismissed_at.hash(&mut h);
+    if let Some(ed) = ui.editor.as_ref() {
+        let st = ed.read(cx);
+        let val = st.value();
+        // `Textarea` uses `auto_grow(10, 24)`, so line-count changes up to 24+ and active slash
+        // command queries are the only text mutations that can change the editor item's height.
+        val.matches('\n').count().min(25).hash(&mut h);
+        let slash = detect_slash_query(&val, st.selected_range().end);
+        slash
+            .as_ref()
+            .map(|(r, q)| (r.start, q.as_str()))
+            .hash(&mut h);
+    }
+    h.finish()
+}
+
+fn block_fingerprint(
+    block_ix: usize,
+    block: &CanvasBlock,
+    block_count: usize,
+    can_edit: bool,
+    ui: &CanvasUiState,
+) -> u64 {
+    let mut h = DefaultHasher::new();
+    hash_canvas_block(block, &mut h);
+    (ui.keyboard.region == CanvasFocusRegion::Document
+        && ui.keyboard.focused_block == Some(block_ix))
+    .hash(&mut h);
+    (ui.keyboard.section_menu_block == Some(block_ix)).hash(&mut h);
+    (ui.adding_checklist_block == Some(block_ix)).hash(&mut h);
+    (ui.editing_image_block == Some(block_ix)).hash(&mut h);
+    can_edit.hash(&mut h);
+    (block_count > 1).hash(&mut h);
+    h.finish()
+}
+
 fn render_canvas_doc(
     key: &str,
     canvas: &CanvasDoc,
@@ -257,37 +505,42 @@ fn render_canvas_doc(
     cx: &App,
 ) -> Stateful<Div> {
     let is_fixture = live_server_md.is_none();
-    let server_md = live_server_md.unwrap_or_else(|| canvas.to_markdown());
     let ui = ui_state(key, cx);
     if ui.deleted {
         return render_deleted_state(key, is_fixture, cx);
     }
+    let server_md = live_server_md.unwrap_or_else(|| {
+        if ui.editing {
+            canvas.to_markdown()
+        } else {
+            String::new()
+        }
+    });
+    let can_edit = is_fixture
+        || (actions.on_edit.is_some() && actions.meta.as_ref().is_none_or(|meta| meta.editable));
 
     let doc_ctx = CanvasDocCtx {
         key,
         canvas,
-        server_md,
+        server_md: &server_md,
         ui: &ui,
         actions: &actions,
-        can_edit: is_fixture
-            || (actions.on_edit.is_some()
-                && actions.meta.as_ref().is_none_or(|meta| meta.editable)),
+        can_edit,
         is_fixture,
     };
 
     let needle = query.trim().to_lowercase();
-    let filtered: Vec<(usize, &CanvasBlock)> = canvas
+    let visible_indices: Vec<usize> = canvas
         .blocks
         .iter()
         .enumerate()
-        .filter(|(_, b)| b.matches(&needle))
+        .filter_map(|(ix, b)| b.matches(&needle).then_some(ix))
         .collect();
-    let visible_indices: Vec<usize> = filtered.iter().map(|(ix, _)| *ix).collect();
     let match_note = (!needle.is_empty()).then(|| {
         format!(
             "{} matching {}",
-            filtered.len(),
-            if filtered.len() == 1 {
+            visible_indices.len(),
+            if visible_indices.len() == 1 {
                 "section"
             } else {
                 "sections"
@@ -295,83 +548,186 @@ fn render_canvas_doc(
         )
     });
 
-    let headings = canvas.outline_headings();
-    let has_outline = headings.len() >= 2;
-    let outline_bar = has_outline.then(|| {
-        render_outline_bar(
-            headings,
-            ui.keyboard.region == CanvasFocusRegion::Outline,
-            search,
-            cx,
-        )
-    });
-
-    let max_w = px(if ui.reader_mode { 680. } else { 760. });
-    let wrap_chrome = |el: AnyElement| {
-        div()
-            .w_full()
-            .max_w(max_w)
-            .mx_auto()
-            .px_8()
-            .pb_4()
-            .child(el)
-            .into_any_element()
+    let outline_headings: Vec<(usize, u8, String)> = canvas
+        .blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(block_ix, b)| match b {
+            CanvasBlock::Heading { level, text } if !text.is_empty() => {
+                Some((block_ix, *level, text.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    let has_outline = outline_headings.len() >= 2;
+    let embedded_files = if !ui.reader_mode {
+        canvas.embedded_files()
+    } else {
+        Vec::new()
     };
 
-    let mut chrome_children: Vec<AnyElement> = Vec::new();
-    chrome_children.push(wrap_chrome(
-        render_canvas_header(&doc_ctx, cx).into_any_element(),
-    ));
-    if let Some(bar) = render_delete_confirm_bar(&doc_ctx, cx) {
-        chrome_children.push(wrap_chrome(bar.into_any_element()));
+    let mut slots: Vec<CanvasListSlot> = Vec::with_capacity(8 + visible_indices.len().max(1));
+    let mut entries: Vec<CanvasListEntry> = Vec::with_capacity(8 + visible_indices.len().max(1));
+
+    slots.push(CanvasListSlot::Header);
+    entries.push(CanvasListEntry {
+        kind: CanvasListItemKind::Header,
+        fingerprint: header_fingerprint(&doc_ctx),
+    });
+
+    if ui.confirm_delete {
+        slots.push(CanvasListSlot::DeleteConfirm);
+        entries.push(CanvasListEntry {
+            kind: CanvasListItemKind::DeleteConfirm,
+            fingerprint: 0,
+        });
     }
-    if let Some(banner) = render_draft_banner(&doc_ctx, cx) {
-        chrome_children.push(wrap_chrome(banner.into_any_element()));
+    if !ui.editing && editor_is_dirty(&ui, cx) {
+        slots.push(CanvasListSlot::DraftBanner);
+        entries.push(CanvasListEntry {
+            kind: CanvasListItemKind::DraftBanner,
+            fingerprint: 0,
+        });
     }
-    if let Some(banner) = render_updated_banner(&doc_ctx, cx) {
-        chrome_children.push(wrap_chrome(banner.into_any_element()));
+    if let Some(note) = actions.updated_note.as_ref() {
+        let mut h = DefaultHasher::new();
+        note.hash(&mut h);
+        actions.on_refresh_canvas.is_some().hash(&mut h);
+        actions.on_dismiss_updated.is_some().hash(&mut h);
+        slots.push(CanvasListSlot::UpdatedBanner);
+        entries.push(CanvasListEntry {
+            kind: CanvasListItemKind::UpdatedBanner,
+            fingerprint: h.finish(),
+        });
     }
-    if let Some(banner) = render_status_banner(&doc_ctx, cx) {
-        chrome_children.push(wrap_chrome(banner.into_any_element()));
+    if !ui.share_open
+        && !ui.comments_open
+        && let Some((is_err, msg)) = actions.status_banner.as_ref()
+    {
+        let mut h = DefaultHasher::new();
+        is_err.hash(&mut h);
+        msg.hash(&mut h);
+        slots.push(CanvasListSlot::StatusBanner);
+        entries.push(CanvasListEntry {
+            kind: CanvasListItemKind::StatusBanner,
+            fingerprint: h.finish(),
+        });
     }
     if !ui.reader_mode {
-        if let Some(bar) = render_find_bar(&needle, match_note, search, cx) {
-            chrome_children.push(wrap_chrome(bar.into_any_element()));
+        if search.is_some() {
+            let mut h = DefaultHasher::new();
+            needle.hash(&mut h);
+            match_note.hash(&mut h);
+            slots.push(CanvasListSlot::FindBar);
+            entries.push(CanvasListEntry {
+                kind: CanvasListItemKind::FindBar,
+                fingerprint: h.finish(),
+            });
         }
-        if let Some(bar) = outline_bar {
-            chrome_children.push(wrap_chrome(bar.into_any_element()));
+        if has_outline {
+            let mut h = DefaultHasher::new();
+            (ui.keyboard.region == CanvasFocusRegion::Outline).hash(&mut h);
+            outline_headings.hash(&mut h);
+            slots.push(CanvasListSlot::OutlineBar);
+            entries.push(CanvasListEntry {
+                kind: CanvasListItemKind::OutlineBar,
+                fingerprint: h.finish(),
+            });
         }
-        if let Some(strip) = render_files_strip(&doc_ctx, cx) {
-            chrome_children.push(wrap_chrome(strip.into_any_element()));
+        if !embedded_files.is_empty() {
+            let mut h = DefaultHasher::new();
+            ui.files_strip_open.hash(&mut h);
+            embedded_files.len().hash(&mut h);
+            for item in &embedded_files {
+                item.kind_label.hash(&mut h);
+                item.title.hash(&mut h);
+            }
+            slots.push(CanvasListSlot::FilesStrip);
+            entries.push(CanvasListEntry {
+                kind: CanvasListItemKind::FilesStrip,
+                fingerprint: h.finish(),
+            });
         }
     }
-    let block_start_ix = chrome_children.len();
-    let body_children = render_document_children(&doc_ctx, filtered, &needle, max_w, cx);
+
+    let block_start_ix = slots.len();
+    if ui.editing {
+        slots.push(CanvasListSlot::Editor);
+        entries.push(CanvasListEntry {
+            kind: CanvasListItemKind::Editor,
+            fingerprint: editor_fingerprint(&ui, cx),
+        });
+    } else if visible_indices.is_empty() {
+        slots.push(CanvasListSlot::EmptyState);
+        entries.push(CanvasListEntry {
+            kind: CanvasListItemKind::EmptyState,
+            fingerprint: u64::from(needle.is_empty()),
+        });
+    } else {
+        let block_count = canvas.blocks.len();
+        for &block_ix in &visible_indices {
+            if let Some(block) = canvas.blocks.get(block_ix) {
+                slots.push(CanvasListSlot::Block(block_ix));
+                entries.push(CanvasListEntry {
+                    kind: CanvasListItemKind::Block,
+                    fingerprint: block_fingerprint(block_ix, block, block_count, can_edit, &ui),
+                });
+            }
+        }
+    }
+
+    let max_w = px(if ui.reader_mode { 680. } else { 760. });
     let drawer = render_side_drawer(&doc_ctx, cx);
     let search_focus = search.map(|s| s.read(cx).focus_handle(cx));
     let handle_key_down = build_canvas_key_handler(
         &doc_ctx,
         has_outline,
         search_focus,
-        visible_indices,
+        visible_indices.clone(),
         block_start_ix,
     );
+    let focus_handle = ui.focus_handle.clone();
+    let reader_mode = ui.reader_mode;
+
+    let render_data = CanvasListRenderData {
+        key: key.to_owned(),
+        canvas: canvas.clone(),
+        server_md,
+        ui,
+        actions,
+        can_edit,
+        is_fixture,
+        needle: needle.clone(),
+        match_note,
+        search: search.cloned(),
+        outline_headings,
+        visible_indices,
+        block_start_ix,
+        max_w,
+        slots,
+    };
 
     let main_scroll = v_flex()
         .id("canvas-scroll")
         .flex_1()
         .min_w_0()
         .h_full()
-        .overflow_y_scroll()
-        .track_scroll(&ui.scroll_handle)
-        .py_6()
-        .children(chrome_children)
-        .children(body_children);
+        .min_h_0()
+        .on_scroll(|_, _, _| crate::perf::record_scroll_activity())
+        .child(CanvasListElement {
+            key: key.to_owned(),
+            entries,
+            reader_mode,
+            query: needle,
+            data: Rc::new(render_data),
+        });
 
     let root = h_flex()
         .id(SharedString::from(format!("canvas-root-{key}")))
         .size_full()
-        .when_some(ui.focus_handle.clone(), |el, fh| el.track_focus(&fh))
+        .flex_1()
+        .min_h_0()
+        .when_some(focus_handle, |el, fh| el.track_focus(&fh))
         .on_key_down(handle_key_down)
         .child(main_scroll);
 
@@ -596,7 +952,7 @@ fn render_edit_toggle_btn(doc_ctx: &CanvasDocCtx<'_>) -> Option<impl IntoElement
     let key = doc_ctx.key;
     let key_edit = key.to_owned();
     let canvas_for_edit = doc_ctx.canvas.clone();
-    let server_md_for_edit = doc_ctx.server_md.clone();
+    let server_md_for_edit = doc_ctx.server_md.to_owned();
     let is_fixture = doc_ctx.is_fixture;
     let editing = doc_ctx.ui.editing;
     Some(
@@ -721,7 +1077,7 @@ fn render_header_upload_btn(doc_ctx: &CanvasDocCtx<'_>) -> Option<impl IntoEleme
     let key = doc_ctx.key;
     let k_up = key.to_owned();
     let doc_up = doc_ctx.canvas.clone();
-    let server_md_up = (!doc_ctx.is_fixture).then(|| doc_ctx.server_md.clone());
+    let server_md_up = (!doc_ctx.is_fixture).then(|| doc_ctx.server_md.to_owned());
     let edit_cb = doc_ctx.actions.on_edit.clone();
     let is_fixture = doc_ctx.is_fixture;
 
@@ -851,7 +1207,6 @@ fn render_overflow_menu_btn(doc_ctx: &CanvasDocCtx<'_>) -> impl IntoElement {
     let key = doc_ctx.key;
     let print_allowed = canvas_print_allowed(doc_ctx.actions.meta.as_ref());
     let doc_print = doc_ctx.canvas.clone();
-    let full_md = doc_ctx.canvas.to_markdown();
     let on_print = doc_ctx.actions.on_print_canvas.clone();
     let k_del = key.to_owned();
     let can_delete = doc_ctx.is_fixture || doc_ctx.actions.on_delete_canvas.is_some();
@@ -907,12 +1262,13 @@ fn render_overflow_menu_btn(doc_ctx: &CanvasDocCtx<'_>) -> impl IntoElement {
                     }),
             );
 
-            let md_copy = full_md.clone();
+            let doc_export = doc_print.clone();
             menu = menu.item(
                 PopupMenuItem::new("Export Markdown")
                     .icon(IconName::Copy)
                     .on_click(move |_, window, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(md_copy.clone()));
+                        let md = doc_export.to_markdown();
+                        cx.write_to_clipboard(ClipboardItem::new_string(md));
                         crate::actions::notify(
                             "Exported Markdown",
                             "Copied full canvas markdown to clipboard.",
@@ -1022,7 +1378,7 @@ fn render_draft_banner(doc_ctx: &CanvasDocCtx<'_>, cx: &App) -> Option<Div> {
     let key = doc_ctx.key;
     let k_resume = key.to_owned();
     let k_discard = key.to_owned();
-    let server_md_resume = doc_ctx.server_md.clone();
+    let server_md_resume = doc_ctx.server_md.to_owned();
     let is_fixture = doc_ctx.is_fixture;
     Some(
         h_flex()
@@ -1269,7 +1625,10 @@ fn render_find_bar(
 }
 
 fn render_outline_bar(
-    headings: Vec<(u8, &str)>,
+    key: &str,
+    headings: &[(usize, u8, String)],
+    visible_indices: &[usize],
+    block_start_ix: usize,
     outline_focused: bool,
     search: Option<&Entity<TextareaState>>,
     cx: &App,
@@ -1297,38 +1656,74 @@ fn render_outline_bar(
                 .text_color(theme.muted_foreground)
                 .child("Outline:"),
         )
-        .children(headings.into_iter().enumerate().map(|(ix, (level, text))| {
-            let label = resolve_canvas_emoji(text);
-            let jump_text = text.to_owned();
-            let search_h = search_handle.clone();
-            let fg = theme.foreground;
-            let hover = theme.accent;
-            let muted = theme.muted_foreground;
-            let prefix = if level >= 3 { "· " } else { "" };
-            div()
-                .id(("canvas-outline", ix))
-                .debug_selector(move || format!("canvas-outline-{ix}"))
-                .px_1p5()
-                .py_0p5()
-                .rounded_sm()
-                .text_color(if level == 1 { fg } else { muted })
-                .when(level == 1, |d| d.font_weight(FontWeight::SEMIBOLD))
-                .when_some(search_h, |d, input| {
-                    d.cursor_pointer()
-                        .hover(move |el| el.bg(hover).text_color(fg))
-                        .on_click(move |_, window, cx| {
-                            input.update(cx, |state, cx| {
-                                state.set_value(jump_text.clone(), window, cx);
-                                cx.emit(InputEvent::Change);
-                            });
+        .children(
+            headings
+                .iter()
+                .enumerate()
+                .map(|(ix, (heading_block_ix, level, text))| {
+                    let level = *level;
+                    let label = resolve_canvas_emoji(text);
+                    let jump_text = text.clone();
+                    let search_h = search_handle.clone();
+                    let target_list_ix = visible_indices
+                        .iter()
+                        .position(|&b_ix| b_ix == *heading_block_ix)
+                        .map(|vis_pos| block_start_ix + vis_pos);
+                    let clickable = search_h.is_some() || target_list_ix.is_some();
+                    let key_jump = key.to_owned();
+                    let fg = theme.foreground;
+                    let hover = theme.accent;
+                    let muted = theme.muted_foreground;
+                    let prefix = if level >= 3 { "· " } else { "" };
+                    div()
+                        .id(("canvas-outline", ix))
+                        .debug_selector(move || format!("canvas-outline-{ix}"))
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .text_color(if level == 1 { fg } else { muted })
+                        .when(level == 1, |d| d.font_weight(FontWeight::SEMIBOLD))
+                        .when(clickable, |d| {
+                            d.cursor_pointer()
+                                .hover(move |el| el.bg(hover).text_color(fg))
+                                .on_click(move |_, window, cx| {
+                                    if let Some(input) = &search_h {
+                                        input.update(cx, |state, cx| {
+                                            state.set_value(jump_text.clone(), window, cx);
+                                            cx.emit(InputEvent::Change);
+                                        });
+                                    }
+                                    if let Some(item_ix) = target_list_ix {
+                                        mutate_ui(
+                                            &key_jump,
+                                            |s| {
+                                                if item_ix < s.main_scroll.item_count() {
+                                                    s.main_scroll.scroll_to(ListOffset {
+                                                        item_ix,
+                                                        offset_in_item: px(0.),
+                                                    });
+                                                }
+                                                s.pending_scroll =
+                                                    Some(CanvasPendingScroll::Top(item_ix));
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                })
                         })
-                })
-                .child(format!("{prefix}{label}"))
-        }))
+                        .child(format!("{prefix}{label}"))
+                }),
+        )
 }
 
 /// Collapsible "Files in this canvas" strip (`F-COLLAB-126`).
-fn render_files_strip(doc_ctx: &CanvasDocCtx<'_>, cx: &App) -> Option<Div> {
+fn render_files_strip(
+    doc_ctx: &CanvasDocCtx<'_>,
+    visible_indices: &[usize],
+    block_start_ix: usize,
+    cx: &App,
+) -> Option<Div> {
     let embedded_files = doc_ctx.canvas.embedded_files();
     if embedded_files.is_empty() {
         return None;
@@ -1348,6 +1743,7 @@ fn render_files_strip(doc_ctx: &CanvasDocCtx<'_>, cx: &App) -> Option<Div> {
         .child(
             h_flex()
                 .id(SharedString::from(format!("canvas-files-toggle-{key}")))
+                .debug_selector(|| format!("canvas-files-toggle-{key}"))
                 .items_center()
                 .justify_between()
                 .cursor_pointer()
@@ -1386,6 +1782,7 @@ fn render_files_strip(doc_ctx: &CanvasDocCtx<'_>, cx: &App) -> Option<Div> {
             let on_media = doc_ctx.actions.on_open_media.clone();
             let on_embed = doc_ctx.actions.on_open_embed.clone();
             let block_ix = item.block_ix;
+            let visible_jump = visible_indices.to_vec();
             let url = item.url.clone();
             let file_id = item.file_id.clone();
             let embed_kind = item.embed_kind;
@@ -1394,6 +1791,7 @@ fn render_files_strip(doc_ctx: &CanvasDocCtx<'_>, cx: &App) -> Option<Div> {
             items_row = items_row.child(
                 h_flex()
                     .id(SharedString::from(format!("canvas-file-chip-{key}-{ix}")))
+                    .debug_selector(|| format!("canvas-file-chip-{key}-{ix}"))
                     .items_center()
                     .gap_1()
                     .px_2()
@@ -1412,6 +1810,7 @@ fn render_files_strip(doc_ctx: &CanvasDocCtx<'_>, cx: &App) -> Option<Div> {
                             |s| {
                                 s.keyboard.region = CanvasFocusRegion::Document;
                                 s.keyboard.focused_block = Some(block_ix);
+                                scroll_focused_visible_into_view(s, &visible_jump, block_start_ix);
                             },
                             window,
                             cx,
@@ -1446,46 +1845,107 @@ fn render_files_strip(doc_ctx: &CanvasDocCtx<'_>, cx: &App) -> Option<Div> {
     Some(strip)
 }
 
-fn render_document_children(
-    doc_ctx: &CanvasDocCtx<'_>,
-    filtered: Vec<(usize, &CanvasBlock)>,
-    needle: &str,
-    max_w: gpui_kit::gpui::Pixels,
-    cx: &App,
-) -> Vec<AnyElement> {
-    let wrap_centered = |el: AnyElement| {
-        div()
-            .w_full()
-            .max_w(max_w)
-            .mx_auto()
-            .px_8()
-            .child(el)
-            .into_any_element()
+fn wrap_list_chrome(max_w: Pixels, el: AnyElement) -> AnyElement {
+    div()
+        .w_full()
+        .child(
+            div()
+                .w_full()
+                .max_w(max_w)
+                .mx_auto()
+                .px_8()
+                .pb_4()
+                .child(el),
+        )
+        .into_any_element()
+}
+
+fn wrap_list_centered(max_w: Pixels, el: AnyElement) -> AnyElement {
+    div()
+        .w_full()
+        .child(div().w_full().max_w(max_w).mx_auto().px_8().child(el))
+        .into_any_element()
+}
+
+fn render_list_slot(data: &CanvasListRenderData, ix: usize, cx: &App) -> AnyElement {
+    let Some(&slot) = data.slots.get(ix) else {
+        return div().into_any_element();
+    };
+    let doc_ctx = CanvasDocCtx {
+        key: &data.key,
+        canvas: &data.canvas,
+        server_md: &data.server_md,
+        ui: &data.ui,
+        actions: &data.actions,
+        can_edit: data.can_edit,
+        is_fixture: data.is_fixture,
     };
 
-    if doc_ctx.ui.editing {
-        let editor_el = if let Some(editor) = doc_ctx.ui.editor.clone() {
-            render_canvas_editor(
-                CanvasEditorCtx {
-                    key: doc_ctx.key,
-                    canvas: doc_ctx.canvas,
-                    server_md: doc_ctx.server_md.clone(),
-                    ui: doc_ctx.ui,
-                    editor,
-                    on_edit: doc_ctx.actions.on_edit.clone(),
-                    on_upload_file: doc_ctx.actions.on_upload_file.clone(),
-                    is_fixture: doc_ctx.is_fixture,
-                },
+    match slot {
+        CanvasListSlot::Header => wrap_list_chrome(
+            data.max_w,
+            render_canvas_header(&doc_ctx, cx).into_any_element(),
+        ),
+        CanvasListSlot::DeleteConfirm => render_delete_confirm_bar(&doc_ctx, cx)
+            .map(|bar| wrap_list_chrome(data.max_w, bar.into_any_element()))
+            .unwrap_or_else(|| div().into_any_element()),
+        CanvasListSlot::DraftBanner => render_draft_banner(&doc_ctx, cx)
+            .map(|bar| wrap_list_chrome(data.max_w, bar.into_any_element()))
+            .unwrap_or_else(|| div().into_any_element()),
+        CanvasListSlot::UpdatedBanner => render_updated_banner(&doc_ctx, cx)
+            .map(|bar| wrap_list_chrome(data.max_w, bar.into_any_element()))
+            .unwrap_or_else(|| div().into_any_element()),
+        CanvasListSlot::StatusBanner => render_status_banner(&doc_ctx, cx)
+            .map(|bar| wrap_list_chrome(data.max_w, bar.into_any_element()))
+            .unwrap_or_else(|| div().into_any_element()),
+        CanvasListSlot::FindBar => render_find_bar(
+            &data.needle,
+            data.match_note.clone(),
+            data.search.as_ref(),
+            cx,
+        )
+        .map(|bar| wrap_list_chrome(data.max_w, bar.into_any_element()))
+        .unwrap_or_else(|| div().into_any_element()),
+        CanvasListSlot::OutlineBar => wrap_list_chrome(
+            data.max_w,
+            render_outline_bar(
+                &data.key,
+                &data.outline_headings,
+                &data.visible_indices,
+                data.block_start_ix,
+                data.ui.keyboard.region == CanvasFocusRegion::Outline,
+                data.search.as_ref(),
                 cx,
             )
-        } else {
-            v_flex()
-        };
-        return vec![wrap_centered(editor_el.into_any_element())];
-    }
-
-    if filtered.is_empty() {
-        return vec![wrap_centered(
+            .into_any_element(),
+        ),
+        CanvasListSlot::FilesStrip => {
+            render_files_strip(&doc_ctx, &data.visible_indices, data.block_start_ix, cx)
+                .map(|strip| wrap_list_chrome(data.max_w, strip.into_any_element()))
+                .unwrap_or_else(|| div().into_any_element())
+        }
+        CanvasListSlot::Editor => {
+            let editor_el = if let Some(editor) = doc_ctx.ui.editor.clone() {
+                render_canvas_editor(
+                    CanvasEditorCtx {
+                        key: doc_ctx.key,
+                        canvas: doc_ctx.canvas,
+                        server_md: doc_ctx.server_md.to_owned(),
+                        ui: doc_ctx.ui,
+                        editor,
+                        on_edit: doc_ctx.actions.on_edit.clone(),
+                        on_upload_file: doc_ctx.actions.on_upload_file.clone(),
+                        is_fixture: doc_ctx.is_fixture,
+                    },
+                    cx,
+                )
+            } else {
+                v_flex()
+            };
+            wrap_list_centered(data.max_w, editor_el.into_any_element())
+        }
+        CanvasListSlot::EmptyState => wrap_list_centered(
+            data.max_w,
             v_flex()
                 .py_8()
                 .items_center()
@@ -1493,19 +1953,18 @@ fn render_document_children(
                     div()
                         .text_sm()
                         .text_color(cx.theme().muted_foreground)
-                        .child(if needle.is_empty() {
+                        .child(if data.needle.is_empty() {
                             "This canvas is empty."
                         } else {
                             "No matching sections in this canvas."
                         }),
                 )
                 .into_any_element(),
-        )];
-    }
-
-    filtered
-        .into_iter()
-        .map(|(block_ix, block)| {
+        ),
+        CanvasListSlot::Block(block_ix) => {
+            let Some(block) = doc_ctx.canvas.blocks.get(block_ix) else {
+                return div().into_any_element();
+            };
             let section_id = doc_ctx
                 .canvas
                 .section_ids
@@ -1514,7 +1973,7 @@ fn render_document_children(
             let block_ctx = CanvasBlockRenderCtx {
                 key: doc_ctx.key,
                 canvas: doc_ctx.canvas,
-                server_md: &doc_ctx.server_md,
+                server_md: doc_ctx.server_md,
                 ui: doc_ctx.ui,
                 actions: doc_ctx.actions,
                 block_ix,
@@ -1524,14 +1983,18 @@ fn render_document_children(
             };
             div()
                 .w_full()
-                .max_w(max_w)
-                .mx_auto()
-                .px_8()
-                .pb_3()
-                .child(render_block_row(&block_ctx, block, cx))
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(data.max_w)
+                        .mx_auto()
+                        .px_8()
+                        .pb_3()
+                        .child(render_block_row(&block_ctx, block, cx)),
+                )
                 .into_any_element()
-        })
-        .collect()
+        }
+    }
 }
 
 fn render_block_row(
@@ -1545,7 +2008,6 @@ fn render_block_row(
     let block_count = ctx.canvas.blocks.len();
     let can_drag = ctx.can_edit && block_count > 1;
     let block_md = ctx.canvas.block_plain_text(block_ix).unwrap_or_default();
-    let full_md_export = ctx.canvas.to_markdown();
 
     let cbs = build_block_callbacks(ctx);
     let section_menu_btn = render_section_actions_button(ctx, block_md.clone());
@@ -1677,12 +2139,13 @@ fn render_block_row(
             };
             menu = append_section_edit_menu_items(menu, &edit_ctx);
         }
-        let export_md = full_md_export.clone();
+        let export_doc = canvas_ctx.clone();
         menu = menu
             .separator()
             .item(
                 PopupMenuItem::new("Export Markdown").on_click(move |_, window, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(export_md.clone()));
+                    let md = export_doc.to_markdown();
+                    cx.write_to_clipboard(ClipboardItem::new_string(md));
                     crate::actions::notify(
                         "Exported Markdown",
                         "Copied full canvas markdown to clipboard.",
@@ -1754,14 +2217,16 @@ fn any_canvas_input_focused(
 }
 
 fn scroll_focused_visible_into_view(
-    state: &CanvasUiState,
+    state: &mut CanvasUiState,
     visible_indices: &[usize],
     block_start_ix: usize,
 ) {
     if let Some(focused) = state.keyboard.focused_block
         && let Some(vis_pos) = visible_indices.iter().position(|&ix| ix == focused)
     {
-        state.scroll_handle.scroll_to_item(block_start_ix + vis_pos);
+        let item_ix = block_start_ix + vis_pos;
+        reveal_canvas_list_item(&state.main_scroll, item_ix);
+        state.pending_scroll = Some(CanvasPendingScroll::Reveal(item_ix));
     }
 }
 
@@ -1777,7 +2242,7 @@ fn build_canvas_key_handler(
 ) -> impl Fn(&KeyDownEvent, &mut Window, &mut App) + 'static {
     let key_kb = doc_ctx.key.to_owned();
     let doc_kb = doc_ctx.canvas.clone();
-    let server_md_kb = (!doc_ctx.is_fixture).then(|| doc_ctx.server_md.clone());
+    let server_md_kb = (!doc_ctx.is_fixture).then(|| doc_ctx.server_md.to_owned());
     let can_edit = doc_ctx.can_edit;
     let on_edit_kb = doc_ctx.actions.on_edit.clone();
     let on_media_kb = doc_ctx.actions.on_open_media.clone();
@@ -2225,7 +2690,7 @@ mod render_regression_tests {
         );
 
         // Clear filter so all 15 blocks render in the 240px viewport, then step down to the end
-        // and verify canvas-scroll scrolled into view via ScrollHandle::scroll_to_item.
+        // and verify canvas-scroll scrolled into view via ListState::scroll_to_reveal_item.
         vcx.update(|window, cx| {
             host.update(cx, |h, cx| {
                 h.query.clear();
@@ -2240,10 +2705,502 @@ mod render_regression_tests {
                 let _ = window.draw(cx);
             });
         }
-        let scroll_y = vcx.read(|cx| ui_state("F0NAV", cx).scroll_handle.offset().y);
+        let scroll_top = vcx.read(|cx| ui_state("F0NAV", cx).main_scroll.logical_scroll_top());
         assert!(
-            scroll_y < px(0.),
-            "keyboard navigation down a tall canvas must scroll canvas-scroll into view, got offset.y = {scroll_y:?}"
+            scroll_top.item_ix > 0 || scroll_top.offset_in_item > px(0.),
+            "keyboard navigation down a tall canvas must scroll canvas-scroll into view, got scroll_top = {scroll_top:?}"
+        );
+        vcx.update(|_, cx| clear_ui_store(cx));
+    }
+
+    #[gpui::test]
+    fn virtualized_200_block_canvas_jumps_via_outline_and_preserves_scroll_on_edit(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+            clear_ui_store(cx);
+        });
+
+        struct VirtualCanvasHost {
+            doc: CanvasDoc,
+            edits: Rc<RefCell<Vec<CanvasEditOp>>>,
+        }
+        impl Render for VirtualCanvasHost {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let edits = self.edits.clone();
+                let loaded = Ok(self.doc.clone());
+                div().size_full().child(live_canvas_view(
+                    "F0VIRT",
+                    Some(&loaded),
+                    "",
+                    None,
+                    CanvasActions {
+                        on_edit: Some(Rc::new(move |op, _, _| edits.borrow_mut().push(op))),
+                        ..Default::default()
+                    },
+                    cx,
+                ))
+            }
+        }
+
+        // Build a 200-block canvas with an outline heading near the bottom and an interactive
+        // checklist right below it.
+        const TARGET_HEADING_BLOCK: usize = 170;
+        const TARGET_CHECKLIST_BLOCK: usize = 171;
+        let mut blocks = Vec::with_capacity(200);
+        blocks.push(CanvasBlock::Heading {
+            level: 1,
+            text: "Top Overview".into(),
+        });
+        for i in 1..TARGET_HEADING_BLOCK {
+            blocks.push(CanvasBlock::Paragraph(format!(
+                "Paragraph section {i} describing rollout metrics and verification notes."
+            )));
+        }
+        blocks.push(CanvasBlock::Heading {
+            level: 2,
+            text: "Release Signoff".into(),
+        });
+        blocks.push(CanvasBlock::Checklist(vec![
+            (false, "Confirm canary metrics".into()),
+            (false, "Publish release notes".into()),
+        ]));
+        for i in (TARGET_CHECKLIST_BLOCK + 1)..200 {
+            blocks.push(CanvasBlock::Paragraph(format!(
+                "Appendix paragraph {i} with post-launch follow-up details."
+            )));
+        }
+        assert_eq!(blocks.len(), 200);
+
+        let doc = CanvasDoc {
+            title: "200-Block Spec".into(),
+            meta: "Live".into(),
+            section_ids: vec![None; blocks.len()],
+            blocks,
+        };
+        let edits: Rc<RefCell<Vec<CanvasEditOp>>> = Rc::new(RefCell::new(Vec::new()));
+        let edits_in = edits.clone();
+        let win = cx.open_window(
+            gpui::size(gpui::px(800.), gpui::px(400.)),
+            move |window, cx| {
+                let host = cx.new(|_| VirtualCanvasHost {
+                    doc,
+                    edits: edits_in,
+                });
+                Root::new(host, window, cx)
+            },
+        );
+        let mut vcx = VisualTestContext::from_window(win.into(), cx);
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        // 1. Virtualization: ListState tracks all chrome + 200 blocks (202 items), while far
+        //    fewer than 200 blocks are actually rendered/laid out in the 400px viewport.
+        let (item_count, laid_out_blocks) = vcx.read(|cx| {
+            let st = ui_state("F0VIRT", cx);
+            let block_start = st.main_scroll.item_count() - 200;
+            let count = (0..200)
+                .filter(|i| st.main_scroll.bounds_for_item(block_start + i).is_some())
+                .count();
+            (st.main_scroll.item_count(), count)
+        });
+        assert_eq!(item_count, 202, "Header + OutlineBar + 200 blocks");
+        assert!(
+            laid_out_blocks > 0 && laid_out_blocks < 50,
+            "200-block canvas must virtualize to far fewer than 200 blocks per frame, got {laid_out_blocks}"
+        );
+        assert!(vcx.debug_bounds("canvas-blk-F0VIRT-0").is_some());
+        assert!(
+            vcx.debug_bounds("canvas-blk-F0VIRT-170").is_none(),
+            "off-screen target heading block 170 must be virtualized out before scrolling"
+        );
+        assert!(
+            vcx.debug_bounds("canvas-blk-F0VIRT-199").is_none(),
+            "off-screen tail block 199 must be virtualized out before scrolling"
+        );
+
+        // 2. Clicking the outline heading near the bottom scrolls the target heading into view.
+        let outline_pt = vcx
+            .debug_bounds("canvas-outline-1")
+            .expect("outline item 1 ('Release Signoff')")
+            .center();
+        vcx.simulate_click(outline_pt, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let top_after_jump = vcx.read(|cx| ui_state("F0VIRT", cx).main_scroll.logical_scroll_top());
+        assert!(
+            top_after_jump.item_ix >= 150,
+            "outline jump must scroll near target heading item, got {top_after_jump:?}"
+        );
+        assert!(
+            vcx.debug_bounds("canvas-blk-F0VIRT-170").is_some(),
+            "target heading block 170 must be visible after outline click"
+        );
+        assert!(
+            vcx.debug_bounds("canvas-blk-F0VIRT-171").is_some(),
+            "checklist block 171 right under heading 170 must be visible"
+        );
+        assert!(
+            vcx.debug_bounds("canvas-blk-F0VIRT-0").is_none(),
+            "top block 0 must be virtualized out after jumping to bottom heading"
+        );
+
+        // 3. Toggling a checklist item preserves scroll position without jumping back to top.
+        let chk_pt = vcx
+            .debug_bounds("canvas-chk-F0VIRT-171-0")
+            .expect("checklist item 171-0")
+            .center();
+        vcx.simulate_click(chk_pt, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let top_after_toggle =
+            vcx.read(|cx| ui_state("F0VIRT", cx).main_scroll.logical_scroll_top());
+        assert_eq!(
+            top_after_toggle.item_ix, top_after_jump.item_ix,
+            "toggling a checklist block must preserve scroll position via splice (no jump to top)"
+        );
+        assert_eq!(edits.borrow().len(), 1);
+        let toggled_md = vcx.read(|cx| {
+            ui_state("F0VIRT", cx)
+                .local_doc
+                .expect("optimistic local_doc active after toggle")
+                .to_markdown()
+        });
+        assert!(toggled_md.contains("- [x] Confirm canary metrics"));
+
+        // 4. Entering inline checklist edit mode on block 171 also preserves scroll position.
+        let add_pt = vcx
+            .debug_bounds("canvas-chk-add-F0VIRT-171")
+            .expect("checklist + Add item button on block 171")
+            .center();
+        vcx.simulate_click(add_pt, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let (adding_block, top_after_inline_edit) = vcx.read(|cx| {
+            let st = ui_state("F0VIRT", cx);
+            (
+                st.adding_checklist_block,
+                st.main_scroll.logical_scroll_top(),
+            )
+        });
+        assert_eq!(adding_block, Some(TARGET_CHECKLIST_BLOCK));
+        assert_eq!(
+            top_after_inline_edit.item_ix, top_after_jump.item_ix,
+            "opening inline block edit mode must splice in place without jumping scroll to top"
+        );
+        vcx.update(|_, cx| clear_ui_store(cx));
+    }
+
+    #[gpui::test]
+    fn in_place_checkbox_toggle_in_tall_block_preserves_offset_in_item(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+            clear_ui_store(cx);
+        });
+
+        struct TallChecklistHost {
+            doc: CanvasDoc,
+            edits: Rc<RefCell<Vec<CanvasEditOp>>>,
+        }
+        impl Render for TallChecklistHost {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let edits = self.edits.clone();
+                let loaded = Ok(self.doc.clone());
+                div().size_full().child(live_canvas_view(
+                    "F0TALL",
+                    Some(&loaded),
+                    "",
+                    None,
+                    CanvasActions {
+                        on_edit: Some(Rc::new(move |op, _, _| edits.borrow_mut().push(op))),
+                        ..Default::default()
+                    },
+                    cx,
+                ))
+            }
+        }
+
+        let mut blocks = vec![
+            CanvasBlock::Heading {
+                level: 1,
+                text: "Tall Checklist".into(),
+            },
+            CanvasBlock::Checklist(
+                (0..25)
+                    .map(|i| (false, format!("Checklist verification item {i}")))
+                    .collect(),
+            ),
+        ];
+        for i in 0..8 {
+            blocks.push(CanvasBlock::Paragraph(format!(
+                "Trailing paragraph {i} keeping ample scroll headroom below the checklist."
+            )));
+        }
+        let block_count = blocks.len();
+        let doc = CanvasDoc {
+            title: "Tall Checklist".into(),
+            meta: "Live".into(),
+            section_ids: vec![None; block_count],
+            blocks,
+        };
+
+        let edits: Rc<RefCell<Vec<CanvasEditOp>>> = Rc::new(RefCell::new(Vec::new()));
+        let edits_in = edits.clone();
+        let win = cx.open_window(
+            gpui::size(gpui::px(800.), gpui::px(400.)),
+            move |window, cx| {
+                let host = cx.new(|_| TallChecklistHost {
+                    doc,
+                    edits: edits_in,
+                });
+                Root::new(host, window, cx)
+            },
+        );
+        let mut vcx = VisualTestContext::from_window(win.into(), cx);
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let tall_item_ix = vcx.read(|cx| {
+            let st = ui_state("F0TALL", cx);
+            st.main_scroll.item_count() - block_count + 1
+        });
+        vcx.update(|window, cx| {
+            mutate_ui(
+                "F0TALL",
+                |s| {
+                    s.main_scroll.scroll_to(ListOffset {
+                        item_ix: tall_item_ix,
+                        offset_in_item: px(160.),
+                    });
+                },
+                window,
+                cx,
+            );
+            let _ = window.draw(cx);
+        });
+
+        let top_before = vcx.read(|cx| ui_state("F0TALL", cx).main_scroll.logical_scroll_top());
+        assert_eq!(top_before.item_ix, tall_item_ix);
+        assert!(
+            top_before.offset_in_item > px(100.),
+            "expected to stay scrolled partway into the tall checklist block, got {top_before:?}"
+        );
+
+        let chk_pt = (0..25)
+            .find_map(|i| {
+                let bounds = vcx.debug_bounds(Box::leak(
+                    format!("canvas-chk-F0TALL-1-{i}").into_boxed_str(),
+                ))?;
+                let center = bounds.center();
+                (center.y > px(40.) && center.y < px(360.)).then_some(center)
+            })
+            .expect("visible checklist item inside viewport");
+
+        vcx.simulate_click(chk_pt, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        assert_eq!(edits.borrow().len(), 1);
+        let top_after = vcx.read(|cx| ui_state("F0TALL", cx).main_scroll.logical_scroll_top());
+        assert_eq!(
+            top_after.item_ix, top_before.item_ix,
+            "toggling checkbox inside tall block must stay on the same anchor item"
+        );
+        assert_eq!(
+            top_after.offset_in_item, top_before.offset_in_item,
+            "in-place checkbox toggle must preserve offset_in_item via remeasure_items (before={top_before:?}, after={top_after:?})"
+        );
+        assert!(top_after.offset_in_item > px(0.));
+        vcx.update(|_, cx| clear_ui_store(cx));
+    }
+
+    #[gpui::test]
+    fn reveal_unmeasured_offscreen_block_via_file_chip_and_f6_in_200_block_canvas(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+            clear_ui_store(cx);
+        });
+
+        struct RevealCanvasHost {
+            doc: CanvasDoc,
+        }
+        impl Render for RevealCanvasHost {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let loaded = Ok(self.doc.clone());
+                div().size_full().child(live_canvas_view(
+                    "F0REV",
+                    Some(&loaded),
+                    "",
+                    None,
+                    CanvasActions::default(),
+                    cx,
+                ))
+            }
+        }
+
+        const TARGET_FILE_BLOCK: usize = 180;
+        const TARGET_F6_BLOCK: usize = 120;
+        let mut blocks = Vec::with_capacity(200);
+        blocks.push(CanvasBlock::Heading {
+            level: 1,
+            text: "Deep Reveal Canvas".into(),
+        });
+        for i in 1..TARGET_FILE_BLOCK {
+            blocks.push(CanvasBlock::Paragraph(format!(
+                "Section {i} body text describing canvas rollout milestones."
+            )));
+        }
+        blocks.push(CanvasBlock::DocEmbed {
+            kind: crate::canvas::CanvasEmbedKind::List,
+            file_id: "F0LIST180".into(),
+            title: "Deep Launch Tracker".into(),
+            url: "https://slackless.slack.com/lists/T01/F0LIST180".into(),
+        });
+        for i in (TARGET_FILE_BLOCK + 1)..200 {
+            blocks.push(CanvasBlock::Paragraph(format!(
+                "Appendix {i} post-launch verification notes."
+            )));
+        }
+        assert_eq!(blocks.len(), 200);
+
+        let doc = CanvasDoc {
+            title: "Deep Reveal Canvas".into(),
+            meta: "Live".into(),
+            section_ids: vec![None; blocks.len()],
+            blocks,
+        };
+        let win = cx.open_window(
+            gpui::size(gpui::px(800.), gpui::px(400.)),
+            move |window, cx| {
+                let host = cx.new(|_| RevealCanvasHost { doc });
+                Root::new(host, window, cx)
+            },
+        );
+        let mut vcx = VisualTestContext::from_window(win.into(), cx);
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let (block_start, initial_bounds_180) = vcx.read(|cx| {
+            let st = ui_state("F0REV", cx);
+            let start = st.main_scroll.item_count() - 200;
+            (
+                start,
+                st.main_scroll.bounds_for_item(start + TARGET_FILE_BLOCK),
+            )
+        });
+        assert!(
+            initial_bounds_180.is_none(),
+            "block 180 must be unmeasured beyond overdraw before revealing"
+        );
+        assert!(vcx.debug_bounds("canvas-blk-F0REV-180").is_none());
+
+        // 1. Open the "Files in this canvas" strip and click the chip for unmeasured block 180.
+        let toggle_pt = vcx
+            .debug_bounds("canvas-files-toggle-F0REV")
+            .expect("files strip toggle")
+            .center();
+        vcx.simulate_click(toggle_pt, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let chip_pt = vcx
+            .debug_bounds("canvas-file-chip-F0REV-0")
+            .expect("embedded file chip for block 180")
+            .center();
+        vcx.simulate_click(chip_pt, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let top_after_chip = vcx.read(|cx| ui_state("F0REV", cx).main_scroll.logical_scroll_top());
+        assert!(
+            top_after_chip.item_ix >= block_start + 170,
+            "clicking file chip for unmeasured block 180 must scroll it into view, got {top_after_chip:?}"
+        );
+        assert!(
+            vcx.debug_bounds("canvas-blk-F0REV-180").is_some(),
+            "unmeasured block 180 must be rendered in viewport after file chip reveal"
+        );
+        assert!(
+            vcx.debug_bounds("canvas-blk-F0REV-0").is_none(),
+            "top block 0 must be virtualized out after jumping to block 180"
+        );
+
+        // 2. Scroll back to top and press F6 to reveal another unmeasured block (block 120).
+        vcx.update(|window, cx| {
+            let fh = ensure_focus_handle("F0REV", cx);
+            mutate_ui(
+                "F0REV",
+                |s| {
+                    s.main_scroll.scroll_to(ListOffset {
+                        item_ix: 0,
+                        offset_in_item: px(0.),
+                    });
+                    s.keyboard.region = CanvasFocusRegion::Header;
+                    s.keyboard.focused_block = Some(TARGET_F6_BLOCK);
+                },
+                window,
+                cx,
+            );
+            fh.focus(window, cx);
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.read(|cx| {
+                ui_state("F0REV", cx)
+                    .main_scroll
+                    .bounds_for_item(block_start + TARGET_F6_BLOCK)
+                    .is_none()
+            }),
+            "block 120 must be unmeasured before F6 reveal"
+        );
+
+        vcx.simulate_keystrokes("f6");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let (region_after_f6, top_after_f6) = vcx.read(|cx| {
+            let st = ui_state("F0REV", cx);
+            (st.keyboard.region, st.main_scroll.logical_scroll_top())
+        });
+        assert_eq!(region_after_f6, CanvasFocusRegion::Document);
+        assert!(
+            top_after_f6.item_ix >= block_start + 110,
+            "F6 reveal of unmeasured block 120 must scroll it into view, got {top_after_f6:?}"
+        );
+        assert!(
+            vcx.debug_bounds("canvas-blk-F0REV-120").is_some(),
+            "block 120 must be rendered in viewport after F6 reveal"
         );
         vcx.update(|_, cx| clear_ui_store(cx));
     }

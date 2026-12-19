@@ -16,6 +16,7 @@
 //! working path here.
 
 use std::collections::HashSet;
+use std::ops::Range;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
@@ -26,8 +27,9 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     AnyElement, App, AppContext as _, Context, Div, Entity, EventEmitter, FontWeight, Hsla,
-    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render, SharedString,
-    Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
+    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render, ScrollStrategy,
+    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Subscription,
+    UniformListScrollHandle, Window, div, px, uniform_list,
 };
 use slackless_core::api::{DeletedFile, FileCollection, FilesFilter};
 use slackless_core::types::{File, UserId};
@@ -38,6 +40,8 @@ use crate::messages::file_day;
 
 /// Rows a source keeps: one `files.list` page, newest first.
 const MAX_ROWS: usize = 200;
+/// Uniform height of one file or deleted-item row in the virtualized list.
+const FILE_ROW_HEIGHT: f32 = 56.;
 /// The page column's width cap; wider windows center it, as Slack does.
 const COLUMN_WIDTH: f32 = 720.;
 /// `files.list` `types` value for canvases (observed working, not in Slack's documented
@@ -293,6 +297,10 @@ pub struct FilesPage {
     active_collection: Option<String>,
     /// Recently deleted canvases & lists (`files.recentlyDeleted`, `F-CORE-133`).
     deleted: Vec<DeletedFile>,
+    /// Indices into `deleted` matching `query`, recomputed in [`Self::refilter`].
+    shown_deleted: Vec<usize>,
+    /// Scroll state backing the virtualized `uniform_list`.
+    scroll_handle: UniformListScrollHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -309,6 +317,7 @@ impl FilesPage {
                     if let InputEvent::Change = event {
                         this.query = search.read(cx).value().trim().to_lowercase();
                         this.refilter();
+                        this.scroll_to_top();
                         cx.notify();
                     }
                 },
@@ -327,6 +336,8 @@ impl FilesPage {
                 collections: Vec::new(),
                 active_collection: None,
                 deleted: Vec::new(),
+                shown_deleted: Vec::new(),
+                scroll_handle: UniformListScrollHandle::new(),
                 _subscriptions: subscriptions,
             };
             page.reload();
@@ -346,6 +357,7 @@ impl FilesPage {
         if !self.fixtures.sample {
             cx.emit(FilesPageEvent::LoadExtras);
         }
+        self.scroll_to_top();
         cx.notify();
     }
 
@@ -358,6 +370,7 @@ impl FilesPage {
         deleted: Option<Vec<DeletedFile>>,
         cx: &mut Context<Self>,
     ) {
+        let mut collection_cleared = false;
         if let Some(favorites) = favorites {
             self.favorites = favorites.into_iter().collect();
         }
@@ -367,12 +380,16 @@ impl FilesPage {
                 && !self.collections.iter().any(|c| &c.id == active)
             {
                 self.active_collection = None;
+                collection_cleared = true;
             }
         }
         if let Some(deleted) = deleted {
             self.deleted = deleted;
         }
         self.refilter();
+        if collection_cleared {
+            self.scroll_to_top();
+        }
         cx.notify();
     }
 
@@ -414,6 +431,7 @@ impl FilesPage {
         for rows in &mut self.rows {
             rows.fresh = false;
         }
+        self.refilter();
         cx.notify();
     }
 
@@ -447,7 +465,9 @@ impl FilesPage {
         self.collections.clear();
         self.active_collection = None;
         self.deleted.clear();
+        self.shown_deleted.clear();
         self.reload();
+        self.scroll_to_top();
         cx.notify();
     }
 
@@ -471,6 +491,7 @@ impl FilesPage {
         });
         self.fetch(cx);
         self.refilter();
+        self.scroll_to_top();
         cx.notify();
     }
 
@@ -616,6 +637,130 @@ impl FilesPage {
         }
         sort_visible_entries(&self.rows, &mut shown, self.sort);
         self.shown = shown;
+        self.shown_deleted = self
+            .deleted
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| self.query.is_empty() || d.title.to_lowercase().contains(&self.query))
+            .map(|(ix, _)| ix)
+            .collect();
+    }
+
+    /// Reset the virtualized file list scroll position back to the top row.
+    fn scroll_to_top(&self) {
+        self.scroll_handle
+            .0
+            .borrow()
+            .base_handle
+            .set_offset(gpui_kit::gpui::Point::default());
+        self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
+    }
+
+    /// Build only the visible slice of rows for the active section's virtualized `uniform_list`.
+    fn render_rows(&self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
+        if self.section == FilesSection::Deleted {
+            self.render_deleted_rows(range, cx)
+        } else {
+            self.render_file_rows(range, cx)
+        }
+    }
+
+    fn render_file_rows(&self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
+        let row_ctx = FileRowCtx {
+            self_user: &self.fixtures.self_user,
+            favorites: &self.favorites,
+            saved_files: &self.saved_files,
+            has_collections: !self.collections.is_empty(),
+            page: cx.weak_entity(),
+        };
+        range
+            .filter_map(|position| {
+                let &(source, index) = self.shown.get(position)?;
+                let src_rows = &self.rows[source.index()];
+                let file = src_rows.files.get(index)?;
+                let meta = src_rows.meta.get(index)?;
+                Some(file_row(file, meta, position > 0, &row_ctx, cx))
+            })
+            .collect()
+    }
+
+    fn render_deleted_rows(
+        &self,
+        range: Range<usize>,
+        cx: &mut Context<Self>,
+    ) -> Vec<Stateful<Div>> {
+        let (dim, border) = {
+            let theme = cx.theme();
+            (theme.muted_foreground, theme.border)
+        };
+        let this = cx.weak_entity();
+        range
+            .filter_map(|ix| {
+                let &del_ix = self.shown_deleted.get(ix)?;
+                let item = self.deleted.get(del_ix)?;
+                let fid = item.id.clone();
+                let title = item.title.clone();
+                let page_restore = this.clone();
+                let kind_label = match item.file_type.as_str() {
+                    "quip" => "Canvas",
+                    "list" => "List",
+                    other if !other.is_empty() => other,
+                    _ => "File",
+                };
+                let when = if item.date_delete > 0 {
+                    format!("{kind_label} · Deleted {}", file_day(item.date_delete))
+                } else {
+                    kind_label.to_owned()
+                };
+                Some(
+                    h_flex()
+                        .id(("files-deleted-row", ix))
+                        .debug_selector(move || format!("files-deleted-row-{ix}"))
+                        .w_full()
+                        .h(px(FILE_ROW_HEIGHT))
+                        .items_center()
+                        .gap_3()
+                        .px_3()
+                        .when(ix > 0, |r| r.border_t_1().border_color(border))
+                        .child(
+                            Icon::new(if item.file_type == "list" {
+                                IconName::Table2
+                            } else {
+                                IconName::StickyNote
+                            })
+                            .size(px(18.))
+                            .text_color(dim),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_weight(FontWeight::BOLD)
+                                        .child(item.title.clone()),
+                                )
+                                .child(div().truncate().text_xs().text_color(dim).child(when)),
+                        )
+                        .child(
+                            Button::new(("files-restore", ix))
+                                .outline()
+                                .with_size(Size::XSmall)
+                                .icon(IconName::RotateCcw)
+                                .label("Restore")
+                                .on_click(move |_, _, cx| {
+                                    let _ = page_restore.update(cx, |_, cx| {
+                                        cx.emit(FilesPageEvent::RestoreFile {
+                                            file_id: fid.clone(),
+                                            title: title.clone(),
+                                        });
+                                    });
+                                }),
+                        ),
+                )
+            })
+            .collect()
     }
 
     /// Slack's search box: a full-width field led by the magnifier.
@@ -650,6 +795,7 @@ impl FilesPage {
                     if this.chip != chip {
                         this.chip = chip;
                         this.refilter();
+                        this.scroll_to_top();
                         cx.notify();
                     }
                 }))
@@ -784,6 +930,7 @@ impl Render for FilesPage {
                                     if page.sort != choice {
                                         page.sort = choice;
                                         page.refilter();
+                                        page.scroll_to_top();
                                         cx.notify();
                                     }
                                 });
@@ -842,6 +989,7 @@ impl Render for FilesPage {
                                     };
                                 this.fetch(cx);
                                 this.refilter();
+                                this.scroll_to_top();
                                 cx.notify();
                             }))
                             .when(active, |pill| {
@@ -864,6 +1012,7 @@ impl Render for FilesPage {
                                                 collection_id: cid_del.clone(),
                                             });
                                             this.refilter();
+                                            this.scroll_to_top();
                                             cx.notify();
                                         })),
                                 )
@@ -895,84 +1044,27 @@ impl Render for FilesPage {
             .iter()
             .all(|source| self.rows[source.index()].files.is_empty());
         let error = failed_error.map(|error| Self::error_row(error, cx));
-        let body: AnyElement = if section == FilesSection::Deleted {
-            let matching_deleted: Vec<&DeletedFile> = self
-                .deleted
-                .iter()
-                .filter(|d| self.query.is_empty() || d.title.to_lowercase().contains(&self.query))
-                .collect();
-            if matching_deleted.is_empty() {
-                let (title, line) = section.empty_state();
-                state_block(Some(title), line, fg, dim).into_any_element()
-            } else {
-                let this = cx.weak_entity();
+        let has_controls =
+            section != FilesSection::Deleted || collections_bar.is_some() || error.is_some();
+        let controls = has_controls.then(|| {
+            centered(
                 v_flex()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(border)
-                    .overflow_hidden()
-                    .children(matching_deleted.into_iter().enumerate().map(|(ix, item)| {
-                        let fid = item.id.clone();
-                        let title = item.title.clone();
-                        let page_restore = this.clone();
-                        let kind_label = match item.file_type.as_str() {
-                            "quip" => "Canvas",
-                            "list" => "List",
-                            other if !other.is_empty() => other,
-                            _ => "File",
-                        };
-                        let when = if item.date_delete > 0 {
-                            format!("{kind_label} · Deleted {}", file_day(item.date_delete))
-                        } else {
-                            kind_label.to_owned()
-                        };
-                        h_flex()
-                            .id(("files-deleted-row", ix))
-                            .items_center()
-                            .gap_3()
-                            .px_3()
-                            .py_2()
-                            .when(ix > 0, |r| r.border_t_1().border_color(border))
-                            .child(
-                                Icon::new(if item.file_type == "list" {
-                                    IconName::Table2
-                                } else {
-                                    IconName::StickyNote
-                                })
-                                .size(px(18.))
-                                .text_color(dim),
-                            )
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .font_weight(FontWeight::BOLD)
-                                            .child(item.title.clone()),
-                                    )
-                                    .child(div().text_xs().text_color(dim).child(when)),
-                            )
-                            .child(
-                                Button::new(("files-restore", ix))
-                                    .outline()
-                                    .with_size(Size::XSmall)
-                                    .icon(IconName::RotateCcw)
-                                    .label("Restore")
-                                    .on_click(move |_, _, cx| {
-                                        let _ = page_restore.update(cx, |_, cx| {
-                                            cx.emit(FilesPageEvent::RestoreFile {
-                                                file_id: fid.clone(),
-                                                title: title.clone(),
-                                            });
-                                        });
-                                    }),
-                            )
-                    }))
-                    .into_any_element()
-            }
-        } else if self.shown.is_empty() {
+                    .gap_3()
+                    .pb_3()
+                    .when(section != FilesSection::Deleted, |col| col.child(toolbar))
+                    .children(collections_bar)
+                    .children(error),
+            )
+        });
+        let row_count = if section == FilesSection::Deleted {
+            self.shown_deleted.len()
+        } else {
+            self.shown.len()
+        };
+        let body: AnyElement = if section == FilesSection::Deleted && row_count == 0 {
+            let (title, line) = section.empty_state();
+            state_block(Some(title), line, fg, dim).into_any_element()
+        } else if section != FilesSection::Deleted && row_count == 0 {
             if any_loading {
                 state_block(None, "Loading…", fg, dim).into_any_element()
             } else if failed_error.is_some() && all_sources_empty {
@@ -989,27 +1081,26 @@ impl Render for FilesPage {
                 state_block(Some(title), line, fg, dim).into_any_element()
             }
         } else {
-            let row_ctx = FileRowCtx {
-                self_user: &self.fixtures.self_user,
-                favorites: &self.favorites,
-                saved_files: &self.saved_files,
-                has_collections: !self.collections.is_empty(),
-                page: cx.weak_entity(),
-            };
             v_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
                 .rounded_lg()
                 .border_1()
                 .border_color(border)
                 .overflow_hidden()
-                .children(
-                    self.shown
-                        .iter()
-                        .enumerate()
-                        .map(|(position, &(source, index))| {
-                            let src_rows = &self.rows[source.index()];
-                            let file = &src_rows.files[index];
-                            file_row(file, &src_rows.meta[index], position > 0, &row_ctx, cx)
+                .child(
+                    uniform_list(
+                        "files-page-list",
+                        row_count,
+                        cx.processor(|this, range: Range<usize>, _, cx| {
+                            this.render_rows(range, cx)
                         }),
+                    )
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .track_scroll(&self.scroll_handle),
                 )
                 .into_any_element()
         };
@@ -1018,32 +1109,32 @@ impl Render for FilesPage {
             .text_sm()
             .text_color(fg)
             .child(centered(header))
-            .child(
-                // One scroll state per page, so switching pages starts at the top.
-                v_flex()
-                    .id(SharedString::from(format!("files-page-{section:?}")))
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(centered(
-                        v_flex()
-                            .gap_3()
-                            .pb_6()
-                            .when(section != FilesSection::Deleted, |col| col.child(toolbar))
-                            .children(collections_bar)
-                            .children(error)
-                            .child(body),
-                    )),
-            )
+            .children(controls)
+            .child(centered_fill(body))
     }
 }
 
 /// `content` in the page's centered column.
 fn centered(content: impl IntoElement) -> Div {
     h_flex()
+        .flex_none()
         .w_full()
         .justify_center()
         .child(div().w_full().max_w(px(COLUMN_WIDTH)).px_6().child(content))
+}
+
+/// `content` in the page's centered column, filling the remaining viewport height for
+/// virtualized scrolling.
+fn centered_fill(content: impl IntoElement) -> Div {
+    h_flex().flex_1().min_h_0().w_full().justify_center().child(
+        v_flex()
+            .h_full()
+            .w_full()
+            .max_w(px(COLUMN_WIDTH))
+            .px_6()
+            .pb_6()
+            .child(content),
+    )
 }
 
 /// A centered empty or loading state: an optional bold title over a muted line.
@@ -1440,10 +1531,11 @@ fn file_row(
     let row = h_flex()
         .id(SharedString::from(format!("files-row-{}", file.id)))
         .debug_selector(|| format!("files-row-{}", file.id))
+        .w_full()
+        .h(px(FILE_ROW_HEIGHT))
         .items_center()
         .gap_3()
         .px_3()
-        .py_2()
         .when(divided, |row| row.border_t_1().border_color(theme.border))
         .child(
             div()
@@ -2454,5 +2546,212 @@ mod tests {
                 "active_collection must stay cleared rather than being re-toggled by parent click"
             );
         });
+    }
+
+    #[gpui::test]
+    fn files_page_virtualizes_200_plus_rows_and_resets_scroll_on_filter_and_workspace_change(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let mut fx = crate::fixtures::load();
+        fx.sample = false;
+        let me = fx.self_user.clone();
+        let fx_arc = Arc::new(fx);
+
+        let mounted: Rc<RefCell<Option<Entity<FilesPage>>>> = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let fx_in = fx_arc.clone();
+        let win = cx.open_window(gpui::size(px(720.), px(480.)), move |window, cx| {
+            let page = FilesPage::new(fx_in, window, cx);
+            *slot.borrow_mut() = Some(page.clone());
+            gpui_kit::base::Root::new(page, window, cx)
+        });
+        let page = mounted.borrow_mut().take().expect("FilesPage mounted");
+        let mut vcx = gpui::VisualTestContext::from_window(win.into(), cx);
+
+        // 200 workspace files (100 owned by `me`, 100 by U0ALICE) + 40 canvas-only files
+        // (240 merged in Starred) + 220 deleted items.
+        let workspace_files: Vec<File> = (0..200usize)
+            .map(|i| {
+                let owner = if i % 2 == 0 { me.as_str() } else { "U0ALICE" };
+                let mut f = file(
+                    &format!("F{i:03}"),
+                    &format!("report-{i:03}.pdf"),
+                    "pdf",
+                    owner,
+                );
+                f.created = Some(2_000_000_000 - i as i64);
+                f
+            })
+            .collect();
+        let extra_canvases: Vec<File> = (200..240usize)
+            .map(|i| {
+                let mut f = file(
+                    &format!("F{i:03}"),
+                    &format!("canvas-{i:03}"),
+                    "quip",
+                    me.as_str(),
+                );
+                f.created = Some(2_000_000_000 - i as i64);
+                f
+            })
+            .collect();
+        let all_fav_ids: Vec<String> = (0..240usize).map(|i| format!("F{i:03}")).collect();
+        let deleted_items: Vec<DeletedFile> = (0..220usize)
+            .map(|i| DeletedFile {
+                id: format!("FDEL{i:03}"),
+                title: format!("Archived Canvas {i:03}"),
+                file_type: "quip".into(),
+                date_delete: 1_700_000_000 + i as i64,
+            })
+            .collect();
+
+        vcx.update(|window, cx| {
+            page.update(cx, |p, cx| {
+                p.land(
+                    &Source::Workspace.filter(),
+                    &Ok(workspace_files.clone()),
+                    cx,
+                );
+                p.land(&Source::Canvases.filter(), &Ok(extra_canvases), cx);
+                p.set_extras(Some(all_fav_ids), None, Some(deleted_items), cx);
+            });
+            let _ = window.draw(cx);
+        });
+
+        // 1. All files (200 rows) virtualizes: top row renders, row 199 does not, total built << 200.
+        assert!(
+            vcx.debug_bounds("files-row-F000").is_some(),
+            "first file row must render initially"
+        );
+        assert!(
+            vcx.debug_bounds("files-row-F199").is_none(),
+            "off-screen row 199 must be virtualized out"
+        );
+        let built_all = (0..200usize)
+            .filter(|i| {
+                vcx.debug_bounds(Box::leak(format!("files-row-F{i:03}").into_boxed_str()))
+                    .is_some()
+            })
+            .count();
+        assert!(
+            built_all > 0 && built_all < 30,
+            "expected far fewer than 200 rows built in All files, got {built_all}"
+        );
+
+        // 2. Scroll down to row 150, then filter via search query -> scroll resets to top.
+        vcx.update(|window, cx| {
+            page.update(cx, |p, cx| {
+                p.scroll_handle.scroll_to_item(150, ScrollStrategy::Top);
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("files-row-F150").is_some(),
+            "scrolled-to row 150 must render"
+        );
+        assert!(
+            vcx.debug_bounds("files-row-F000").is_none(),
+            "row 0 must be virtualized out once scrolled to row 150"
+        );
+
+        vcx.update(|window, cx| {
+            page.update(cx, |p, cx| {
+                p.search.update(cx, |st, cx| st.focus(window, cx));
+            });
+        });
+        vcx.simulate_keystrokes("report-");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("files-row-F000").is_some(),
+            "search query change must reset scroll back to top row"
+        );
+
+        // 3. Scroll down again, then switch to Starred (240 merged rows) -> resets to top and virtualizes.
+        vcx.update(|window, cx| {
+            page.update(cx, |p, cx| {
+                p.scroll_handle.scroll_to_item(150, ScrollStrategy::Top);
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+            page.update(cx, |p, cx| {
+                p.show_section(FilesSection::Starred, window, cx)
+            });
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+            assert_eq!(page.read(cx).shown.len(), 240);
+        });
+        assert!(
+            vcx.debug_bounds("files-row-F000").is_some(),
+            "switching to Starred must reset scroll to top"
+        );
+        assert!(
+            vcx.debug_bounds("files-row-F239").is_none(),
+            "off-screen Starred row 239 must be virtualized out"
+        );
+
+        // 4. Switch to Deleted (220 rows) -> virtualizes and scrolls cleanly, then clear_for_workspace resets to top.
+        vcx.update(|window, cx| {
+            page.update(cx, |p, cx| {
+                p.show_section(FilesSection::Deleted, window, cx)
+            });
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("files-deleted-row-0").is_some(),
+            "first deleted row must render"
+        );
+        assert!(
+            vcx.debug_bounds("files-deleted-row-219").is_none(),
+            "off-screen deleted row 219 must be virtualized out"
+        );
+        let built_del = (0..220usize)
+            .filter(|i| {
+                vcx.debug_bounds(Box::leak(format!("files-deleted-row-{i}").into_boxed_str()))
+                    .is_some()
+            })
+            .count();
+        assert!(
+            built_del > 0 && built_del < 30,
+            "expected far fewer than 220 deleted rows built, got {built_del}"
+        );
+
+        vcx.update(|window, cx| {
+            page.update(cx, |p, cx| {
+                p.scroll_handle.scroll_to_item(150, ScrollStrategy::Top);
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+            page.update(cx, |p, cx| {
+                p.clear_for_workspace(fx_arc.clone(), window, cx);
+                p.land(&Source::Workspace.filter(), &Ok(workspace_files), cx);
+            });
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("files-row-F000").is_some(),
+            "clear_for_workspace must reset scroll to top row"
+        );
+        assert!(
+            vcx.debug_bounds("files-row-F199").is_none(),
+            "off-screen row 199 must remain virtualized after workspace switch"
+        );
     }
 }

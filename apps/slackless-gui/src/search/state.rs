@@ -2,7 +2,10 @@
 
 use std::sync::{Arc, Mutex};
 
-use gpui_kit::gpui::{App, AppContext as _, Context, Entity, EventEmitter};
+use gpui_kit::gpui::{
+    App, AppContext as _, Context, Entity, EventEmitter, ListAlignment, ListState, Point,
+    ScrollStrategy, UniformListScrollHandle, px,
+};
 use slackless_core::SharedStore;
 use slackless_core::api::{
     RemoteFilePage, RemoteMessageHit, RemoteMessagePage, SearchSort as ApiSearchSort,
@@ -18,6 +21,28 @@ use crate::fixtures::Fixtures;
 
 /// Most local hits listed per query.
 pub(super) const RESULT_LIMIT: usize = 50;
+
+/// Overdraw px for `SearchView`'s virtualized GPUI `ListState` tabs.
+pub(super) const LIST_OVERDRAW: f32 = 400.;
+
+/// Snapshot of the last query/filter/tab/workspace state synced into `SearchView`'s virtualized
+/// list handles so mutations from `query.rs` or direct test setups reconcile cleanly before render.
+pub(super) struct ListSyncState {
+    pub workspace: TeamId,
+    pub query: String,
+    pub filters: SearchFilters,
+    pub tab: SearchTab,
+    pub source: SearchSource,
+    pub scope: SearchScope,
+    pub mode: SearchMode,
+    pub sort: SearchSort,
+    pub local_gen: u64,
+    pub local_has_footer: bool,
+    pub remote_messages_loading: bool,
+    pub remote_messages_has_error: bool,
+    pub remote_files_loading: bool,
+    pub remote_files_has_error: bool,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SearchTab {
@@ -164,6 +189,16 @@ pub struct SearchView {
     pub(super) cached_channels: Vec<Conversation>,
     pub(super) cached_people: Vec<User>,
     pub(super) cached_dms: Vec<Conversation>,
+    /// Virtualized GPUI `ListState`s for variable-height result tabs (top-aligned).
+    pub(super) local_messages_list: ListState,
+    pub(super) remote_messages_list: ListState,
+    pub(super) transcripts_list: ListState,
+    pub(super) files_list: ListState,
+    /// Virtualized `UniformListScrollHandle`s for uniform-height fixture tabs.
+    pub(super) channels_scroll: UniformListScrollHandle,
+    pub(super) people_scroll: UniformListScrollHandle,
+    pub(super) dms_scroll: UniformListScrollHandle,
+    pub(super) list_sync: ListSyncState,
 }
 
 impl EventEmitter<SearchEvent> for SearchView {}
@@ -226,7 +261,31 @@ impl SearchView {
                 cached_channels: Vec::new(),
                 cached_people: Vec::new(),
                 cached_dms: Vec::new(),
+                local_messages_list: ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW)),
+                remote_messages_list: ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW)),
+                transcripts_list: ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW)),
+                files_list: ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW)),
+                channels_scroll: UniformListScrollHandle::new(),
+                people_scroll: UniformListScrollHandle::new(),
+                dms_scroll: UniformListScrollHandle::new(),
+                list_sync: ListSyncState {
+                    workspace: TeamId::default(),
+                    query: String::new(),
+                    filters: SearchFilters::default(),
+                    tab: SearchTab::Messages,
+                    source: SearchSource::Local,
+                    scope: SearchScope::CurrentWorkspace,
+                    mode: SearchMode::Keyword,
+                    sort: SearchSort::Relevant,
+                    local_gen: 0,
+                    local_has_footer: false,
+                    remote_messages_loading: false,
+                    remote_messages_has_error: false,
+                    remote_files_loading: false,
+                    remote_files_has_error: false,
+                },
             };
+            view.list_sync.workspace = view.workspace.clone();
             view.rebuild_tab_caches();
             view
         })
@@ -260,10 +319,15 @@ impl SearchView {
         self.scope = scope;
         if scope == SearchScope::AllWorkspaces {
             self.source = SearchSource::Local;
+            self.list_sync.source = SearchSource::Local;
         }
         if self.has_active_query() {
             self.run_local(cx);
         }
+        self.reset_local_lists();
+        self.list_sync.scope = scope;
+        self.list_sync.local_gen = self.local_gen;
+        self.list_sync.local_has_footer = self.has_local_messages_footer();
         cx.notify();
     }
 
@@ -292,6 +356,8 @@ impl SearchView {
             self.local_error = None;
             self.local_loading = false;
             self.clear_remote();
+            self.list_sync.local_gen = self.local_gen;
+            self.list_sync.local_has_footer = self.has_local_messages_footer();
             cx.notify();
         }
     }
@@ -305,6 +371,8 @@ impl SearchView {
         if mode.uses_embeddings() {
             self.source = SearchSource::Local;
             self.sort = SearchSort::Relevant;
+            self.list_sync.source = SearchSource::Local;
+            self.list_sync.sort = SearchSort::Relevant;
             if self.semantic_embedder_override.is_none() {
                 let setup = detect_embedding_model_setup(EmbeddingModel::default());
                 self.semantic_model_missing = !setup.model_ready;
@@ -318,6 +386,10 @@ impl SearchView {
         if self.has_active_query() {
             self.run_local(cx);
         }
+        self.reset_local_lists();
+        self.list_sync.mode = mode;
+        self.list_sync.local_gen = self.local_gen;
+        self.list_sync.local_has_footer = self.has_local_messages_footer();
         cx.notify();
     }
 
@@ -483,6 +555,240 @@ impl SearchView {
         self.remote_auto = auto;
     }
 
+    pub(super) fn has_local_messages_footer(&self) -> bool {
+        !self.local_results.is_empty() && !self.fixtures.sample && self.has_active_query()
+    }
+
+    pub(super) fn local_messages_item_count(&self) -> usize {
+        if self.local_results.is_empty() {
+            0
+        } else {
+            self.local_results.len() + usize::from(self.has_local_messages_footer())
+        }
+    }
+
+    pub(super) fn has_remote_messages_footer(&self) -> bool {
+        !self.remote_messages.is_empty()
+            && (self.remote_messages_error.is_some()
+                || self.remote_messages_page < self.remote_messages_pages)
+    }
+
+    pub(super) fn remote_messages_item_count(&self) -> usize {
+        if self.remote_messages.is_empty() {
+            0
+        } else {
+            self.remote_messages.len() + usize::from(self.has_remote_messages_footer())
+        }
+    }
+
+    pub(super) fn transcripts_item_count(&self) -> usize {
+        self.transcript_results.len()
+    }
+
+    pub(super) fn has_remote_files_footer(&self) -> bool {
+        !self.remote_files.is_empty()
+            && (self.remote_files_error.is_some()
+                || self.remote_files_page < self.remote_files_pages)
+    }
+
+    pub(super) fn remote_files_item_count(&self) -> usize {
+        if self.remote_files.is_empty() {
+            0
+        } else {
+            self.remote_files.len() + usize::from(self.has_remote_files_footer())
+        }
+    }
+
+    fn reset_uniform_scroll(handle: &UniformListScrollHandle) {
+        handle.0.borrow().base_handle.set_offset(Point::default());
+        handle.scroll_to_item(0, ScrollStrategy::Top);
+    }
+
+    pub(super) fn reset_local_lists(&self) {
+        self.local_messages_list
+            .reset(self.local_messages_item_count());
+        self.transcripts_list.reset(self.transcripts_item_count());
+    }
+
+    pub(super) fn reset_all_scrolls(&self) {
+        self.local_messages_list
+            .reset(self.local_messages_item_count());
+        self.remote_messages_list
+            .reset(self.remote_messages_item_count());
+        self.transcripts_list.reset(self.transcripts_item_count());
+        self.files_list.reset(self.remote_files_item_count());
+        Self::reset_uniform_scroll(&self.channels_scroll);
+        Self::reset_uniform_scroll(&self.people_scroll);
+        Self::reset_uniform_scroll(&self.dms_scroll);
+    }
+
+    pub(super) fn reset_tab_scroll(&self, tab: SearchTab) {
+        match tab {
+            SearchTab::Messages => match self.source {
+                SearchSource::Local => {
+                    self.local_messages_list
+                        .reset(self.local_messages_item_count());
+                }
+                SearchSource::Remote => {
+                    self.remote_messages_list
+                        .reset(self.remote_messages_item_count());
+                }
+            },
+            SearchTab::Transcripts => {
+                self.transcripts_list.reset(self.transcripts_item_count());
+            }
+            SearchTab::Files => {
+                self.files_list.reset(self.remote_files_item_count());
+            }
+            SearchTab::Channels => Self::reset_uniform_scroll(&self.channels_scroll),
+            SearchTab::People => Self::reset_uniform_scroll(&self.people_scroll),
+            SearchTab::Dms => Self::reset_uniform_scroll(&self.dms_scroll),
+        }
+    }
+
+    /// Surgical splice helper for paginated `ListState`s (`remote_messages_list`, `files_list`)
+    /// so "Load more" appends new rows (and updates/removes the trailing footer) while preserving
+    /// the user's current scroll position.
+    fn splice_paginated_list(
+        list: &ListState,
+        prev_hits: usize,
+        new_hits: usize,
+        new_has_footer: bool,
+    ) {
+        if new_hits == 0 {
+            list.reset(0);
+            return;
+        }
+        let old_count = list.item_count();
+        let new_count = new_hits + usize::from(new_has_footer);
+        if (old_count == prev_hits || old_count == prev_hits + 1) && new_hits >= prev_hits {
+            let old_has_footer = old_count == prev_hits + 1;
+            let added = new_hits - prev_hits;
+            if added > 0 {
+                match (old_has_footer, new_has_footer) {
+                    (true, true) => {
+                        list.splice(prev_hits..prev_hits, added);
+                        list.remeasure_items(new_hits..new_hits + 1);
+                    }
+                    (true, false) => {
+                        list.splice(prev_hits..old_count, added);
+                    }
+                    (false, true) => {
+                        list.splice(prev_hits..prev_hits, added + 1);
+                    }
+                    (false, false) => {
+                        list.splice(prev_hits..prev_hits, added);
+                    }
+                }
+            } else if old_has_footer != new_has_footer {
+                if new_has_footer {
+                    list.splice(prev_hits..prev_hits, 1);
+                } else {
+                    list.splice(prev_hits..old_count, 0);
+                }
+            } else if new_has_footer {
+                list.remeasure_items(new_hits..new_hits + 1);
+            }
+        } else {
+            list.reset(new_count);
+        }
+    }
+
+    /// Reconcile virtualized `ListState`s and `UniformListScrollHandle`s with any state changes
+    /// made outside `state.rs` setters (e.g. `query.rs::run_with_filters`, async `run_local`
+    /// completion, `request_remote_*`, or direct field mutations in tests).
+    pub(super) fn sync_lists_for_render(&mut self) {
+        let query_or_ws_changed = self.list_sync.workspace != self.workspace
+            || self.list_sync.query != self.query
+            || self.list_sync.filters != self.filters;
+        let tab_or_source_changed =
+            self.list_sync.tab != self.tab || self.list_sync.source != self.source;
+        let local_query_changed = self.list_sync.local_gen != self.local_gen
+            || self.list_sync.scope != self.scope
+            || self.list_sync.mode != self.mode
+            || self.list_sync.sort != self.sort;
+
+        if query_or_ws_changed {
+            self.reset_all_scrolls();
+        } else {
+            if tab_or_source_changed {
+                self.reset_tab_scroll(self.tab);
+            }
+            if local_query_changed {
+                self.reset_local_lists();
+            }
+        }
+
+        let local_count = self.local_messages_item_count();
+        let local_has_footer = self.has_local_messages_footer();
+        if self.local_messages_list.item_count() != local_count
+            || self.list_sync.local_has_footer != local_has_footer
+        {
+            self.local_messages_list.reset(local_count);
+        }
+
+        let transcript_count = self.transcripts_item_count();
+        if self.transcripts_list.item_count() != transcript_count {
+            self.transcripts_list.reset(transcript_count);
+        }
+
+        let remote_msg_loading_or_err_changed = self.list_sync.remote_messages_loading
+            != self.remote_messages_loading
+            || self.list_sync.remote_messages_has_error != self.remote_messages_error.is_some();
+        let remote_msg_count = self.remote_messages_item_count();
+        if self.remote_messages_list.item_count() != remote_msg_count {
+            if remote_msg_loading_or_err_changed {
+                Self::splice_paginated_list(
+                    &self.remote_messages_list,
+                    self.remote_messages.len(),
+                    self.remote_messages.len(),
+                    self.has_remote_messages_footer(),
+                );
+            } else {
+                self.remote_messages_list.reset(remote_msg_count);
+            }
+        } else if remote_msg_loading_or_err_changed && self.has_remote_messages_footer() {
+            let footer_ix = self.remote_messages.len();
+            self.remote_messages_list
+                .remeasure_items(footer_ix..footer_ix + 1);
+        }
+
+        let remote_files_loading_or_err_changed = self.list_sync.remote_files_loading
+            != self.remote_files_loading
+            || self.list_sync.remote_files_has_error != self.remote_files_error.is_some();
+        let remote_files_count = self.remote_files_item_count();
+        if self.files_list.item_count() != remote_files_count {
+            if remote_files_loading_or_err_changed {
+                Self::splice_paginated_list(
+                    &self.files_list,
+                    self.remote_files.len(),
+                    self.remote_files.len(),
+                    self.has_remote_files_footer(),
+                );
+            } else {
+                self.files_list.reset(remote_files_count);
+            }
+        } else if remote_files_loading_or_err_changed && self.has_remote_files_footer() {
+            let footer_ix = self.remote_files.len();
+            self.files_list.remeasure_items(footer_ix..footer_ix + 1);
+        }
+
+        self.list_sync.workspace = self.workspace.clone();
+        self.list_sync.query = self.query.clone();
+        self.list_sync.filters = self.filters.clone();
+        self.list_sync.tab = self.tab;
+        self.list_sync.source = self.source;
+        self.list_sync.scope = self.scope;
+        self.list_sync.mode = self.mode;
+        self.list_sync.sort = self.sort;
+        self.list_sync.local_gen = self.local_gen;
+        self.list_sync.local_has_footer = local_has_footer;
+        self.list_sync.remote_messages_loading = self.remote_messages_loading;
+        self.list_sync.remote_messages_has_error = self.remote_messages_error.is_some();
+        self.list_sync.remote_files_loading = self.remote_files_loading;
+        self.list_sync.remote_files_has_error = self.remote_files_error.is_some();
+    }
+
     pub(super) fn clear_remote(&mut self) {
         self.remote_messages.clear();
         self.remote_messages_total = 0;
@@ -496,6 +802,16 @@ impl SearchView {
         self.remote_files_pages = 0;
         self.remote_files_loading = false;
         self.remote_files_error = None;
+        self.reset_all_scrolls();
+        self.list_sync.workspace = self.workspace.clone();
+        self.list_sync.query = self.query.clone();
+        self.list_sync.filters = self.filters.clone();
+        self.list_sync.tab = self.tab;
+        self.list_sync.source = self.source;
+        self.list_sync.remote_messages_loading = false;
+        self.list_sync.remote_messages_has_error = false;
+        self.list_sync.remote_files_loading = false;
+        self.list_sync.remote_files_has_error = false;
     }
 
     /// Receive a page from `search.modules.messages`.
@@ -513,6 +829,7 @@ impl SearchView {
         if page > 1 && page != self.remote_messages_page + 1 {
             return;
         }
+        let prev_hits = self.remote_messages.len();
         self.remote_messages_loading = false;
         match result {
             Ok(data) => {
@@ -525,11 +842,30 @@ impl SearchView {
                 self.remote_messages_page = data.page;
                 self.remote_messages_pages = data.page_count;
                 self.remote_messages_error = None;
+                if page <= 1 {
+                    self.remote_messages_list
+                        .reset(self.remote_messages_item_count());
+                } else {
+                    Self::splice_paginated_list(
+                        &self.remote_messages_list,
+                        prev_hits,
+                        self.remote_messages.len(),
+                        self.has_remote_messages_footer(),
+                    );
+                }
             }
             Err(err) => {
                 self.remote_messages_error = Some(err);
+                Self::splice_paginated_list(
+                    &self.remote_messages_list,
+                    prev_hits,
+                    self.remote_messages.len(),
+                    self.has_remote_messages_footer(),
+                );
             }
         }
+        self.list_sync.remote_messages_loading = false;
+        self.list_sync.remote_messages_has_error = self.remote_messages_error.is_some();
         cx.notify();
     }
 
@@ -548,6 +884,7 @@ impl SearchView {
         if page > 1 && page != self.remote_files_page + 1 {
             return;
         }
+        let prev_files = self.remote_files.len();
         self.remote_files_loading = false;
         match result {
             Ok(data) => {
@@ -560,11 +897,29 @@ impl SearchView {
                 self.remote_files_page = data.page;
                 self.remote_files_pages = data.page_count;
                 self.remote_files_error = None;
+                if page <= 1 {
+                    self.files_list.reset(self.remote_files_item_count());
+                } else {
+                    Self::splice_paginated_list(
+                        &self.files_list,
+                        prev_files,
+                        self.remote_files.len(),
+                        self.has_remote_files_footer(),
+                    );
+                }
             }
             Err(err) => {
                 self.remote_files_error = Some(err);
+                Self::splice_paginated_list(
+                    &self.files_list,
+                    prev_files,
+                    self.remote_files.len(),
+                    self.has_remote_files_footer(),
+                );
             }
         }
+        self.list_sync.remote_files_loading = false;
+        self.list_sync.remote_files_has_error = self.remote_files_error.is_some();
         cx.notify();
     }
 
@@ -573,6 +928,8 @@ impl SearchView {
             return;
         }
         self.source = source;
+        self.reset_tab_scroll(self.tab);
+        self.list_sync.source = source;
         if source == SearchSource::Remote
             && self.remote_messages.is_empty()
             && !self.remote_messages_loading
@@ -591,6 +948,9 @@ impl SearchView {
         self.sort = sort;
         self.run_local(cx);
         self.clear_remote();
+        self.list_sync.sort = sort;
+        self.list_sync.local_gen = self.local_gen;
+        self.list_sync.local_has_footer = self.has_local_messages_footer();
         if self.tab == SearchTab::Files {
             self.request_remote_files(1, cx);
         } else if self.tab == SearchTab::Messages && self.source == SearchSource::Remote {
@@ -605,6 +965,8 @@ impl SearchView {
             return;
         }
         self.tab = tab;
+        self.reset_tab_scroll(tab);
+        self.list_sync.tab = tab;
         if tab == SearchTab::Files
             && self.remote_files.is_empty()
             && !self.remote_files_loading

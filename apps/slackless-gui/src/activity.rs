@@ -102,8 +102,12 @@ const CUSTOM_VIEW_DIALOG_SUBTITLE: &str =
 /// Placeholder for the "In" ("Specific channel or section") filter search input (matching Slack).
 const IN_PICKER_PLACEHOLDER: &str = "Ex. #project-unicorn";
 
-/// Maximum channels listed in the "In" filter picker popover at once.
-const MAX_IN_PICKER_CHANNELS: usize = 50;
+/// Max height (in px) of the scrollable list inside the "In" filter picker popover.
+const IN_PICKER_MAX_HEIGHT: f32 = 240.;
+
+/// Overdraw (in px) past the "In" picker popover's viewport edges so scrolling stays smooth
+/// while building only O(visible) rows.
+const IN_PICKER_LIST_OVERDRAW: f32 = 100.;
 
 /// Where a live fetch stands; the rows stay visible across refreshes, so the states only
 /// matter before the first page lands.
@@ -1245,6 +1249,12 @@ pub struct ActivityFeed {
     in_picker_query: String,
     /// Precomputed normalized query (trimmed, leading `#` stripped, lowercased) for "In" picker.
     in_picker_needle: String,
+    /// Virtualized list state backing the open "In" channel/section filter picker popover.
+    in_picker_list: ListState,
+    /// Memoized flattened rows currently backing `in_picker_list` while `in_picker_open` is true.
+    in_picker_cache: Option<InPickerCache>,
+    #[cfg(test)]
+    in_picker_row_builds: std::cell::Cell<usize>,
     /// Precomputed `"@<display name>"` label for the `at_user` mention sub-filter.
     self_mention_label: SharedString,
     add_menu_open: bool,
@@ -1384,6 +1394,10 @@ impl ActivityFeed {
                 _in_picker_subscription: None,
                 in_picker_query: String::new(),
                 in_picker_needle: String::new(),
+                in_picker_list: ListState::new(0, ListAlignment::Top, px(IN_PICKER_LIST_OVERDRAW)),
+                in_picker_cache: None,
+                #[cfg(test)]
+                in_picker_row_builds: std::cell::Cell::new(0),
                 self_mention_label: self_mention,
                 add_menu_open: false,
                 select_menu_open: false,
@@ -1922,6 +1936,31 @@ impl ActivityFeed {
         input
     }
 
+    fn reset_in_picker_list(&mut self) {
+        self.in_picker_cache = None;
+        self.in_picker_list.reset(0);
+    }
+
+    fn sync_in_picker_list(&mut self) {
+        let up_to_date = self.in_picker_cache.as_ref().is_some_and(|cache| {
+            cache.needle == self.in_picker_needle
+                && cache.fixtures.shares_data(&self.fixtures)
+                && cache.rows.len() == self.in_picker_list.item_count()
+        });
+        if !up_to_date {
+            let options =
+                matching_in_picker_options(&self.in_picker_needle, &self.sections, &self.fixtures);
+            let (rows, list_height) = build_in_picker_rows(options);
+            self.in_picker_list.reset(rows.len());
+            self.in_picker_cache = Some(InPickerCache {
+                needle: self.in_picker_needle.clone(),
+                fixtures: self.fixtures.clone(),
+                rows,
+                list_height,
+            });
+        }
+    }
+
     /// Open the "In" ("Specific channel or section") filter chip and focus its search input.
     fn open_in_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.filter_popover_open = false;
@@ -1932,6 +1971,7 @@ impl ActivityFeed {
         self.in_picker_open = true;
         self.in_picker_query.clear();
         self.in_picker_needle.clear();
+        self.reset_in_picker_list();
         let input = self.ensure_in_picker_input(window, cx);
         input.update(cx, |state, cx| {
             state.set_value(String::new(), window, cx);
@@ -1955,6 +1995,7 @@ impl ActivityFeed {
         self.in_picker_open = false;
         self.in_picker_query.clear();
         self.in_picker_needle.clear();
+        self.reset_in_picker_list();
         if let Some(input) = self.in_picker_input.clone() {
             input.update(cx, |state, cx| {
                 state.set_value(String::new(), window, cx);
@@ -1973,6 +2014,7 @@ impl ActivityFeed {
         self.in_picker_open = false;
         self.in_picker_query.clear();
         self.in_picker_needle.clear();
+        self.reset_in_picker_list();
         if let Some(input) = self.in_picker_input.clone() {
             input.update(cx, |state, cx| {
                 state.set_value(String::new(), window, cx);
@@ -1996,6 +2038,7 @@ impl ActivityFeed {
         self.in_picker_open = false;
         self.in_picker_query.clear();
         self.in_picker_needle.clear();
+        self.reset_in_picker_list();
         if let Some(input) = self.in_picker_input.clone() {
             input.update(cx, |state, cx| {
                 state.set_value(String::new(), window, cx);
@@ -2610,6 +2653,7 @@ impl ActivityFeed {
         self._in_picker_subscription = None;
         self.in_picker_query.clear();
         self.in_picker_needle.clear();
+        self.reset_in_picker_list();
         self.self_mention_label = self_mention_label(&self.fixtures);
         self.add_menu_open = false;
         self.settings_menu_open = false;
@@ -4867,85 +4911,84 @@ impl ActivityFeed {
         }))
     }
 
-    /// Popover under the "In" chip: search input (`Ex. #project-unicorn`) + matching sidebar
-    /// sections and channels.
-    fn in_picker_popover(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// Render a single virtualized row inside the "In" filter picker popover.
+    fn render_in_picker_row(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        #[cfg(test)]
+        self.in_picker_row_builds
+            .set(self.in_picker_row_builds.get() + 1);
+
+        let Some(row) = self
+            .in_picker_cache
+            .as_ref()
+            .and_then(|cache| cache.rows.get(ix))
+        else {
+            return div().into_any_element();
+        };
         let theme = cx.theme();
-        let (fg, dim, border, popover_bg, hover, input_border) = (
+        let (fg, dim, border, hover) = (
             theme.foreground,
             theme.muted_foreground,
             theme.border,
-            theme.popover,
             theme.accent,
-            theme.input,
         );
-        let m = crate::preferences::control_metrics(cx);
-        let options =
-            matching_in_picker_options(&self.in_picker_needle, &self.sections, &self.fixtures);
-        let current_target = self.filters.specific_target.clone();
-
-        let search_box = self.in_picker_input.as_ref().map(|input| {
-            h_flex()
-                .id("activity-in-picker-search")
-                .debug_selector(|| "activity-in-picker-search".to_owned())
-                .items_center()
-                .gap_1()
-                .pl_2()
-                .pr_1p5()
-                .h(m.height)
-                .rounded_md()
-                .border_1()
-                .border_color(input_border)
-                .child(
-                    Icon::new(IconName::Search)
+        match row {
+            InPickerRow::SectionHeader => div()
+                .w_full()
+                .px_2()
+                .py_0p5()
+                .pb_1()
+                .text_xs()
+                .text_color(dim)
+                .child("Sections")
+                .into_any_element(),
+            InPickerRow::Divider => div()
+                .w_full()
+                .py_1()
+                .child(div().h(px(1.)).bg(border))
+                .into_any_element(),
+            InPickerRow::ChannelHeader => div()
+                .w_full()
+                .px_2()
+                .py_0p5()
+                .pb_1()
+                .text_xs()
+                .text_color(dim)
+                .child("Channels")
+                .into_any_element(),
+            InPickerRow::Section {
+                id,
+                label,
+                is_starred,
+            } => {
+                let selected = matches!(
+                    &self.filters.specific_target,
+                    Some(SpecificTarget::Section { id: cur }) if cur == id
+                );
+                let leading: AnyElement = if *is_starred {
+                    Icon::new(IconName::Star)
                         .flex_none()
                         .size(px(14.))
-                        .text_color(dim),
-                )
-                .child(
-                    div().flex_1().min_w_0().child(
-                        Input::new(input)
-                            .with_size(m.input_size)
-                            .appearance(false)
-                            .bordered(false),
-                    ),
-                )
-        });
-
-        let mut section_rows = Vec::new();
-        let mut channel_rows = Vec::new();
-        for option in options {
-            match option {
-                InPickerOption::Section {
-                    id,
-                    label,
-                    is_starred,
-                } => {
-                    let selected = matches!(
-                        &current_target,
-                        Some(SpecificTarget::Section { id: cur }) if cur == &id
-                    );
-                    let leading: AnyElement = if is_starred {
-                        Icon::new(IconName::Star)
-                            .flex_none()
-                            .size(px(14.))
-                            .text_color(dim)
-                            .into_any_element()
-                    } else if let Some(shortcode) = self.sections.section_emoji(&id)
-                        && emoji::resolve(shortcode, &self.fixtures).is_known()
-                    {
-                        emoji::emoji_element(shortcode, &self.fixtures, px(14.))
-                    } else {
-                        Icon::new(IconName::Folder)
-                            .flex_none()
-                            .size(px(14.))
-                            .text_color(dim)
-                            .into_any_element()
-                    };
-                    let row_id = SharedString::from(format!("activity-in-option-section-{id}"));
-                    let selector = row_id.clone();
-                    let pick_id = id.clone();
-                    section_rows.push(
+                        .text_color(dim)
+                        .into_any_element()
+                } else if let Some(shortcode) = self.sections.section_emoji(id)
+                    && emoji::resolve(shortcode, &self.fixtures).is_known()
+                {
+                    emoji::emoji_element(shortcode, &self.fixtures, px(14.))
+                } else {
+                    Icon::new(IconName::Folder)
+                        .flex_none()
+                        .size(px(14.))
+                        .text_color(dim)
+                        .into_any_element()
+                };
+                let row_id = SharedString::from(format!("activity-in-option-section-{id}"));
+                let selector = row_id.clone();
+                let pick_id = id.clone();
+                let label = label.clone();
+                div()
+                    .w_full()
+                    .pb_0p5()
+                    .child(
                         h_flex()
                             .id(row_id)
                             .debug_selector(move || selector.to_string())
@@ -4985,27 +5028,32 @@ impl ActivityFeed {
                                     cx,
                                 );
                             })),
-                    );
-                }
-                InPickerOption::Channel {
-                    id,
-                    label,
-                    is_private,
-                } => {
-                    let selected = matches!(
-                        &current_target,
-                        Some(SpecificTarget::Channel { id: cur }) if cur == &id
-                    );
-                    let icon = if is_private {
-                        IconName::Lock
-                    } else {
-                        IconName::Hash
-                    };
-                    let row_id =
-                        SharedString::from(format!("activity-in-option-channel-{}", id.as_str()));
-                    let selector = row_id.clone();
-                    let pick_id = id.clone();
-                    channel_rows.push(
+                    )
+                    .into_any_element()
+            }
+            InPickerRow::Channel {
+                id,
+                label,
+                is_private,
+            } => {
+                let selected = matches!(
+                    &self.filters.specific_target,
+                    Some(SpecificTarget::Channel { id: cur }) if cur == id
+                );
+                let icon = if *is_private {
+                    IconName::Lock
+                } else {
+                    IconName::Hash
+                };
+                let row_id =
+                    SharedString::from(format!("activity-in-option-channel-{}", id.as_str()));
+                let selector = row_id.clone();
+                let pick_id = id.clone();
+                let label = label.clone();
+                div()
+                    .w_full()
+                    .pb_0p5()
+                    .child(
                         h_flex()
                             .id(row_id)
                             .debug_selector(move || selector.to_string())
@@ -5047,55 +5095,84 @@ impl ActivityFeed {
                                     cx,
                                 );
                             })),
-                    );
-                }
+                    )
+                    .into_any_element()
             }
         }
+    }
 
-        let mut list = v_flex()
-            .id("activity-in-picker-list")
-            .max_h(px(240.))
-            .overflow_y_scroll()
-            .gap_0p5();
-        if section_rows.is_empty() && channel_rows.is_empty() {
-            list = list.child(
-                div()
-                    .px_2()
-                    .py_2()
-                    .text_xs()
-                    .text_color(dim)
-                    .child("No matching channels or sections"),
-            );
+    /// Popover under the "In" chip: search input (`Ex. #project-unicorn`) + virtualized matching
+    /// sidebar sections and channels.
+    fn in_picker_popover(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let (dim, border, popover_bg, input_border) = (
+            theme.muted_foreground,
+            theme.border,
+            theme.popover,
+            theme.input,
+        );
+        let m = crate::preferences::control_metrics(cx);
+
+        let search_box = self.in_picker_input.as_ref().map(|input| {
+            h_flex()
+                .id("activity-in-picker-search")
+                .debug_selector(|| "activity-in-picker-search".to_owned())
+                .items_center()
+                .gap_1()
+                .pl_2()
+                .pr_1p5()
+                .h(m.height)
+                .rounded_md()
+                .border_1()
+                .border_color(input_border)
+                .child(
+                    Icon::new(IconName::Search)
+                        .flex_none()
+                        .size(px(14.))
+                        .text_color(dim),
+                )
+                .child(
+                    div().flex_1().min_w_0().child(
+                        Input::new(input)
+                            .with_size(m.input_size)
+                            .appearance(false)
+                            .bordered(false),
+                    ),
+                )
+        });
+
+        let (rows_empty, list_height) = self.in_picker_cache.as_ref().map_or((true, 0.), |cache| {
+            (cache.rows.is_empty(), cache.list_height)
+        });
+
+        let list_el: AnyElement = if rows_empty {
+            v_flex()
+                .id("activity-in-picker-list")
+                .max_h(px(IN_PICKER_MAX_HEIGHT))
+                .child(
+                    div()
+                        .px_2()
+                        .py_2()
+                        .text_xs()
+                        .text_color(dim)
+                        .child("No matching channels or sections"),
+                )
+                .into_any_element()
         } else {
-            let has_sections = !section_rows.is_empty();
-            if has_sections {
-                list = list
-                    .child(
-                        div()
-                            .px_2()
-                            .py_0p5()
-                            .text_xs()
-                            .text_color(dim)
-                            .child("Sections"),
+            v_flex()
+                .id("activity-in-picker-list")
+                .w_full()
+                .h(px(list_height))
+                .max_h(px(IN_PICKER_MAX_HEIGHT))
+                .child(
+                    list(
+                        self.in_picker_list.clone(),
+                        cx.processor(|this, ix, _window, cx| this.render_in_picker_row(ix, cx)),
                     )
-                    .children(section_rows);
-            }
-            if !channel_rows.is_empty() {
-                if has_sections {
-                    list = list.child(div().my_0p5().h(px(1.)).bg(border));
-                }
-                list = list
-                    .child(
-                        div()
-                            .px_2()
-                            .py_0p5()
-                            .text_xs()
-                            .text_color(dim)
-                            .child("Channels"),
-                    )
-                    .children(channel_rows);
-            }
-        }
+                    .size_full(),
+                )
+                .into_any_element()
+        };
 
         v_flex()
             .id("activity-in-picker-popover")
@@ -5112,7 +5189,7 @@ impl ActivityFeed {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .children(search_box)
-            .child(list)
+            .child(list_el)
     }
 
     /// Inline toolbar search filter field: reuses `ui::forms::single_line_search_box` (leading
@@ -5940,6 +6017,11 @@ impl Render for ActivityFeed {
         // show_activity always flushes first; the render branch is a fallback.
         if self.fixtures_dirty {
             self.apply_fixtures_refresh(cx);
+        }
+        if self.in_picker_open {
+            self.sync_in_picker_list();
+        } else if self.in_picker_cache.is_some() {
+            self.reset_in_picker_list();
         }
         // Mirror `MessageList::request_older_near_top`: every scroll triggers render, so an O(1)
         // check loads the next page once as the list nears its end, or auto-fills a sparse
@@ -7054,6 +7136,95 @@ impl InPickerOption {
     }
 }
 
+/// Flattened row descriptors rendered by the virtualized "In" filter picker `ListState`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum InPickerRow {
+    SectionHeader,
+    Section {
+        id: String,
+        label: String,
+        is_starred: bool,
+    },
+    Divider,
+    ChannelHeader,
+    Channel {
+        id: ChannelId,
+        label: String,
+        is_private: bool,
+    },
+}
+
+impl InPickerRow {
+    fn estimated_height(&self) -> f32 {
+        match self {
+            Self::SectionHeader | Self::ChannelHeader => 24.,
+            Self::Divider => 8.,
+            Self::Section { .. } | Self::Channel { .. } => 36.,
+        }
+    }
+}
+
+/// Memoized virtualized rows for the open "In" filter picker popover.
+struct InPickerCache {
+    needle: String,
+    fixtures: Arc<Fixtures>,
+    rows: Vec<InPickerRow>,
+    list_height: f32,
+}
+
+fn build_in_picker_rows(options: Vec<InPickerOption>) -> (Vec<InPickerRow>, f32) {
+    let mut sections = Vec::new();
+    let mut channels = Vec::new();
+    for option in options {
+        match option {
+            InPickerOption::Section {
+                id,
+                label,
+                is_starred,
+            } => sections.push(InPickerRow::Section {
+                id,
+                label,
+                is_starred,
+            }),
+            InPickerOption::Channel {
+                id,
+                label,
+                is_private,
+            } => channels.push(InPickerRow::Channel {
+                id,
+                label,
+                is_private,
+            }),
+        }
+    }
+    let has_sections = !sections.is_empty();
+    let has_channels = !channels.is_empty();
+    let mut rows = Vec::with_capacity(
+        sections.len()
+            + channels.len()
+            + usize::from(has_sections)
+            + usize::from(has_channels)
+            + usize::from(has_sections && has_channels),
+    );
+    if has_sections {
+        rows.push(InPickerRow::SectionHeader);
+        rows.extend(sections);
+    }
+    if has_channels {
+        if has_sections {
+            rows.push(InPickerRow::Divider);
+        }
+        rows.push(InPickerRow::ChannelHeader);
+        rows.extend(channels);
+    }
+    let estimated_height = rows
+        .iter()
+        .map(InPickerRow::estimated_height)
+        .sum::<f32>()
+        .min(IN_PICKER_MAX_HEIGHT);
+    (rows, estimated_height)
+}
+
 /// Normalize the "In" picker search query: trim whitespace, strip any leading `#`, and lowercase.
 fn normalize_in_picker_query(raw: &str) -> String {
     raw.trim().trim_start_matches('#').to_lowercase()
@@ -7075,7 +7246,6 @@ fn matching_in_picker_options(
             });
         }
     }
-    let mut channel_count = 0usize;
     for ch in &fixtures.channels {
         if ch.is_archived {
             continue;
@@ -7095,10 +7265,6 @@ fn matching_in_picker_options(
                 label,
                 is_private: ch.kind() == ConversationKind::PrivateChannel,
             });
-            channel_count += 1;
-            if channel_count >= MAX_IN_PICKER_CHANNELS {
-                break;
-            }
         }
     }
     out
@@ -14998,5 +15164,155 @@ mod tests {
         });
 
         assert_eq!(*opens.borrow(), vec![ch]);
+    }
+
+    #[gpui::test]
+    fn in_picker_popover_virtualizes_250_plus_channels_and_applies_filter(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let mut fx = crate::fixtures::load();
+        fx.sample = false;
+        fx.channels.clear();
+        fx.sections.clear();
+        let target_channel = ChannelId::from("C_PICK_259");
+        for i in 0..260 {
+            fx.channels.push(slackless_core::types::Conversation {
+                id: ChannelId::from(format!("C_PICK_{i:03}")),
+                name: Some(format!("channel-{i:03}")),
+                is_channel: true,
+                is_private: i % 5 == 0,
+                ..Default::default()
+            });
+        }
+        fx.sections.push(ChannelSection {
+            id: "L_PICK_SEC".into(),
+            name: "Core".into(),
+            kind: SectionKind::Standard,
+            emoji: String::new(),
+            next_id: None,
+            channel_ids: vec![ChannelId::from("C_PICK_000")],
+        });
+        let fx = Arc::new(fx);
+
+        let refresh_count = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let refresh_sub = refresh_count.clone();
+        let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = mounted.clone();
+        let win = cx.open_window(
+            gpui::size(gpui::px(760.), gpui::px(720.)),
+            move |window, cx| {
+                let entity = ActivityFeed::new(fx.clone(), cx);
+                cx.subscribe(&entity, move |_, _, event: &ActivityEvent, _| {
+                    if matches!(event, ActivityEvent::Refresh) {
+                        refresh_sub.set(refresh_sub.get() + 1);
+                    }
+                })
+                .detach();
+                *slot.borrow_mut() = Some(entity.clone());
+                gpui_kit::component::Root::new(entity, window, cx)
+            },
+        );
+        let feed = mounted.borrow_mut().take().expect("mounted ActivityFeed");
+        let mut vcx = gpui::VisualTestContext::from_window(win.into(), cx);
+
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        // Open "Filter by" -> "Specific channel or section" to open the "In" picker popover.
+        for selector in ["activity-filter-btn", "activity-filter-specific-row"] {
+            let pt = vcx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("expected debug_bounds for {selector}"))
+                .center();
+            vcx.simulate_click(pt, gpui::Modifiers::default());
+            vcx.run_until_parked();
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        }
+
+        // 1. All 260 channels + section + headers + divider are backed by `in_picker_list`,
+        //    yet only visible rows + overdraw are built per frame.
+        vcx.update(|window, cx| {
+            feed.read(cx).in_picker_row_builds.set(0);
+            feed.update(cx, |_, cx| cx.notify());
+            let _ = window.draw(cx);
+            let f = feed.read(cx);
+            assert!(f.in_picker_open);
+            assert_eq!(
+                f.in_picker_list.item_count(),
+                264,
+                "virtualized In picker must include all 260 channels plus section, headers, and divider"
+            );
+            let builds = f.in_picker_row_builds.get();
+            assert!(
+                builds > 0 && builds < 30,
+                "In picker with 260 channels must build only visible rows + overdraw; built {builds}"
+            );
+        });
+        assert!(
+            vcx.debug_bounds("activity-in-option-channel-C_PICK_000")
+                .is_some(),
+            "leading channel row must render at top of virtualized In picker"
+        );
+        assert!(
+            vcx.debug_bounds("activity-in-option-channel-C_PICK_259")
+                .is_none(),
+            "offscreen channel 259 must not be built while scrolled at top"
+        );
+
+        // 2. Scroll the virtualized picker to the bottom and click channel 259 -> applies filter.
+        vcx.update(|window, cx| {
+            feed.update(cx, |f, cx| {
+                f.in_picker_list.scroll_to_end();
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+            feed.read(cx).in_picker_row_builds.set(0);
+            feed.update(cx, |_, cx| cx.notify());
+            let _ = window.draw(cx);
+            let builds = feed.read(cx).in_picker_row_builds.get();
+            assert!(
+                builds > 0 && builds < 30,
+                "scrolled In picker must remain O(visible); built {builds}"
+            );
+        });
+        assert!(
+            vcx.debug_bounds("activity-in-option-channel-C_PICK_000")
+                .is_none(),
+            "leading channel row must virtualize out once scrolled to bottom"
+        );
+        let pick_pt = vcx
+            .debug_bounds("activity-in-option-channel-C_PICK_259")
+            .expect("channel 259 must render after scrolling to bottom")
+            .center();
+        vcx.simulate_click(pick_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let f = feed.read(cx);
+            assert!(!f.in_picker_open);
+            assert!(f.in_picker_cache.is_none());
+            assert_eq!(f.in_picker_list.item_count(), 0);
+            assert_eq!(
+                f.filters.specific_target,
+                Some(SpecificTarget::Channel {
+                    id: target_channel.clone()
+                })
+            );
+            assert_eq!(f.feed_filter().channel_ids, vec![target_channel.clone()]);
+        });
+        assert_eq!(
+            refresh_count.get(),
+            1,
+            "selecting a channel from the virtualized In picker must emit Refresh"
+        );
     }
 }

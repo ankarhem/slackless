@@ -17,8 +17,9 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     App, AppContext as _, Div, Entity, FocusHandle, Focusable as _, FontWeight, Global, Hsla,
-    InteractiveElement as _, IntoElement as _, ParentElement as _, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    InteractiveElement as _, IntoElement as _, ListAlignment, ListOffset, ListState,
+    ParentElement as _, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
+    Window, div, px,
 };
 use slackless_core::api::{
     ListAccessLevel, ListCellInput, ListCellInputValue, ListMeta, SlackListCellValue,
@@ -115,6 +116,183 @@ impl PendingCellEdit {
     }
 }
 
+/// Overdraw in pixels for virtualized Table rows in `render_live_list`.
+const LIST_TABLE_OVERDRAW: f32 = 240.;
+/// Initial per-row height hint for Table `ListState` so scrollbar and scroll-reveal work before
+/// off-screen rows are measured.
+const LIST_TABLE_ROW_HEIGHT_HINT: f32 = 38.;
+/// Overdraw in pixels for virtualized Board lane cards in `render_live_list`.
+const LIST_BOARD_LANE_OVERDRAW: f32 = 240.;
+/// Initial per-card height hint for Board lane `ListState`.
+const LIST_BOARD_CARD_HEIGHT_HINT: f32 = 96.;
+
+#[derive(Default, PartialEq, Eq)]
+struct ListSyncMeta {
+    row_ids: Vec<String>,
+    query: String,
+    sort: Option<(usize, bool)>,
+    show_archived: bool,
+}
+
+/// Shared virtualized GPUI `ListState` + sync metadata cloned by `Rc` across renders and handlers.
+#[derive(Clone)]
+struct VirtualListCache {
+    list_state: ListState,
+    sync: Rc<std::cell::RefCell<ListSyncMeta>>,
+    height_hint: f32,
+}
+
+impl VirtualListCache {
+    fn new(overdraw: f32, height_hint: f32) -> Self {
+        Self {
+            list_state: ListState::new(0, ListAlignment::Top, px(overdraw)),
+            sync: Rc::new(std::cell::RefCell::new(ListSyncMeta::default())),
+            height_hint,
+        }
+    }
+
+    fn sync(
+        &self,
+        new_ids: &[String],
+        query: &str,
+        sort: Option<(usize, bool)>,
+        show_archived: bool,
+    ) {
+        let mut meta = self.sync.borrow_mut();
+        let force_reset =
+            meta.query != query || meta.sort != sort || meta.show_archived != show_archived;
+        if !force_reset && meta.row_ids == new_ids && self.list_state.item_count() == new_ids.len()
+        {
+            return;
+        }
+        sync_list_state(
+            &self.list_state,
+            &meta.row_ids,
+            new_ids,
+            force_reset,
+            self.height_hint,
+        );
+        meta.row_ids.clear();
+        meta.row_ids.extend_from_slice(new_ids);
+        if meta.query != query {
+            meta.query.clear();
+            meta.query.push_str(query);
+        }
+        meta.sort = sort;
+        meta.show_archived = show_archived;
+    }
+
+    fn index_of(&self, row_id: &str) -> Option<usize> {
+        self.sync
+            .borrow()
+            .row_ids
+            .iter()
+            .position(|id| id == row_id)
+    }
+}
+
+/// Per-lane virtualized GPUI `ListState` cache for Board layout (shared by `Rc` across renders).
+#[derive(Clone, Default)]
+struct BoardLaneCache {
+    lanes: Rc<std::cell::RefCell<HashMap<String, VirtualListCache>>>,
+}
+
+impl BoardLaneCache {
+    fn sync_lane(
+        &self,
+        lane_key: &str,
+        row_ids: &[String],
+        query: &str,
+        sort: Option<(usize, bool)>,
+        show_archived: bool,
+    ) -> ListState {
+        let mut lanes = self.lanes.borrow_mut();
+        let entry = lanes.entry(lane_key.to_owned()).or_insert_with(|| {
+            VirtualListCache::new(LIST_BOARD_LANE_OVERDRAW, LIST_BOARD_CARD_HEIGHT_HINT)
+        });
+        entry.sync(row_ids, query, sort, show_archived);
+        entry.list_state.clone()
+    }
+
+    fn retain_lanes(&self, active_keys: &HashSet<String>) {
+        self.lanes
+            .borrow_mut()
+            .retain(|k, _| active_keys.contains(k));
+    }
+
+    fn reveal(&self, lane_key: &str, card_ix: usize) {
+        if let Some(entry) = self.lanes.borrow().get(lane_key) {
+            reveal_list_item(&entry.list_state, card_ix);
+        }
+    }
+}
+
+/// Synchronize a GPUI [`ListState`] against an updated visible row sequence without resetting
+/// scroll position on unchanged renders or small row insertions/removals.
+fn sync_list_state(
+    list_state: &ListState,
+    old_ids: &[String],
+    new_ids: &[String],
+    force_reset: bool,
+    height_hint: f32,
+) {
+    if force_reset || old_ids.is_empty() || list_state.item_count() != old_ids.len() {
+        list_state.reset_with_uniform_height(new_ids.len(), px(height_hint));
+        return;
+    }
+    if old_ids == new_ids {
+        return;
+    }
+    let prefix = old_ids
+        .iter()
+        .zip(new_ids.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let old_tail = &old_ids[prefix..];
+    let new_tail = &new_ids[prefix..];
+    let suffix = old_tail
+        .iter()
+        .rev()
+        .zip(new_tail.iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let old_end = old_ids.len() - suffix;
+    let new_mid = new_ids.len() - prefix - suffix;
+    list_state.splice(prefix..old_end, new_mid);
+}
+
+/// Scroll `list_state` minimally so item `ix` is visible inside the viewport.
+///
+/// Uses `scroll_to_reveal_item` when `ix` is at/above the scroll top or already measured (visible
+/// or inside trailing overdraw), skips scrolling if `ix` is already completely inside the
+/// viewport, and falls back to `scroll_to` when jumping past unmeasured items beyond overdraw.
+fn reveal_list_item(list_state: &ListState, ix: usize) {
+    let count = list_state.item_count();
+    if ix >= count {
+        return;
+    }
+    let scroll_top = list_state.logical_scroll_top();
+    if ix <= scroll_top.item_ix {
+        list_state.scroll_to_reveal_item(ix);
+        return;
+    }
+    if let Some(item_bounds) = list_state.bounds_for_item(ix) {
+        let vp = list_state.viewport_bounds();
+        if vp.size.height > px(0.)
+            && item_bounds.top() >= vp.top()
+            && item_bounds.bottom() <= vp.bottom()
+        {
+            return;
+        }
+        list_state.scroll_to_reveal_item(ix);
+    } else {
+        list_state.scroll_to(ListOffset {
+            item_ix: ix,
+            offset_in_item: px(0.),
+        });
+    }
+}
+
 #[derive(Clone)]
 struct ListPanelState {
     layout: ListLayout,
@@ -124,6 +302,10 @@ struct ListPanelState {
     focused_row_id: Option<String>,
     /// Persistent root focus handle for keyboard navigation in `render_live_list`.
     focus_handle: Option<FocusHandle>,
+    /// Virtualized GPUI `ListState` + sync metadata for Table layout rows.
+    table_list: VirtualListCache,
+    /// Per-lane virtualized GPUI `ListState` cache for Board layout cards.
+    board_lanes: BoardLaneCache,
     adding: bool,
     new_item_input: Option<Entity<InputState>>,
     /// Currently edited cell in the item detail drawer (with optional inline validation error).
@@ -175,6 +357,8 @@ impl Default for ListPanelState {
             selected_record_id: None,
             focused_row_id: None,
             focus_handle: None,
+            table_list: VirtualListCache::new(LIST_TABLE_OVERDRAW, LIST_TABLE_ROW_HEIGHT_HINT),
+            board_lanes: BoardLaneCache::default(),
             adding: false,
             new_item_input: None,
             editing_cell: None,
@@ -335,6 +519,9 @@ pub fn select_list_record(list_id: &str, record_id: &str, data: &SlackListData, 
             .or_default();
         entry.selected_record_id = Some(record_id.to_owned());
         entry.focused_row_id = Some(record_id.to_owned());
+        if let Some(ix) = entry.table_list.index_of(record_id) {
+            reveal_list_item(&entry.table_list.list_state, ix);
+        }
     }
 }
 
@@ -600,11 +787,18 @@ fn record_comments(list_id: &str, record_id: &str, cx: &App) -> Vec<(String, Str
         .unwrap_or_default()
 }
 
-fn panel_state(key: &str, cx: &App) -> ListPanelState {
-    cx.try_global::<ListUiStore>()
+fn panel_state_with_stored(key: &str, cx: &App) -> (ListPanelState, bool) {
+    match cx
+        .try_global::<ListUiStore>()
         .and_then(|store| store.panels.get(key))
-        .cloned()
-        .unwrap_or_default()
+    {
+        Some(existing) => (existing.clone(), true),
+        None => (ListPanelState::default(), false),
+    }
+}
+
+fn panel_state(key: &str, cx: &App) -> ListPanelState {
+    panel_state_with_stored(key, cx).0
 }
 
 fn mutate_panel(key: &str, f: impl FnOnce(&mut ListPanelState), window: &mut Window, cx: &mut App) {

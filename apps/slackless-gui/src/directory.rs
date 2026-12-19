@@ -20,9 +20,10 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    App, AppContext as _, Context, Entity, EventEmitter, FontWeight, Global,
-    InteractiveElement as _, IntoElement, ParentElement as _, Point, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
+    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FontWeight, Global,
+    InteractiveElement as _, IntoElement, ListAlignment, ListState, ParentElement as _, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, list,
+    px,
 };
 use slackless_core::types::{ChannelId, Conversation, TeamId, UserId, Usergroup, UsergroupId};
 
@@ -33,6 +34,10 @@ use crate::fixtures::Fixtures;
 
 /// Rows revealed per page in each Directory tab.
 const PAGE_SIZE: usize = 50;
+
+/// Overdraw past the virtualized directory list's viewport edges (in px) so scrolling and
+/// variable-height expanded user groups measure smoothly without clipping.
+const LIST_OVERDRAW: f32 = 200.;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DirectoryTab {
@@ -309,9 +314,18 @@ pub struct DirectoryView {
     show_disabled_groups: bool,
     /// Maximum rows currently shown in the active tab; increments by [`PAGE_SIZE`] on "Show more".
     visible_limit: usize,
-    list_scroll: ScrollHandle,
+    /// Virtualized GPUI `ListState` backing the active tab's rows (plus optional "Show more" footer).
+    list_state: ListState,
+    /// Number of data rows currently synchronized into `list_state`.
+    synced_shown: usize,
+    /// Whether `list_state` currently includes the trailing "Show more" footer item.
+    synced_has_more: bool,
+    /// Deferred full reset for `list_state` after tab/filter/workspace changes.
+    list_needs_reset: bool,
     /// The active tab's matches (see [`DirectoryMemo`]).
     memo: Option<DirectoryMemo>,
+    #[cfg(test)]
+    rendered_row_builds: std::cell::Cell<usize>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -345,8 +359,13 @@ impl DirectoryView {
                 expanded_group: None,
                 show_disabled_groups: false,
                 visible_limit: PAGE_SIZE,
-                list_scroll: ScrollHandle::new(),
+                list_state: ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW)),
+                synced_shown: 0,
+                synced_has_more: false,
+                list_needs_reset: true,
                 memo: None,
+                #[cfg(test)]
+                rendered_row_builds: std::cell::Cell::new(0),
                 _subscriptions: subscriptions,
             }
         })
@@ -354,7 +373,10 @@ impl DirectoryView {
 
     fn reset_paging(&mut self) {
         self.visible_limit = PAGE_SIZE;
-        self.list_scroll.set_offset(Point::default());
+        self.synced_shown = 0;
+        self.synced_has_more = false;
+        self.list_needs_reset = true;
+        self.list_state.reset(0);
     }
 
     /// Clear workspace-scoped filter text, expanded user group, disabled-group toggle, optimistic
@@ -396,7 +418,8 @@ impl DirectoryView {
     }
 
     /// The active tab's matches for the current query, recomputed only when an input changed.
-    fn refresh_memo(&mut self, cx: &Context<Self>) {
+    /// Returns `true` when the memoized list was recomputed.
+    fn refresh_memo(&mut self, cx: &Context<Self>) -> bool {
         let needle = self.needle(cx);
         let ws_id = self
             .fixtures
@@ -452,6 +475,79 @@ impl DirectoryView {
                 disabled_count,
             });
         }
+        !up_to_date
+    }
+
+    fn sync_list_state(&mut self, memo_changed: bool, shown: usize, has_more: bool) {
+        let new_total = shown + usize::from(has_more);
+        let old_total = self.list_state.item_count();
+        let old_shown = self.synced_shown;
+        if self.list_needs_reset {
+            self.list_state.reset(new_total);
+            self.list_needs_reset = false;
+        } else if memo_changed {
+            // Same-workspace snapshot/override update or "Show disabled" toggle:
+            // keep scroll position, adjust tail length, and remeasure surviving rows.
+            let common = old_total.min(new_total);
+            if new_total != old_total {
+                self.list_state
+                    .splice(common..old_total, new_total - common);
+            }
+            if common > 0 {
+                self.list_state.remeasure_items(0..common);
+            }
+        } else if shown != old_shown || has_more != self.synced_has_more {
+            // Only `visible_limit` changed (e.g. clicking "Show more"):
+            // rows before `stable` are unchanged; splice only the tail.
+            let stable = old_shown.min(shown).min(old_total);
+            self.list_state
+                .splice(stable..old_total, new_total - stable);
+        }
+        self.synced_shown = shown;
+        self.synced_has_more = has_more;
+    }
+
+    fn render_list_row(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        #[cfg(test)]
+        self.rendered_row_builds
+            .set(self.rendered_row_builds.get() + 1);
+
+        let Some(memo) = self.memo.as_ref() else {
+            return div().into_any_element();
+        };
+        let count = match &memo.list {
+            TabList::People(people) => people.len(),
+            TabList::Channels(channels) => channels.len(),
+            TabList::UserGroups(groups) => groups.len(),
+        };
+        let shown = count.min(self.visible_limit);
+        if ix == shown && count > shown {
+            return h_flex()
+                .w_full()
+                .justify_center()
+                .py_3()
+                .child(
+                    Button::new("directory-show-more")
+                        .debug_selector(|| "directory-show-more".to_owned())
+                        .outline()
+                        .with_size(Size::Small)
+                        .label("Show more")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.visible_limit = this.visible_limit.saturating_add(PAGE_SIZE);
+                            cx.notify();
+                        })),
+                )
+                .into_any_element();
+        }
+        if ix >= shown {
+            return div().into_any_element();
+        }
+        let row = match &memo.list {
+            TabList::People(people) => person_row(self, ix, &people[ix], cx),
+            TabList::Channels(channels) => channel_row(ix, &channels[ix], &self.joined, cx),
+            TabList::UserGroups(groups) => usergroup_row(self, ix, &groups[ix], cx),
+        };
+        v_flex().w_full().child(row).into_any_element()
     }
 
     /// The snapshot the rows read.
@@ -481,10 +577,26 @@ impl DirectoryView {
     }
 
     pub(super) fn toggle_group(&mut self, id: String, cx: &mut Context<Self>) {
-        if self.expanded_group.as_deref() == Some(id.as_str()) {
-            self.expanded_group = None;
+        let prev = self.expanded_group.take();
+        let next = if prev.as_deref() == Some(id.as_str()) {
+            None
         } else {
-            self.expanded_group = Some(id);
+            Some(id)
+        };
+        self.expanded_group = next.clone();
+        if let Some(memo) = self.memo.as_ref()
+            && let TabList::UserGroups(groups) = &memo.list
+        {
+            let limit = self.synced_shown.min(self.list_state.item_count());
+            for target in prev.as_deref().into_iter().chain(next.as_deref()) {
+                if let Some(ix) = groups
+                    .iter()
+                    .take(limit)
+                    .position(|g| g.id.as_str() == target)
+                {
+                    self.list_state.remeasure_items(ix..ix + 1);
+                }
+            }
         }
         cx.notify();
     }
@@ -530,48 +642,27 @@ impl Render for DirectoryView {
             theme.secondary,
             theme.secondary_hover,
         );
-        self.refresh_memo(cx);
-        let (tab, joined) = (self.tab, &self.joined);
-        let DirectoryMemo {
-            list,
-            needle,
-            disabled_count,
-            show_disabled,
-            ..
-        } = self
-            .memo
-            .as_ref()
-            .expect("refresh_memo computed the matches");
-        let needle_empty = needle.is_empty();
-        let show_disabled = *show_disabled;
-        let disabled_count = *disabled_count;
-        let count = match list {
-            TabList::People(people) => people.len(),
-            TabList::Channels(channels) => channels.len(),
-            TabList::UserGroups(groups) => groups.len(),
-        };
+        let memo_changed = self.refresh_memo(cx);
+        let tab = self.tab;
+        let (count, needle_empty, show_disabled, disabled_count) =
+            if let Some(memo) = self.memo.as_ref() {
+                let count = match &memo.list {
+                    TabList::People(people) => people.len(),
+                    TabList::Channels(channels) => channels.len(),
+                    TabList::UserGroups(groups) => groups.len(),
+                };
+                (
+                    count,
+                    memo.needle.is_empty(),
+                    memo.show_disabled,
+                    memo.disabled_count,
+                )
+            } else {
+                (0, true, self.show_disabled_groups, 0)
+            };
         let shown = count.min(self.visible_limit);
         let has_more = count > shown;
-        let rows: Vec<_> = match list {
-            TabList::People(people) => people
-                .iter()
-                .take(shown)
-                .enumerate()
-                .map(|(ix, user)| person_row(self, ix, user, cx))
-                .collect(),
-            TabList::Channels(channels) => channels
-                .iter()
-                .take(shown)
-                .enumerate()
-                .map(|(ix, channel)| channel_row(ix, channel, joined, cx))
-                .collect(),
-            TabList::UserGroups(groups) => groups
-                .iter()
-                .take(shown)
-                .enumerate()
-                .map(|(ix, group)| usergroup_row(self, ix, group, cx))
-                .collect(),
-        };
+        self.sync_list_state(memo_changed, shown, has_more);
         let tab_row = [
             (DirectoryTab::People, "People", "directory-tab-People"),
             (DirectoryTab::Channels, "Channels", "directory-tab-Channels"),
@@ -727,41 +818,38 @@ impl Render for DirectoryView {
                         },
                     ),
             )
-            .child(
-                v_flex()
+            .child(if count == 0 {
+                div()
                     .id("directory-list")
-                    .track_scroll(&self.list_scroll)
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .children(rows)
-                    .when(has_more, |list| {
-                        list.child(
-                            h_flex().justify_center().py_3().child(
-                                Button::new("directory-show-more")
-                                    .debug_selector(|| "directory-show-more".to_owned())
-                                    .outline()
-                                    .with_size(Size::Small)
-                                    .label("Show more")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.visible_limit =
-                                            this.visible_limit.saturating_add(PAGE_SIZE);
-                                        cx.notify();
-                                    })),
-                            ),
+                    .child(
+                        div()
+                            .debug_selector(|| "directory-empty-state".to_owned())
+                            .p_6()
+                            .text_sm()
+                            .text_color(muted)
+                            .child(empty_state_label(tab, needle_empty)),
+                    )
+                    .into_any_element()
+            } else {
+                v_flex()
+                    .id("directory-list")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .on_scroll(|_, _, _| crate::perf::record_scroll_activity())
+                    .child(
+                        list(
+                            self.list_state.clone(),
+                            cx.processor(|this, ix, _window, cx| this.render_list_row(ix, cx)),
                         )
-                    })
-                    .when(count == 0, |list| {
-                        list.child(
-                            div()
-                                .debug_selector(|| "directory-empty-state".to_owned())
-                                .p_6()
-                                .text_sm()
-                                .text_color(muted)
-                                .child(empty_state_label(tab, needle_empty)),
-                        )
-                    }),
-            )
+                        .flex_1()
+                        .min_h_0()
+                        .w_full(),
+                    )
+                    .into_any_element()
+            })
     }
 }
 
@@ -1224,6 +1312,25 @@ mod tests {
             let v = view.read(cx);
             assert_eq!(v.visible_limit, PAGE_SIZE);
             assert_eq!(v.summary_label(65, 0, false), "Showing 50 of 65");
+            assert_eq!(v.list_state.item_count(), PAGE_SIZE + 1);
+        });
+        assert!(
+            vcx.debug_bounds("directory-person-0").is_some(),
+            "first person row must render at top"
+        );
+        assert!(
+            vcx.debug_bounds("directory-person-50").is_none(),
+            "51st person row must not render before clicking Show more"
+        );
+
+        // Scroll to the bottom so row 49 and "Show more" sit inside the viewport, then click it.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.list_state.scroll_to_end();
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
         });
         assert!(
             vcx.debug_bounds("directory-person-49").is_some(),
@@ -1233,20 +1340,6 @@ mod tests {
             vcx.debug_bounds("directory-person-50").is_none(),
             "51st person row must not render before clicking Show more"
         );
-        assert!(
-            vcx.debug_bounds("directory-show-more").is_some(),
-            "Show more button must render when results exceed visible_limit"
-        );
-
-        // Scroll to the bottom so "Show more" sits inside the viewport, then click it.
-        vcx.update(|window, cx| {
-            view.update(cx, |v, cx| {
-                v.list_scroll.scroll_to_bottom();
-                cx.notify();
-            });
-            let _ = window.draw(cx);
-            let _ = window.draw(cx);
-        });
         let show_more_pt = vcx
             .debug_bounds("directory-show-more")
             .expect("Show more button bounds after scroll")
@@ -1258,18 +1351,27 @@ mod tests {
             let v = view.read(cx);
             assert_eq!(v.visible_limit, PAGE_SIZE * 2);
             assert_eq!(v.summary_label(65, 0, false), "65 results");
+            assert_eq!(v.list_state.item_count(), 65);
         });
         assert!(
             vcx.debug_bounds("directory-person-50").is_some(),
             "clicking Show more must expand past row 50"
         );
         assert!(
-            vcx.debug_bounds("directory-person-64").is_some(),
-            "clicking Show more must reveal all 65 active users"
-        );
-        assert!(
             vcx.debug_bounds("directory-show-more").is_none(),
             "Show more button must hide once all results are visible"
+        );
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.list_state.scroll_to_end();
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("directory-person-64").is_some(),
+            "clicking Show more must reveal all 65 active users"
         );
 
         // Switching tabs resets visible_limit back to PAGE_SIZE.
@@ -1355,6 +1457,13 @@ mod tests {
                 PAGE_SIZE * 2,
                 "same-workspace snapshot reload must preserve expanded visible_limit"
             );
+            assert_eq!(v.list_state.item_count(), 66);
+            view.update(cx, |v, cx| {
+                v.list_state.scroll_to_end();
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
         });
         assert!(
             vcx.debug_bounds("directory-person-65").is_some(),
@@ -1577,7 +1686,11 @@ mod tests {
             let _ = window.draw(cx);
             view.update(cx, |v, cx| {
                 v.visible_limit = PAGE_SIZE * 2;
-                v.list_scroll.scroll_to_bottom();
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+            view.update(cx, |v, cx| {
+                v.list_state.scroll_to_end();
                 cx.notify();
             });
             let _ = window.draw(cx);
@@ -1589,6 +1702,7 @@ mod tests {
             assert!(v.joined.contains(&ChannelId::from("C_LEAK")));
             assert!(v.memo.is_some());
             assert_eq!(v.visible_limit, PAGE_SIZE * 2);
+            assert!(v.list_state.logical_scroll_top().item_ix > 0);
         });
 
         // Switching workspace via `clear_for_workspace` must reset all workspace-scoped state.
@@ -1603,7 +1717,13 @@ mod tests {
             assert!(v.joined.is_empty());
             assert!(v.memo.is_none());
             assert_eq!(v.visible_limit, PAGE_SIZE);
-            assert_eq!(v.list_scroll.offset(), Point::default());
+            assert_eq!(
+                v.list_state.logical_scroll_top(),
+                gpui::ListOffset {
+                    item_ix: 0,
+                    offset_in_item: px(0.),
+                }
+            );
             assert_eq!(v.workspace, workspace_identity(&fx_t2));
 
             let _ = window.draw(cx);
@@ -1615,6 +1735,202 @@ mod tests {
         assert!(
             vcx.debug_bounds("directory-person-50").is_none(),
             "clear_for_workspace must reset pagination back to first page"
+        );
+    }
+
+    #[gpui::test]
+    fn directory_virtualizes_large_people_channels_and_preserves_scroll_on_usergroup_expand(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui_kit::component::Root;
+        use std::cell::RefCell;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let mut fx = crate::fixtures::load();
+        fx.users_mut().clear();
+        for i in 0..260 {
+            fx.users_mut().push(User {
+                id: UserId::from(format!("U_V_{i:03}")),
+                name: format!("user{i:03}"),
+                real_name: Some(format!("Virtual User {i:03}")),
+                ..Default::default()
+            });
+        }
+        fx.channels.clear();
+        fx.directory.clear();
+        for i in 0..260 {
+            fx.channels.push(Conversation {
+                id: ChannelId::from(format!("C_V_{i:03}")),
+                name: Some(format!("chan-{i:03}")),
+                is_channel: true,
+                is_member: true,
+                ..Default::default()
+            });
+        }
+        fx.usergroups.clear();
+        for i in 0..60 {
+            let mut g = Usergroup {
+                id: UsergroupId::from(format!("S_V_{i:03}")),
+                handle: format!("team-{i:03}"),
+                name: format!("Team {i:03}"),
+                date_delete: 0,
+                ..Default::default()
+            };
+            if i == 15 {
+                g.description = Some("Variable-height expanded group".into());
+                g.extra.insert(
+                    "users".into(),
+                    serde_json::json!([
+                        "U_V_000", "U_V_001", "U_V_002", "U_V_003", "U_V_004", "U_V_005",
+                        "U_V_006", "U_V_007"
+                    ]),
+                );
+                g.extra.insert(
+                    "prefs".into(),
+                    serde_json::json!({ "channels": ["C_V_000", "C_V_001", "C_V_002"] }),
+                );
+            }
+            fx.usergroups.push(g);
+        }
+
+        let fx_arc = Arc::new(fx);
+        let slot: Rc<RefCell<Option<Entity<DirectoryView>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let win = cx.open_window(gpui::size(px(800.), px(520.)), move |window, cx| {
+            let view = DirectoryView::new(fx_arc.clone(), window, cx);
+            *slot_in.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = slot.borrow_mut().take().expect("DirectoryView");
+        let mut vcx = gpui::VisualTestContext::from_window(win.into(), cx);
+
+        // 1. People tab with 260 visible users builds only visible rows + overdraw per frame.
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            view.update(cx, |v, cx| {
+                v.visible_limit = 300;
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+            view.read(cx).rendered_row_builds.set(0);
+            view.update(cx, |_, cx| cx.notify());
+            let _ = window.draw(cx);
+            let v = view.read(cx);
+            assert_eq!(v.list_state.item_count(), 260);
+            let builds = v.rendered_row_builds.get();
+            assert!(
+                builds > 0 && builds < 40,
+                "People list with 260 rows must stay O(visible); built {builds} rows"
+            );
+            assert!(v.list_state.bounds_for_item(0).is_some());
+            assert!(v.list_state.bounds_for_item(259).is_none());
+        });
+        assert!(vcx.debug_bounds("directory-person-0").is_some());
+        assert!(vcx.debug_bounds("directory-person-259").is_none());
+
+        // 2. Channels tab with 260 visible channels also builds only visible rows per frame.
+        let ch_tab_pt = vcx
+            .debug_bounds("directory-tab-Channels")
+            .expect("Channels tab")
+            .center();
+        vcx.simulate_click(ch_tab_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            view.update(cx, |v, cx| {
+                v.visible_limit = 300;
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+            view.read(cx).rendered_row_builds.set(0);
+            view.update(cx, |_, cx| cx.notify());
+            let _ = window.draw(cx);
+            let v = view.read(cx);
+            assert_eq!(v.list_state.item_count(), 260);
+            let builds = v.rendered_row_builds.get();
+            assert!(
+                builds > 0 && builds < 40,
+                "Channels list with 260 rows must stay O(visible); built {builds} rows"
+            );
+            assert!(v.list_state.bounds_for_item(0).is_some());
+            assert!(v.list_state.bounds_for_item(259).is_none());
+        });
+
+        // 3. User groups tab: scroll down, expand group 15 -> variable-height details render
+        //    cleanly without losing scroll position.
+        let ug_tab_pt = vcx
+            .debug_bounds("directory-tab-UserGroups")
+            .expect("UserGroups tab")
+            .center();
+        vcx.simulate_click(ug_tab_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        let (top_before, collapsed_height) = vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            view.update(cx, |v, cx| {
+                v.visible_limit = 100;
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+            view.update(cx, |v, cx| {
+                v.list_state.scroll_to(gpui::ListOffset {
+                    item_ix: 12,
+                    offset_in_item: px(10.),
+                });
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+            let v = view.read(cx);
+            let top = v.list_state.logical_scroll_top();
+            assert_eq!(top.item_ix, 12);
+            let bounds = v
+                .list_state
+                .bounds_for_item(15)
+                .expect("group 15 must be visible after scrolling to item 12");
+            (top, bounds.size.height)
+        });
+
+        let ug15_bounds = vcx
+            .debug_bounds("directory-usergroup-15")
+            .expect("group 15 header bounds");
+        let ug15_pt = gpui::point(ug15_bounds.origin.x + px(80.), ug15_bounds.center().y);
+        vcx.simulate_click(ug15_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let v = view.read(cx);
+            assert!(
+                v.is_group_expanded("S_V_015"),
+                "clicking group 15 must expand it"
+            );
+            let top_after = v.list_state.logical_scroll_top();
+            assert_eq!(
+                top_after, top_before,
+                "expanding a user group must preserve scroll position"
+            );
+            let expanded_bounds = v
+                .list_state
+                .bounds_for_item(15)
+                .expect("expanded group 15 must remain measured and visible");
+            assert!(
+                expanded_bounds.size.height > collapsed_height,
+                "expanded user group must grow beyond collapsed height ({:?} vs {:?})",
+                expanded_bounds.size.height,
+                collapsed_height
+            );
+        });
+        assert!(
+            vcx.debug_bounds("ug-member-15-0").is_some(),
+            "expanded user group member chips must render without clipping"
+        );
+        assert!(
+            vcx.debug_bounds("ug-channel-15-0").is_some(),
+            "expanded user group default channel chips must render without clipping"
         );
     }
 }

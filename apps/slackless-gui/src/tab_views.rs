@@ -4,18 +4,52 @@
 //! states; every clickable row opens its file or link in the browser, and a row with
 //! nothing to open is plain (no hover).
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash as _, Hasher as _};
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    App, Div, FontWeight, Hsla, InteractiveElement as _, ParentElement as _, SharedString,
-    Stateful, StatefulInteractiveElement as _, Styled as _, div, px,
+    AnyElement, App, Div, FontWeight, Hsla, InteractiveElement as _, IntoElement, ListAlignment,
+    ListState, ParentElement as _, RenderOnce, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Window, div, list, px,
 };
 use slackless_core::api::ChannelBookmark;
 use slackless_core::types::File;
 
 use crate::files::{file_icon, human_size};
 use crate::fixtures::Fixtures;
+
+/// Overdraw px for virtualized channel tab lists (`FilesTabList` / `FolderTabList`).
+const TAB_LIST_OVERDRAW: f32 = 200.;
+
+/// Window-keyed GPUI [`ListState`] cache for stateless channel tab bodies, resetting scroll and
+/// measured row heights only when the item count or item-key fingerprint changes.
+struct TabListCache {
+    state: ListState,
+    keys_hash: u64,
+    len: usize,
+}
+
+impl TabListCache {
+    fn new() -> Self {
+        Self {
+            state: ListState::new(0, ListAlignment::Top, px(TAB_LIST_OVERDRAW)),
+            keys_hash: 0,
+            len: 0,
+        }
+    }
+
+    fn sync(&mut self, len: usize, keys_hash: u64) -> ListState {
+        if self.len != len || self.keys_hash != keys_hash || self.state.item_count() != len {
+            self.state.reset(len);
+            self.len = len;
+            self.keys_hash = keys_hash;
+        }
+        self.state.clone()
+    }
+}
 
 /// A lazily loaded tab's data: the items, or the error text shown in their place. While
 /// the load is in flight the tab has no entry at all.
@@ -111,31 +145,66 @@ fn bookmark_host_suffix(link: &str) -> String {
 
 /// Callback for opening a PDF row from a conversation's Files & links tab inside the in-app
 /// multi-page PDF viewer.
-pub type FileOpenPdfFn = std::rc::Rc<dyn Fn(File, &mut gpui_kit::gpui::Window, &mut App)>;
+pub type FileOpenPdfFn = std::rc::Rc<dyn Fn(File, &mut Window, &mut App)>;
+
+enum FileRowAction {
+    OpenPdf(Box<File>),
+    OpenUrl(String),
+    None,
+}
+
+struct FileRowData {
+    id: SharedString,
+    icon: IconName,
+    tile: Hsla,
+    name: SharedString,
+    meta_line: SharedString,
+    action: FileRowAction,
+}
+
+#[derive(IntoElement)]
+struct FilesTabList {
+    rows: Vec<FileRowData>,
+    keys_hash: u64,
+    on_open_pdf: Option<FileOpenPdfFn>,
+}
+
+impl RenderOnce for FilesTabList {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let len = self.rows.len();
+        let keys_hash = self.keys_hash;
+        let cache =
+            window.use_keyed_state(SharedString::from("tab-files-list-state"), cx, |_, _| {
+                TabListCache::new()
+            });
+        let list_state = cache.update(cx, |cache, _| cache.sync(len, keys_hash));
+        let rows = self.rows;
+        let on_open_pdf = self.on_open_pdf;
+        list(list_state, move |ix, _window, cx| {
+            let Some(row) = rows.get(ix) else {
+                return div().into_any_element();
+            };
+            file_row_from_data(row, on_open_pdf.as_ref(), cx).into_any_element()
+        })
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .py_3()
+    }
+}
 
 /// One shared-file row: type tile, name, `kind · size · shared by`; opens PDFs in the in-app
 /// viewer when `on_open_pdf` is provided, else opens the file's permalink in the browser.
-fn file_row(
-    fixtures: &Fixtures,
-    file: &File,
+fn file_row_from_data(
+    data: &FileRowData,
     on_open_pdf: Option<&FileOpenPdfFn>,
     cx: &App,
 ) -> Stateful<Div> {
     let theme = cx.theme();
-    let (icon, tile) = file_icon(file, cx);
-    let kind = file_kind_label(file);
-    let meta = match file.size {
-        Some(size) => format!("{kind} · {}", human_size(size)),
-        None => kind,
-    };
-    let shared_by = file
-        .user
-        .as_ref()
-        .map(|user| format!(" · {}", fixtures.user_name(user)))
-        .unwrap_or_default();
-    let name = file_display_label(file);
+    let row_sel = data.id.clone();
     let row = h_flex()
-        .id(SharedString::from(format!("file-{}", file.id)))
+        .id(SharedString::from(format!("file-{}", data.id)))
+        .debug_selector(move || format!("file-{row_sel}"))
         .items_center()
         .gap_3()
         .mx_3()
@@ -151,9 +220,9 @@ fn file_row(
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(tile)
+                .bg(data.tile)
                 .child(
-                    Icon::new(icon)
+                    Icon::new(data.icon)
                         .text_color(crate::theme::avatar_foreground())
                         .size(px(18.)),
                 ),
@@ -167,36 +236,33 @@ fn file_row(
                         .truncate()
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(name),
+                        .child(data.name.clone()),
                 )
                 .child(
                     div()
                         .truncate()
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child(format!("{meta}{shared_by}")),
+                        .child(data.meta_line.clone()),
                 ),
         );
-    if let Some(open_pdf) = on_open_pdf
-        && crate::files::is_pdf(file)
-        && crate::files::download_url(file).is_some()
-    {
-        let hover = theme.muted;
-        let open_pdf = open_pdf.clone();
-        let pdf_file = file.clone();
-        return row
-            .cursor_pointer()
-            .hover(move |el| el.bg(hover))
-            .on_click(move |_, window, cx| open_pdf(pdf_file.clone(), window, cx));
-    }
-    match file_open_link(file) {
-        Some(link) => {
+    match (&data.action, on_open_pdf) {
+        (FileRowAction::OpenPdf(pdf_file), Some(open_pdf)) => {
             let hover = theme.muted;
+            let open_pdf = open_pdf.clone();
+            let pdf_file = (**pdf_file).clone();
+            row.cursor_pointer()
+                .hover(move |el| el.bg(hover))
+                .on_click(move |_, window, cx| open_pdf(pdf_file.clone(), window, cx))
+        }
+        (FileRowAction::OpenUrl(link), _) => {
+            let hover = theme.muted;
+            let link = link.clone();
             row.cursor_pointer()
                 .hover(move |el| el.bg(hover))
                 .on_click(move |_, _, cx| cx.open_url(&link))
         }
-        None => row,
+        _ => row,
     }
 }
 
@@ -215,44 +281,130 @@ pub fn files_view_with_open(
 ) -> Div {
     let theme = cx.theme();
     let muted = theme.muted_foreground;
-    let body = match files {
-        None => state_line("Loading files…", muted),
-        Some(Err(error)) => state_line(&format!("Could not load files: {error}"), muted),
-        Some(Ok(files)) if files.is_empty() => state_line("No files shared here yet.", muted),
-        Some(Ok(files)) => v_flex()
-            .id("tab-files-list")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .py_3()
-            .children(
-                files
-                    .iter()
-                    .map(|file| file_row(fixtures, file, on_open_pdf, cx)),
-            ),
+    let body: AnyElement = match files {
+        None => state_line("Loading files…", muted).into_any_element(),
+        Some(Err(error)) => {
+            state_line(&format!("Could not load files: {error}"), muted).into_any_element()
+        }
+        Some(Ok(files)) if files.is_empty() => {
+            state_line("No files shared here yet.", muted).into_any_element()
+        }
+        Some(Ok(files)) => {
+            let mut hasher = DefaultHasher::new();
+            let mut rows = Vec::with_capacity(files.len());
+            for file in files {
+                file.id.as_str().hash(&mut hasher);
+                let (icon, tile) = file_icon(file, cx);
+                let kind = file_kind_label(file);
+                let meta = match file.size {
+                    Some(size) => format!("{kind} · {}", human_size(size)),
+                    None => kind,
+                };
+                let shared_by = file
+                    .user
+                    .as_ref()
+                    .map(|user| format!(" · {}", fixtures.user_name(user)))
+                    .unwrap_or_default();
+                let action = if on_open_pdf.is_some()
+                    && crate::files::is_pdf(file)
+                    && crate::files::download_url(file).is_some()
+                {
+                    FileRowAction::OpenPdf(Box::new(file.clone()))
+                } else if let Some(link) = file_open_link(file) {
+                    FileRowAction::OpenUrl(link)
+                } else {
+                    FileRowAction::None
+                };
+                rows.push(FileRowData {
+                    id: SharedString::from(file.id.to_string()),
+                    icon,
+                    tile,
+                    name: SharedString::from(file_display_label(file)),
+                    meta_line: SharedString::from(format!("{meta}{shared_by}")),
+                    action,
+                });
+            }
+            v_flex()
+                .id("tab-files-list")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(FilesTabList {
+                    rows,
+                    keys_hash: hasher.finish(),
+                    on_open_pdf: on_open_pdf.cloned(),
+                })
+                .into_any_element()
+        }
     };
-    v_flex().flex_1().min_h_0().bg(theme.background).child(body)
+    v_flex()
+        .size_full()
+        .flex_1()
+        .min_h_0()
+        .bg(theme.background)
+        .child(body)
 }
 
 /// Callbacks for mutating bookmarks inside a folder tab (`F-CORE-062`).
-pub type BookmarkAddFn = std::rc::Rc<dyn Fn(&mut gpui_kit::gpui::Window, &mut App)>;
+pub type BookmarkAddFn = std::rc::Rc<dyn Fn(&mut Window, &mut App)>;
 pub type BookmarkRemoveFn = std::rc::Rc<dyn Fn(String, &mut App)>;
 
+struct BookmarkRowData {
+    id: SharedString,
+    title: SharedString,
+    subtitle: SharedString,
+    safe_link: Option<String>,
+}
+
+#[derive(IntoElement)]
+struct FolderTabList {
+    folder_id: SharedString,
+    rows: Vec<BookmarkRowData>,
+    keys_hash: u64,
+    on_remove: Option<BookmarkRemoveFn>,
+}
+
+impl RenderOnce for FolderTabList {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let len = self.rows.len();
+        let keys_hash = self.keys_hash;
+        let cache = window.use_keyed_state(
+            SharedString::from(format!("tab-folder-list-state-{}", self.folder_id)),
+            cx,
+            |_, _| TabListCache::new(),
+        );
+        let list_state = cache.update(cx, |cache, _| cache.sync(len, keys_hash));
+        let rows = self.rows;
+        let on_remove = self.on_remove;
+        list(list_state, move |ix, _window, cx| {
+            let Some(row) = rows.get(ix) else {
+                return div().into_any_element();
+            };
+            bookmark_row_from_data(row, on_remove.as_ref(), cx).into_any_element()
+        })
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .py_3()
+    }
+}
+
 /// One bookmark row of a folder tab; opens `link` in the browser, with a remove action.
-fn bookmark_row(
-    bookmark: &ChannelBookmark,
-    link: &str,
+fn bookmark_row_from_data(
+    data: &BookmarkRowData,
     on_remove: Option<&BookmarkRemoveFn>,
     cx: &App,
 ) -> Stateful<Div> {
     let theme = cx.theme();
     let (muted, hover, danger) = (theme.muted_foreground, theme.muted, theme.danger);
-    let host = bookmark_host_suffix(link);
-    let safe_link = crate::bookmarks::sanitize_bookmark_url(link);
-    let bm_id = bookmark.id.clone();
+    let safe_link = data.safe_link.clone();
+    let row_sel = data.id.clone();
     let remove_btn = on_remove.cloned().map(|remove| {
+        let bm_id = data.id.to_string();
+        let rm_sel = bm_id.clone();
         div()
             .id(SharedString::from(format!("folder-bookmark-rm-{bm_id}")))
+            .debug_selector(move || format!("folder-bookmark-rm-{rm_sel}"))
             .size(px(24.))
             .flex_none()
             .rounded_sm()
@@ -268,10 +420,8 @@ fn bookmark_row(
             })
     });
     h_flex()
-        .id(SharedString::from(format!(
-            "folder-bookmark-{}",
-            bookmark.id
-        )))
+        .id(SharedString::from(format!("folder-bookmark-{}", data.id)))
+        .debug_selector(move || format!("folder-bookmark-{row_sel}"))
         .items_center()
         .gap_3()
         .mx_3()
@@ -291,14 +441,14 @@ fn bookmark_row(
                         .truncate()
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(bookmark.title.clone()),
+                        .child(data.title.clone()),
                 )
                 .child(
                     div()
                         .truncate()
                         .text_xs()
                         .text_color(muted)
-                        .child(format!("Link{host}")),
+                        .child(data.subtitle.clone()),
                 ),
         )
         .children(remove_btn)
@@ -320,6 +470,7 @@ pub fn folder_view(
     let theme = cx.theme();
     let (muted, border, hover) = (theme.muted_foreground, theme.border, theme.accent);
     let toolbar = on_add.map(|add| {
+        let add_sel = folder_id.to_owned();
         h_flex()
             .flex_none()
             .px_4()
@@ -330,6 +481,7 @@ pub fn folder_view(
             .child(
                 h_flex()
                     .id(SharedString::from(format!("folder-add-{folder_id}")))
+                    .debug_selector(move || format!("folder-add-{add_sel}"))
                     .items_center()
                     .gap_1p5()
                     .px_2p5()
@@ -346,34 +498,50 @@ pub fn folder_view(
                     .on_click(move |_, window, cx| add(window, cx)),
             )
     });
-    let body = match bookmarks {
-        None => state_line("Loading bookmarks…", muted),
-        Some(Err(error)) => state_line(&format!("Could not load bookmarks: {error}"), muted),
+    let body: AnyElement = match bookmarks {
+        None => state_line("Loading bookmarks…", muted).into_any_element(),
+        Some(Err(error)) => {
+            state_line(&format!("Could not load bookmarks: {error}"), muted).into_any_element()
+        }
         Some(Ok(bookmarks)) => {
-            let entries: Vec<(&ChannelBookmark, &str)> = bookmarks
-                .iter()
-                .filter(|bookmark| bookmark.parent_id.as_deref() == Some(folder_id))
-                .filter_map(|bookmark| {
-                    let link = bookmark.link.as_deref().filter(|link| !link.is_empty())?;
-                    Some((bookmark, link))
-                })
-                .collect();
-            if entries.is_empty() {
-                state_line("No bookmarks in this folder yet.", muted)
+            let mut hasher = DefaultHasher::new();
+            let mut rows = Vec::new();
+            for bookmark in bookmarks {
+                if bookmark.parent_id.as_deref() != Some(folder_id) {
+                    continue;
+                }
+                let Some(link) = bookmark.link.as_deref().filter(|link| !link.is_empty()) else {
+                    continue;
+                };
+                bookmark.id.hash(&mut hasher);
+                let host = bookmark_host_suffix(link);
+                rows.push(BookmarkRowData {
+                    id: SharedString::from(bookmark.id.clone()),
+                    title: SharedString::from(bookmark.title.clone()),
+                    subtitle: SharedString::from(format!("Link{host}")),
+                    safe_link: crate::bookmarks::sanitize_bookmark_url(link),
+                });
+            }
+            if rows.is_empty() {
+                state_line("No bookmarks in this folder yet.", muted).into_any_element()
             } else {
                 v_flex()
                     .id("tab-folder-list")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .py_3()
-                    .children(entries.into_iter().map(|(bookmark, link)| {
-                        bookmark_row(bookmark, link, on_remove.as_ref(), cx)
-                    }))
+                    .w_full()
+                    .child(FolderTabList {
+                        folder_id: SharedString::from(folder_id.to_owned()),
+                        rows,
+                        keys_hash: hasher.finish(),
+                        on_remove,
+                    })
+                    .into_any_element()
             }
         }
     };
     v_flex()
+        .size_full()
         .flex_1()
         .min_h_0()
         .bg(theme.background)
@@ -383,9 +551,15 @@ pub fn folder_view(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
     use super::*;
-    use gpui_kit::gpui::{self, Context, IntoElement, Render, TestAppContext, Window};
-    use slackless_core::types::FileId;
+    use gpui::{
+        AppContext as _, Context, Entity, IntoElement, Modifiers, Render, TestAppContext,
+        VisualTestContext, Window,
+    };
+    use slackless_core::types::{ChannelId, FileId};
 
     #[test]
     fn file_formatters_and_bookmark_host_handle_empty_strings_and_query_fragments() {
@@ -503,5 +677,284 @@ mod tests {
             });
             let _ = window.draw(cx);
         });
+    }
+
+    #[gpui::test]
+    fn files_view_virtualizes_200_plus_files_and_preserves_pdf_click_and_empty_state(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        struct Host {
+            fixtures: Fixtures,
+            files: Option<Loaded<File>>,
+            on_open_pdf: FileOpenPdfFn,
+        }
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let view = files_view_with_open(
+                    &self.fixtures,
+                    self.files.as_ref(),
+                    Some(&self.on_open_pdf),
+                    cx,
+                );
+                v_flex()
+                    .size_full()
+                    .child(div().flex_1().min_h_0().child(view))
+            }
+        }
+
+        let opened_pdfs: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let opened_cb = opened_pdfs.clone();
+        let on_open_pdf: FileOpenPdfFn = Rc::new(move |file, _, _| {
+            opened_cb.borrow_mut().push(file.id.to_string());
+        });
+
+        let make_files = |prefix: &str, count: usize| -> Vec<File> {
+            (0..count)
+                .map(|i| File {
+                    id: FileId::from(format!("{prefix}{i:03}")),
+                    name: Some(format!("spec-{i:03}.pdf")),
+                    filetype: Some("pdf".into()),
+                    pretty_type: Some("PDF".into()),
+                    size: Some(1024 + i as i64),
+                    url_private_download: Some(format!(
+                        "https://files.slack.com/files-pri/T1-{prefix}{i:03}/spec.pdf"
+                    )),
+                    ..Default::default()
+                })
+                .collect()
+        };
+
+        let fixtures = crate::fixtures::load();
+        let files_initial = make_files("F", 220);
+        let host_slot: Rc<RefCell<Option<Entity<Host>>>> = Rc::new(RefCell::new(None));
+        let host_in = host_slot.clone();
+        let win = cx.open_window(gpui::size(px(640.), px(360.)), move |window, cx| {
+            let host = cx.new(|_| Host {
+                fixtures,
+                files: Some(Ok(files_initial)),
+                on_open_pdf,
+            });
+            *host_in.borrow_mut() = Some(host.clone());
+            gpui_kit::base::Root::new(host, window, cx)
+        });
+        let view = host_slot.borrow_mut().take().expect("Host mounted");
+        let mut vcx = VisualTestContext::from_window(win.into(), cx);
+
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        assert!(
+            vcx.debug_bounds("file-F000").is_some(),
+            "first visible file row must render"
+        );
+        assert!(
+            vcx.debug_bounds("file-F219").is_none(),
+            "off-screen file row 219 must be virtualized out"
+        );
+        let built = (0..220usize)
+            .filter(|i| {
+                vcx.debug_bounds(Box::leak(format!("file-F{i:03}").into_boxed_str()))
+                    .is_some()
+            })
+            .count();
+        assert!(
+            built > 0 && built < 40,
+            "expected far fewer than 220 file rows built, got {built}"
+        );
+
+        let pt = vcx
+            .debug_bounds("file-F000")
+            .expect("file-F000 bounds")
+            .center();
+        vcx.simulate_click(pt, Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(
+            opened_pdfs.borrow().as_slice(),
+            ["F000"],
+            "clicking a PDF row must invoke on_open_pdf"
+        );
+
+        // Transition to empty state, then to a new 220-file set.
+        vcx.update(|window, cx| {
+            view.update(cx, |h, cx| {
+                h.files = Some(Ok(Vec::new()));
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("file-F000").is_none(),
+            "empty state must clear file rows"
+        );
+
+        vcx.update(|window, cx| {
+            view.update(cx, |h, cx| {
+                h.files = Some(Ok(make_files("G", 220)));
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("file-G000").is_some(),
+            "repopulated list must render top row"
+        );
+        assert!(
+            vcx.debug_bounds("file-G219").is_none(),
+            "repopulated list must remain virtualized"
+        );
+    }
+
+    #[gpui::test]
+    fn folder_view_virtualizes_200_plus_bookmarks_and_preserves_add_remove_and_empty_state(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        struct Host {
+            folder_id: String,
+            bookmarks: Option<Loaded<ChannelBookmark>>,
+            on_add: BookmarkAddFn,
+            on_remove: BookmarkRemoveFn,
+        }
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let view = folder_view(
+                    &self.folder_id,
+                    self.bookmarks.as_ref(),
+                    Some(self.on_add.clone()),
+                    Some(self.on_remove.clone()),
+                    cx,
+                );
+                v_flex()
+                    .size_full()
+                    .child(div().flex_1().min_h_0().child(view))
+            }
+        }
+
+        let add_clicks = Rc::new(Cell::new(0usize));
+        let add_cb = add_clicks.clone();
+        let on_add: BookmarkAddFn = Rc::new(move |_, _| {
+            add_cb.set(add_cb.get() + 1);
+        });
+        let removed_ids: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let rm_cb = removed_ids.clone();
+        let on_remove: BookmarkRemoveFn = Rc::new(move |id, _| {
+            rm_cb.borrow_mut().push(id);
+        });
+
+        let mut bookmarks: Vec<ChannelBookmark> = (0..220usize)
+            .map(|i| ChannelBookmark {
+                id: format!("Bk{i:03}"),
+                channel_id: ChannelId::from("C1"),
+                title: format!("Runbook {i:03}"),
+                link: Some(format!("https://example.com/runbook/{i}")),
+                kind: Some("link".into()),
+                parent_id: Some("BkFolder".into()),
+                ..Default::default()
+            })
+            .collect();
+        bookmarks.push(ChannelBookmark {
+            id: "BkOther0".into(),
+            channel_id: ChannelId::from("C1"),
+            title: "Other folder link".into(),
+            link: Some("https://example.com/other".into()),
+            kind: Some("link".into()),
+            parent_id: Some("BkOther".into()),
+            ..Default::default()
+        });
+
+        let host_slot: Rc<RefCell<Option<Entity<Host>>>> = Rc::new(RefCell::new(None));
+        let host_in = host_slot.clone();
+        let win = cx.open_window(gpui::size(px(640.), px(360.)), move |window, cx| {
+            let host = cx.new(|_| Host {
+                folder_id: "BkFolder".into(),
+                bookmarks: Some(Ok(bookmarks)),
+                on_add,
+                on_remove,
+            });
+            *host_in.borrow_mut() = Some(host.clone());
+            gpui_kit::base::Root::new(host, window, cx)
+        });
+        let view = host_slot.borrow_mut().take().expect("Host mounted");
+        let mut vcx = VisualTestContext::from_window(win.into(), cx);
+
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        assert!(
+            vcx.debug_bounds("folder-bookmark-Bk000").is_some(),
+            "first visible bookmark row must render"
+        );
+        assert!(
+            vcx.debug_bounds("folder-bookmark-Bk219").is_none(),
+            "off-screen bookmark row 219 must be virtualized out"
+        );
+        assert!(
+            vcx.debug_bounds("folder-bookmark-BkOther0").is_none(),
+            "bookmarks belonging to other folders must be filtered out"
+        );
+        let built = (0..220usize)
+            .filter(|i| {
+                vcx.debug_bounds(Box::leak(
+                    format!("folder-bookmark-Bk{i:03}").into_boxed_str(),
+                ))
+                .is_some()
+            })
+            .count();
+        assert!(
+            built > 0 && built < 40,
+            "expected far fewer than 220 bookmark rows built, got {built}"
+        );
+
+        let add_pt = vcx
+            .debug_bounds("folder-add-BkFolder")
+            .expect("folder add button bounds")
+            .center();
+        vcx.simulate_click(add_pt, Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(
+            add_clicks.get(),
+            1,
+            "clicking add button must invoke on_add"
+        );
+
+        let rm_pt = vcx
+            .debug_bounds("folder-bookmark-rm-Bk000")
+            .expect("bookmark remove button bounds")
+            .center();
+        vcx.simulate_click(rm_pt, Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(
+            removed_ids.borrow().as_slice(),
+            ["Bk000"],
+            "clicking remove button must invoke on_remove with bookmark id"
+        );
+
+        // Transition to empty state: bookmark rows disappear, toolbar add button stays.
+        vcx.update(|window, cx| {
+            view.update(cx, |h, cx| {
+                h.bookmarks = Some(Ok(Vec::new()));
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("folder-bookmark-Bk000").is_none(),
+            "empty folder state must clear bookmark rows"
+        );
+        assert!(
+            vcx.debug_bounds("folder-add-BkFolder").is_some(),
+            "folder toolbar must remain visible in empty state"
+        );
     }
 }

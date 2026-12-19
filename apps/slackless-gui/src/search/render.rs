@@ -1,6 +1,7 @@
 //! Rendering for `SearchView`: header tabs/pills, empty states, and per-tab result lists.
 
 use std::borrow::Cow;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -11,7 +12,8 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     AnyElement, Context, Div, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, list, px,
+    uniform_list,
 };
 use slackless_core::search::{SearchHitKind, UnifiedSearchHit};
 use slackless_core::store::{SearchMode, SearchSort};
@@ -24,6 +26,11 @@ use crate::actions::{self, ActionSet, MenuOrigin};
 use crate::messages::{
     BlockKitHooks, LinkHandler, list_stamp, message_row_linked_with_kit, message_suggest_handler,
 };
+
+/// Fixed uniform height of a channel or person search result row (fits icon/avatar + 2 truncated lines).
+const UNIFORM_TWO_LINE_ROW_HEIGHT: f32 = 60.;
+/// Fixed uniform height of a DM search result row (fits 28px avatar + single truncated line).
+const UNIFORM_DM_ROW_HEIGHT: f32 = 48.;
 
 /// Return the parent thread root when `message` is a thread reply (as opposed to a top-level
 /// message or thread root whose `thread_ts == ts`).
@@ -724,6 +731,7 @@ impl SearchView {
             v_flex()
                 .id(("search-hit", ix))
                 .debug_selector(move || format!("search-hit-{ix}"))
+                .w_full()
                 .relative()
                 .gap_1()
                 .px_4()
@@ -848,6 +856,8 @@ impl SearchView {
         let permalink = file.permalink.clone();
         h_flex()
             .id(("search-file", ix))
+            .debug_selector(move || format!("search-file-{ix}"))
+            .w_full()
             .items_center()
             .gap_3()
             .px_4()
@@ -1086,6 +1096,7 @@ impl SearchView {
             v_flex()
                 .id(("search-hit", ix))
                 .debug_selector(move || format!("search-hit-{ix}"))
+                .w_full()
                 .relative()
                 .gap_1()
                 .px_4()
@@ -1364,7 +1375,49 @@ impl SearchView {
         )
     }
 
-    fn render_local_messages(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_local_message_list_item(
+        &self,
+        ix: usize,
+        kit_surface: &SearchBlockKitSurface,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if let Some(hit) = self.local_results.get(ix) {
+            return self
+                .local_message_hit_row(ix, hit, kit_surface, window, cx)
+                .into_any_element();
+        }
+        if ix == self.local_results.len() && self.has_local_messages_footer() {
+            let theme = cx.theme();
+            let (muted, border) = (theme.muted_foreground, theme.border);
+            return h_flex()
+                .w_full()
+                .px_4()
+                .py_3()
+                .items_center()
+                .justify_between()
+                .border_t_1()
+                .border_color(border)
+                .child(div().text_xs().text_color(muted).child(
+                    "Showing instant local results. Need older history or unjoined channels?",
+                ))
+                .child(
+                    Button::new("search-footer-remote")
+                        .debug_selector(|| "search-footer-remote".to_owned())
+                        .outline()
+                        .with_size(Size::Small)
+                        .icon(IconName::Globe)
+                        .label("Search Slack remotely")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_source(SearchSource::Remote, cx);
+                        })),
+                )
+                .into_any_element();
+        }
+        div().into_any_element()
+    }
+
+    fn render_local_messages(&self, cx: &mut Context<Self>) -> AnyElement {
         let banner = self.semantic_status_banner(cx);
         if self.local_results.is_empty() {
             return v_flex()
@@ -1375,14 +1428,6 @@ impl SearchView {
                 .into_any_element();
         }
         let kit_surface = self.ensure_block_kit(cx);
-        let theme = cx.theme();
-        let (muted, border) = (theme.muted_foreground, theme.border);
-        let hits: Vec<_> = self
-            .local_results
-            .iter()
-            .enumerate()
-            .map(|(ix, hit)| self.local_message_hit_row(ix, hit, &kit_surface, window, cx))
-            .collect();
         v_flex()
             .flex_1()
             .min_h_0()
@@ -1392,109 +1437,283 @@ impl SearchView {
                     .id(SharedString::from("search-results"))
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .children(hits)
-                    .when(!self.fixtures.sample && self.has_active_query(), |list| {
-                        list.child(
-                            h_flex()
-                                .px_4()
-                                .py_3()
-                                .items_center()
-                                .justify_between()
-                                .border_t_1()
-                                .border_color(border)
-                                .child(
-                                    div().text_xs().text_color(muted).child(
-                                        "Showing instant local results. Need older history or unjoined channels?",
-                                    ),
-                                )
-                                .child(
-                                    Button::new("search-footer-remote")
-                                        .debug_selector(|| "search-footer-remote".to_owned())
-                                        .outline()
-                                        .with_size(Size::Small)
-                                        .icon(IconName::Globe)
-                                        .label("Search Slack remotely")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.set_source(SearchSource::Remote, cx);
-                                        })),
-                                ),
+                    .w_full()
+                    .on_scroll(|_, _, _| crate::perf::record_scroll_activity())
+                    .child(
+                        list(
+                            self.local_messages_list.clone(),
+                            cx.processor(move |this, ix, window, cx| {
+                                this.render_local_message_list_item(ix, &kit_surface, window, cx)
+                            }),
                         )
-                    }),
+                        .flex_1()
+                        .min_h_0()
+                        .w_full(),
+                    ),
             )
             .into_any_element()
     }
 
-    fn render_remote_messages(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        if self.remote_messages.is_empty() {
-            return self.empty_state(cx).into_any_element();
-        }
-        let kit_surface = self.ensure_block_kit(cx);
-        let hits: Vec<_> = self
-            .remote_messages
-            .iter()
-            .enumerate()
-            .map(|(ix, hit)| {
-                self.message_hit_row(
+    fn render_remote_message_list_item(
+        &self,
+        ix: usize,
+        kit_surface: &SearchBlockKitSurface,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if let Some(hit) = self.remote_messages.get(ix) {
+            return self
+                .message_hit_row(
                     ix,
                     &hit.channel,
                     hit.channel_name.as_deref(),
                     &hit.message,
-                    &kit_surface,
+                    kit_surface,
                     window,
                     cx,
                 )
-            })
-            .collect();
-        let has_more = self.remote_messages_page < self.remote_messages_pages;
-        let next_page = self.remote_messages_page + 1;
-        let loading = self.remote_messages_loading;
-        let error = self.remote_messages_error.clone();
-        let danger = cx.theme().danger;
+                .into_any_element();
+        }
+        if ix == self.remote_messages.len() && self.has_remote_messages_footer() {
+            let has_more = self.remote_messages_page < self.remote_messages_pages;
+            let next_page = self.remote_messages_page + 1;
+            let loading = self.remote_messages_loading;
+            let error = self.remote_messages_error.clone();
+            let danger = cx.theme().danger;
+            return v_flex()
+                .w_full()
+                .when_some(error, |col, err| {
+                    col.child(
+                        h_flex()
+                            .debug_selector(|| "search-remote-messages-error".to_owned())
+                            .justify_center()
+                            .items_center()
+                            .gap_1p5()
+                            .px_4()
+                            .pt_3()
+                            .text_xs()
+                            .text_color(danger)
+                            .child(
+                                Icon::new(IconName::TriangleAlert)
+                                    .size(px(14.))
+                                    .text_color(danger),
+                            )
+                            .child(format!("Could not load more results: {err}")),
+                    )
+                })
+                .when(has_more, |col| {
+                    col.child(
+                        h_flex().justify_center().py_3().child(
+                            Button::new("search-remote-more")
+                                .debug_selector(|| "search-remote-more".to_owned())
+                                .outline()
+                                .with_size(Size::Small)
+                                .label(if loading {
+                                    "Loading…"
+                                } else {
+                                    "Load more from Slack"
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !this.remote_messages_loading {
+                                        this.request_remote_messages(next_page, cx);
+                                    }
+                                })),
+                        ),
+                    )
+                })
+                .into_any_element();
+        }
+        div().into_any_element()
+    }
+
+    fn render_remote_messages(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.remote_messages.is_empty() {
+            return self.empty_state(cx).into_any_element();
+        }
+        let kit_surface = self.ensure_block_kit(cx);
         v_flex()
             .id(SharedString::from("search-results-remote"))
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
-            .children(hits)
-            .when_some(error, |list, err| {
-                list.child(
-                    h_flex()
-                        .debug_selector(|| "search-remote-messages-error".to_owned())
-                        .justify_center()
-                        .items_center()
-                        .gap_1p5()
-                        .px_4()
-                        .pt_3()
-                        .text_xs()
-                        .text_color(danger)
-                        .child(
-                            Icon::new(IconName::TriangleAlert)
-                                .size(px(14.))
-                                .text_color(danger),
-                        )
-                        .child(format!("Could not load more results: {err}")),
+            .w_full()
+            .on_scroll(|_, _, _| crate::perf::record_scroll_activity())
+            .child(
+                list(
+                    self.remote_messages_list.clone(),
+                    cx.processor(move |this, ix, window, cx| {
+                        this.render_remote_message_list_item(ix, &kit_surface, window, cx)
+                    }),
                 )
-            })
-            .when(has_more, |list| {
-                list.child(
-                    h_flex().justify_center().py_3().child(
-                        Button::new("search-remote-more")
-                            .outline()
-                            .with_size(Size::Small)
-                            .label(if loading {
-                                "Loading…"
-                            } else {
-                                "Load more from Slack"
+                .flex_1()
+                .min_h_0()
+                .w_full(),
+            )
+            .into_any_element()
+    }
+
+    fn render_transcript_list_item(
+        &self,
+        ix: usize,
+        query_for_click: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(hit) = self.transcript_results.get(ix) else {
+            return div().into_any_element();
+        };
+        let theme = cx.theme();
+        let (muted, border, fg, link_color, hover, pill_bg) = (
+            theme.muted_foreground,
+            theme.border,
+            theme.foreground,
+            theme.link,
+            theme.accent,
+            theme.secondary.opacity(0.6),
+        );
+        let seg = &hit.segment;
+        let is_foreign = hit.workspace != self.workspace;
+        let show_ws_badge = self.scope == SearchScope::AllWorkspaces || is_foreign;
+        let ws_label = hit
+            .workspace_name
+            .clone()
+            .unwrap_or_else(|| hit.workspace.to_string());
+        let ch_label = if !is_foreign {
+            self.fixtures
+                .conversation(&seg.channel)
+                .map(|c| self.fixtures.conversation_label(c))
+                .or_else(|| hit.channel_name.clone())
+                .unwrap_or_else(|| seg.channel.to_string())
+        } else {
+            hit.channel_name
+                .clone()
+                .unwrap_or_else(|| seg.channel.to_string())
+        };
+        let speaker = if !is_foreign {
+            seg.speaker_id
+                .as_ref()
+                .map(|u| self.fixtures.user_name(u).to_owned())
+                .or_else(|| hit.speaker_name.clone())
+                .unwrap_or_else(|| "Speaker".to_owned())
+        } else {
+            hit.speaker_name
+                .clone()
+                .or_else(|| seg.speaker_id.as_ref().map(|u| u.to_string()))
+                .unwrap_or_else(|| "Speaker".to_owned())
+        };
+        let avatar = match (&seg.speaker_id, is_foreign) {
+            (Some(uid), false) => crate::avatars::user_chip(&self.fixtures, uid, 28.),
+            _ => div()
+                .size(px(28.))
+                .rounded_md()
+                .bg(pill_bg)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    Icon::new(IconName::Headphones)
+                        .size(px(14.))
+                        .text_color(muted),
+                ),
+        };
+        let ts = Ts::from(format!("{}.000000", seg.at_ms.div_euclid(1_000)));
+        let stamp = list_stamp(&ts);
+        let lang_badge = seg.lang.as_deref().map(|l| l.to_ascii_uppercase());
+        let workspace_id = hit.workspace.clone();
+        let call_id = seg.call_id.clone();
+        let channel = seg.channel.clone();
+        let seg_id = seg.id;
+        let hl_query = query_for_click.map(str::to_owned);
+        h_flex()
+            .id(("search-transcript", ix))
+            .debug_selector(move || format!("search-transcript-{ix}"))
+            .w_full()
+            .min_w_0()
+            .items_start()
+            .gap_3()
+            .px_4()
+            .py_3()
+            .border_b_1()
+            .border_color(border)
+            .cursor_pointer()
+            .hover(move |el| el.bg(hover))
+            .child(div().flex_none().mt(px(2.)).child(avatar))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_1p5()
+                            .when(show_ws_badge, |row| {
+                                row.child(
+                                    div()
+                                        .px_1p5()
+                                        .py(px(1.))
+                                        .rounded(px(4.))
+                                        .bg(link_color.opacity(0.14))
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(link_color)
+                                        .child(ws_label),
+                                )
                             })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if !this.remote_messages_loading {
-                                    this.request_remote_messages(next_page, cx);
-                                }
-                            })),
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(fg)
+                                    .child(speaker),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(format!("in {ch_label} \u{b7} {stamp}")),
+                            )
+                            .when_some(lang_badge, |row, code| {
+                                row.child(
+                                    div()
+                                        .px_1p5()
+                                        .py(px(1.))
+                                        .rounded(px(4.))
+                                        .bg(link_color.opacity(0.14))
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(link_color)
+                                        .child(code),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_sm()
+                            .line_height(px(20.))
+                            .text_color(fg)
+                            .child(seg.text.clone()),
                     ),
-                )
-            })
+            )
+            .on_click(cx.listener(move |_, _, _, cx| {
+                if is_foreign {
+                    cx.emit(SearchEvent::OpenTranscriptInWorkspace {
+                        workspace: workspace_id.clone(),
+                        call_id: call_id.clone(),
+                        channel: channel.clone(),
+                        highlight_segment_id: Some(seg_id),
+                        highlight_query: hl_query.clone(),
+                    });
+                } else {
+                    cx.emit(SearchEvent::OpenTranscript {
+                        call_id: call_id.clone(),
+                        channel: channel.clone(),
+                        highlight_segment_id: Some(seg_id),
+                        highlight_query: hl_query.clone(),
+                    });
+                }
+            }))
             .into_any_element()
     }
 
@@ -1508,169 +1727,8 @@ impl SearchView {
                 .child(self.empty_state(cx))
                 .into_any_element();
         }
-        let theme = cx.theme();
-        let (muted, border, fg, link_color, hover, pill_bg) = (
-            theme.muted_foreground,
-            theme.border,
-            theme.foreground,
-            theme.link,
-            theme.accent,
-            theme.secondary.opacity(0.6),
-        );
         let free_query = self.free_text_query();
         let query_for_click = (!free_query.is_empty()).then_some(free_query);
-        let rows: Vec<_> = self
-            .transcript_results
-            .iter()
-            .enumerate()
-            .map(|(ix, hit)| {
-                let seg = &hit.segment;
-                let is_foreign = hit.workspace != self.workspace;
-                let show_ws_badge = self.scope == SearchScope::AllWorkspaces || is_foreign;
-                let ws_label = hit
-                    .workspace_name
-                    .clone()
-                    .unwrap_or_else(|| hit.workspace.to_string());
-                let ch_label = if !is_foreign {
-                    self.fixtures
-                        .conversation(&seg.channel)
-                        .map(|c| self.fixtures.conversation_label(c))
-                        .or_else(|| hit.channel_name.clone())
-                        .unwrap_or_else(|| seg.channel.to_string())
-                } else {
-                    hit.channel_name
-                        .clone()
-                        .unwrap_or_else(|| seg.channel.to_string())
-                };
-                let speaker = if !is_foreign {
-                    seg.speaker_id
-                        .as_ref()
-                        .map(|u| self.fixtures.user_name(u).to_owned())
-                        .or_else(|| hit.speaker_name.clone())
-                        .unwrap_or_else(|| "Speaker".to_owned())
-                } else {
-                    hit.speaker_name
-                        .clone()
-                        .or_else(|| seg.speaker_id.as_ref().map(|u| u.to_string()))
-                        .unwrap_or_else(|| "Speaker".to_owned())
-                };
-                let avatar = match (&seg.speaker_id, is_foreign) {
-                    (Some(uid), false) => crate::avatars::user_chip(&self.fixtures, uid, 28.),
-                    _ => div()
-                        .size(px(28.))
-                        .rounded_md()
-                        .bg(pill_bg)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            Icon::new(IconName::Headphones)
-                                .size(px(14.))
-                                .text_color(muted),
-                        ),
-                };
-                let ts = Ts::from(format!("{}.000000", seg.at_ms.div_euclid(1_000)));
-                let stamp = list_stamp(&ts);
-                let lang_badge = seg.lang.as_deref().map(|l| l.to_ascii_uppercase());
-                let workspace_id = hit.workspace.clone();
-                let call_id = seg.call_id.clone();
-                let channel = seg.channel.clone();
-                let seg_id = seg.id;
-                let hl_query = query_for_click.clone();
-                h_flex()
-                    .id(("search-transcript", ix))
-                    .debug_selector(move || format!("search-transcript-{ix}"))
-                    .w_full()
-                    .min_w_0()
-                    .items_start()
-                    .gap_3()
-                    .px_4()
-                    .py_3()
-                    .border_b_1()
-                    .border_color(border)
-                    .cursor_pointer()
-                    .hover(move |el| el.bg(hover))
-                    .child(div().flex_none().mt(px(2.)).child(avatar))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_1()
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .flex_wrap()
-                                    .gap_1p5()
-                                    .when(show_ws_badge, |row| {
-                                        row.child(
-                                            div()
-                                                .px_1p5()
-                                                .py(px(1.))
-                                                .rounded(px(4.))
-                                                .bg(link_color.opacity(0.14))
-                                                .text_xs()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(link_color)
-                                                .child(ws_label),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(fg)
-                                            .child(speaker),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .child(format!("in {ch_label} \u{b7} {stamp}")),
-                                    )
-                                    .when_some(lang_badge, |row, code| {
-                                        row.child(
-                                            div()
-                                                .px_1p5()
-                                                .py(px(1.))
-                                                .rounded(px(4.))
-                                                .bg(link_color.opacity(0.14))
-                                                .text_xs()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(link_color)
-                                                .child(code),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .text_sm()
-                                    .line_height(px(20.))
-                                    .text_color(fg)
-                                    .child(seg.text.clone()),
-                            ),
-                    )
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        if is_foreign {
-                            cx.emit(SearchEvent::OpenTranscriptInWorkspace {
-                                workspace: workspace_id.clone(),
-                                call_id: call_id.clone(),
-                                channel: channel.clone(),
-                                highlight_segment_id: Some(seg_id),
-                                highlight_query: hl_query.clone(),
-                            });
-                        } else {
-                            cx.emit(SearchEvent::OpenTranscript {
-                                call_id: call_id.clone(),
-                                channel: channel.clone(),
-                                highlight_segment_id: Some(seg_id),
-                                highlight_query: hl_query.clone(),
-                            });
-                        }
-                    }))
-            })
-            .collect();
         v_flex()
             .flex_1()
             .min_h_0()
@@ -1680,75 +1738,102 @@ impl SearchView {
                     .id(SharedString::from("search-transcripts-local"))
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .children(rows),
+                    .w_full()
+                    .on_scroll(|_, _, _| crate::perf::record_scroll_activity())
+                    .child(
+                        list(
+                            self.transcripts_list.clone(),
+                            cx.processor(move |this, ix, _, cx| {
+                                this.render_transcript_list_item(ix, query_for_click.as_deref(), cx)
+                            }),
+                        )
+                        .flex_1()
+                        .min_h_0()
+                        .w_full(),
+                    ),
             )
             .into_any_element()
+    }
+
+    fn render_file_list_item(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(file) = self.remote_files.get(ix) {
+            return self.file_hit_row(ix, file, cx).into_any_element();
+        }
+        if ix == self.remote_files.len() && self.has_remote_files_footer() {
+            let has_more = self.remote_files_page < self.remote_files_pages;
+            let next_page = self.remote_files_page + 1;
+            let loading = self.remote_files_loading;
+            let error = self.remote_files_error.clone();
+            let danger = cx.theme().danger;
+            return v_flex()
+                .w_full()
+                .when_some(error, |col, err| {
+                    col.child(
+                        h_flex()
+                            .debug_selector(|| "search-remote-files-error".to_owned())
+                            .justify_center()
+                            .items_center()
+                            .gap_1p5()
+                            .px_4()
+                            .pt_3()
+                            .text_xs()
+                            .text_color(danger)
+                            .child(
+                                Icon::new(IconName::TriangleAlert)
+                                    .size(px(14.))
+                                    .text_color(danger),
+                            )
+                            .child(format!("Could not load more files: {err}")),
+                    )
+                })
+                .when(has_more, |col| {
+                    col.child(
+                        h_flex().justify_center().py_3().child(
+                            Button::new("search-files-more")
+                                .debug_selector(|| "search-files-more".to_owned())
+                                .outline()
+                                .with_size(Size::Small)
+                                .label(if loading {
+                                    "Loading…"
+                                } else {
+                                    "Load more files"
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !this.remote_files_loading {
+                                        this.request_remote_files(next_page, cx);
+                                    }
+                                })),
+                        ),
+                    )
+                })
+                .into_any_element();
+        }
+        div().into_any_element()
     }
 
     fn render_files(&self, cx: &mut Context<Self>) -> AnyElement {
         if self.remote_files.is_empty() {
             return self.empty_state(cx).into_any_element();
         }
-        let rows: Vec<_> = self
-            .remote_files
-            .iter()
-            .enumerate()
-            .map(|(ix, file)| self.file_hit_row(ix, file, cx))
-            .collect();
-        let has_more = self.remote_files_page < self.remote_files_pages;
-        let next_page = self.remote_files_page + 1;
-        let loading = self.remote_files_loading;
-        let error = self.remote_files_error.clone();
-        let danger = cx.theme().danger;
         v_flex()
             .id(SharedString::from("search-files-remote"))
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
-            .children(rows)
-            .when_some(error, |list, err| {
-                list.child(
-                    h_flex()
-                        .debug_selector(|| "search-remote-files-error".to_owned())
-                        .justify_center()
-                        .items_center()
-                        .gap_1p5()
-                        .px_4()
-                        .pt_3()
-                        .text_xs()
-                        .text_color(danger)
-                        .child(
-                            Icon::new(IconName::TriangleAlert)
-                                .size(px(14.))
-                                .text_color(danger),
-                        )
-                        .child(format!("Could not load more files: {err}")),
+            .w_full()
+            .on_scroll(|_, _, _| crate::perf::record_scroll_activity())
+            .child(
+                list(
+                    self.files_list.clone(),
+                    cx.processor(|this, ix, _, cx| this.render_file_list_item(ix, cx)),
                 )
-            })
-            .when(has_more, |list| {
-                list.child(
-                    h_flex().justify_center().py_3().child(
-                        Button::new("search-files-more")
-                            .outline()
-                            .with_size(Size::Small)
-                            .label(if loading {
-                                "Loading…"
-                            } else {
-                                "Load more files"
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if !this.remote_files_loading {
-                                    this.request_remote_files(next_page, cx);
-                                }
-                            })),
-                    ),
-                )
-            })
+                .flex_1()
+                .min_h_0()
+                .w_full(),
+            )
             .into_any_element()
     }
 
-    fn render_channels(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_channel_rows(&self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let theme = cx.theme();
         let (muted, border, hover, fg) = (
             theme.muted_foreground,
@@ -1756,26 +1841,11 @@ impl SearchView {
             theme.accent,
             theme.foreground,
         );
-        let channels = &self.cached_channels;
-        if channels.is_empty() {
-            return v_flex()
-                .flex_1()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(muted)
-                        .child("No matching channels"),
-                )
-                .into_any_element();
-        }
-        v_flex()
-            .id(SharedString::from("search-channels-list"))
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .children(channels.iter().enumerate().map(|(ix, ch)| {
+        let end = range.end.min(self.cached_channels.len());
+        let start = range.start.min(end);
+        (start..end)
+            .map(|ix| {
+                let ch = &self.cached_channels[ix];
                 let id = ch.id.clone();
                 let icon = if ch.is_private {
                     IconName::Lock
@@ -1793,15 +1863,16 @@ impl SearchView {
                 h_flex()
                     .id(("search-ch", ix))
                     .debug_selector(move || format!("search-ch-{ix}"))
+                    .w_full()
+                    .h(px(UNIFORM_TWO_LINE_ROW_HEIGHT))
                     .items_center()
                     .gap_3()
                     .px_4()
-                    .py_2p5()
                     .border_b_1()
                     .border_color(border)
                     .cursor_pointer()
-                    .hover(|el| el.bg(hover))
-                    .child(Icon::new(icon).size(px(16.)).text_color(muted))
+                    .hover(move |el| el.bg(hover))
+                    .child(Icon::new(icon).size(px(16.)).text_color(muted).flex_none())
                     .child(
                         v_flex()
                             .flex_1()
@@ -1820,20 +1891,14 @@ impl SearchView {
                     .on_click(cx.listener(move |_, _, _, cx| {
                         cx.emit(SearchEvent::OpenChannel(id.clone()));
                     }))
-            }))
-            .into_any_element()
+                    .into_any_element()
+            })
+            .collect()
     }
 
-    fn render_people(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let (muted, border, hover, fg) = (
-            theme.muted_foreground,
-            theme.border,
-            theme.accent,
-            theme.foreground,
-        );
-        let people = &self.cached_people;
-        if people.is_empty() {
+    fn render_channels(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.cached_channels.is_empty() {
+            let muted = cx.theme().muted_foreground;
             return v_flex()
                 .flex_1()
                 .items_center()
@@ -1842,16 +1907,35 @@ impl SearchView {
                     div()
                         .text_sm()
                         .text_color(muted)
-                        .child("No matching people"),
+                        .child("No matching channels"),
                 )
                 .into_any_element();
         }
-        v_flex()
-            .id(SharedString::from("search-people-list"))
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .children(people.iter().enumerate().map(|(ix, user)| {
+        uniform_list(
+            "search-channels-list",
+            self.cached_channels.len(),
+            cx.processor(|this, range: Range<usize>, _, cx| this.render_channel_rows(range, cx)),
+        )
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .track_scroll(&self.channels_scroll)
+        .into_any_element()
+    }
+
+    fn render_person_rows(&self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let theme = cx.theme();
+        let (muted, border, hover, fg) = (
+            theme.muted_foreground,
+            theme.border,
+            theme.accent,
+            theme.foreground,
+        );
+        let end = range.end.min(self.cached_people.len());
+        let start = range.start.min(end);
+        (start..end)
+            .map(|ix| {
+                let user = &self.cached_people[ix];
                 let uid = user.id.clone();
                 let name = self.fixtures.name_of(user).to_owned();
                 let title = user.profile.title.clone().unwrap_or_default();
@@ -1859,14 +1943,15 @@ impl SearchView {
                 h_flex()
                     .id(("search-person", ix))
                     .debug_selector(move || format!("search-person-{ix}"))
+                    .w_full()
+                    .h(px(UNIFORM_TWO_LINE_ROW_HEIGHT))
                     .items_center()
                     .gap_3()
                     .px_4()
-                    .py_2()
                     .border_b_1()
                     .border_color(border)
                     .cursor_pointer()
-                    .hover(|el| el.bg(hover))
+                    .hover(move |el| el.bg(hover))
                     .child(avatar)
                     .child(
                         v_flex()
@@ -1886,48 +1971,66 @@ impl SearchView {
                     .on_click(cx.listener(move |_, _, _, cx| {
                         cx.emit(SearchEvent::OpenProfile(uid.clone()));
                     }))
-            }))
-            .into_any_element()
+                    .into_any_element()
+            })
+            .collect()
     }
 
-    fn render_dms(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_people(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.cached_people.is_empty() {
+            let muted = cx.theme().muted_foreground;
+            return v_flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(muted)
+                        .child("No matching people"),
+                )
+                .into_any_element();
+        }
+        uniform_list(
+            "search-people-list",
+            self.cached_people.len(),
+            cx.processor(|this, range: Range<usize>, _, cx| this.render_person_rows(range, cx)),
+        )
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .track_scroll(&self.people_scroll)
+        .into_any_element()
+    }
+
+    fn render_dm_rows(&self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let theme = cx.theme();
-        let (muted, border, hover, fg, bg) = (
-            theme.muted_foreground,
+        let (border, hover, fg, bg) = (
             theme.border,
             theme.accent,
             theme.foreground,
             theme.background,
         );
-        let dms = &self.cached_dms;
-        if dms.is_empty() {
-            return v_flex()
-                .flex_1()
-                .items_center()
-                .justify_center()
-                .child(div().text_sm().text_color(muted).child("No matching DMs"))
-                .into_any_element();
-        }
-        v_flex()
-            .id(SharedString::from("search-dms-list"))
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .children(dms.iter().enumerate().map(|(ix, dm)| {
+        let end = range.end.min(self.cached_dms.len());
+        let start = range.start.min(end);
+        (start..end)
+            .map(|ix| {
+                let dm = &self.cached_dms[ix];
                 let id = dm.id.clone();
                 let label = self.fixtures.conversation_label(dm);
                 let avatar = crate::avatars::conversation_avatar(&self.fixtures, dm, 28., bg, cx);
                 h_flex()
                     .id(("search-dm", ix))
                     .debug_selector(move || format!("search-dm-{ix}"))
+                    .w_full()
+                    .h(px(UNIFORM_DM_ROW_HEIGHT))
                     .items_center()
                     .gap_3()
                     .px_4()
-                    .py_2()
                     .border_b_1()
                     .border_color(border)
                     .cursor_pointer()
-                    .hover(|el| el.bg(hover))
+                    .hover(move |el| el.bg(hover))
                     .child(avatar)
                     .child(
                         div()
@@ -1940,24 +2043,48 @@ impl SearchView {
                     .on_click(cx.listener(move |_, _, _, cx| {
                         cx.emit(SearchEvent::OpenChannel(id.clone()));
                     }))
-            }))
-            .into_any_element()
+                    .into_any_element()
+            })
+            .collect()
+    }
+
+    fn render_dms(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.cached_dms.is_empty() {
+            let muted = cx.theme().muted_foreground;
+            return v_flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .child(div().text_sm().text_color(muted).child("No matching DMs"))
+                .into_any_element();
+        }
+        uniform_list(
+            "search-dms-list",
+            self.cached_dms.len(),
+            cx.processor(|this, range: Range<usize>, _, cx| this.render_dm_rows(range, cx)),
+        )
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .track_scroll(&self.dms_scroll)
+        .into_any_element()
     }
 }
 
 impl Render for SearchView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tab = self.tab;
         let _perf = crate::perf::RenderTimer::start("SearchView", move || format!("tab={tab:?}"));
         self.ensure_tab_caches();
+        self.sync_lists_for_render();
         self.reset_block_kit_if_stale(cx);
         let header = self.header(cx);
         let body = match (self.tab, self.source) {
             (SearchTab::Channels, _) => self.render_channels(cx),
             (SearchTab::People, _) => self.render_people(cx),
             (SearchTab::Dms, _) => self.render_dms(cx),
-            (SearchTab::Messages, SearchSource::Local) => self.render_local_messages(window, cx),
-            (SearchTab::Messages, SearchSource::Remote) => self.render_remote_messages(window, cx),
+            (SearchTab::Messages, SearchSource::Local) => self.render_local_messages(cx),
+            (SearchTab::Messages, SearchSource::Remote) => self.render_remote_messages(cx),
             (SearchTab::Transcripts, _) => self.render_transcripts(cx),
             (SearchTab::Files, _) => self.render_files(cx),
         };
