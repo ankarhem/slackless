@@ -407,6 +407,31 @@ impl Store {
         load_conversation(&self.conn, workspace, id)
     }
 
+    /// Updates `last_read` on an already-stored conversation inside a single `IMMEDIATE` write
+    /// transaction, preserving all other stored fields and preventing lost updates against
+    /// concurrent writers. Returns `Ok(true)` if the row existed and was updated, or `Ok(false)`
+    /// without inserting when no conversation row exists for `(workspace, channel)`.
+    pub fn set_conversation_last_read(
+        &mut self,
+        workspace: &TeamId,
+        channel: &ChannelId,
+        ts: &Ts,
+    ) -> Result<bool> {
+        self.ensure_writable()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(mut conv) = load_conversation(&tx, workspace, channel)? else {
+            tx.commit()?;
+            return Ok(false);
+        };
+        conv.last_read = Some(ts.clone());
+        upsert_conversation_in_tx(&tx, workspace, &conv, now_epoch_secs())?;
+        tx.commit()?;
+        self.bump_message_revision();
+        Ok(true)
+    }
+
     /// A `conversations.info` refresh of a stored conversation: overlays `fresh` without
     /// clobbering richer stored fields ([`Conversation::merge`]). A conversation not yet
     /// stored is inserted as-is.
@@ -1094,5 +1119,65 @@ fn resolve_alias<'a>(
             },
             None => return is_standard(target).then_some(ResolvedEmoji::Alias(target)),
         }
+    }
+}
+
+#[cfg(test)]
+mod conversation_last_read_tests {
+    use super::*;
+    use crate::types::TopicPurpose;
+
+    #[test]
+    fn set_conversation_last_read_updates_in_place_and_noops_when_absent() {
+        let mut store = Store::open_in_memory().expect("in-memory store");
+        let ws = TeamId::from("T1");
+        let ch = ChannelId::from("C_ENG");
+        let ts = Ts::from("1700000123.000100");
+
+        // Absent row: returns false and does not insert a synthetic conversation.
+        assert!(
+            !store
+                .set_conversation_last_read(&ws, &ch, &ts)
+                .expect("absent noop")
+        );
+        assert!(store.conversation(&ws, &ch).expect("read absent").is_none());
+
+        // Existing row: updates `last_read` while preserving every other stored field.
+        let seeded = Conversation {
+            id: ch.clone(),
+            name: Some("eng".to_owned()),
+            is_channel: true,
+            is_member: true,
+            num_members: Some(42),
+            unread_count_display: Some(3),
+            topic: Some(TopicPurpose {
+                value: "Release train".to_owned(),
+                creator: None,
+                last_set: None,
+            }),
+            ..Conversation::default()
+        };
+        store
+            .upsert_conversation(&ws, &seeded)
+            .expect("seed conversation");
+
+        assert!(
+            store
+                .set_conversation_last_read(&ws, &ch, &ts)
+                .expect("update last_read")
+        );
+        let updated = store
+            .conversation(&ws, &ch)
+            .expect("read updated")
+            .expect("row exists");
+        assert_eq!(updated.last_read, Some(ts));
+        assert_eq!(updated.name.as_deref(), Some("eng"));
+        assert!(updated.is_member);
+        assert_eq!(updated.num_members, Some(42));
+        assert_eq!(updated.unread_count_display, Some(3));
+        assert_eq!(
+            updated.topic.as_ref().map(|t| t.value.as_str()),
+            Some("Release train")
+        );
     }
 }

@@ -176,6 +176,7 @@ impl Store {
                 "SELECT id, name, kind, is_archived, is_member, json
                  FROM conversation
                  WHERE workspace_id = ?1 AND name = ?2 COLLATE NOCASE
+                 ORDER BY is_archived ASC, is_member DESC, id ASC
                  LIMIT 1",
             )?
             .query_row(
@@ -207,6 +208,10 @@ impl Store {
                  AND (name = ?2 COLLATE NOCASE
                       OR display_name = ?2 COLLATE NOCASE
                       OR real_name = ?2 COLLATE NOCASE)
+               ORDER BY deleted ASC,
+                        COALESCE(name = ?2 COLLATE NOCASE, 0) DESC,
+                        COALESCE(display_name = ?2 COLLATE NOCASE, 0) DESC,
+                        id ASC
                LIMIT 1"#,
         )?;
         Ok(stmt
@@ -829,5 +834,179 @@ mod tests {
         );
         assert!(searched_ids.contains(&"F_SHARED"));
         assert!(searched_ids.contains(&"F_STANDALONE"));
+    }
+
+    #[test]
+    fn resolve_channel_prefers_active_member_across_insertion_orders() {
+        let ws = TeamId::from("T1");
+        let make_conv = |id: &str, name: &str, is_archived: bool, is_member: bool| Conversation {
+            id: ChannelId::from(id),
+            name: Some(name.to_owned()),
+            is_channel: true,
+            is_archived,
+            is_member,
+            ..Conversation::default()
+        };
+
+        // Order 1: archived (smaller id) inserted first, then active non-member, then active member.
+        {
+            let mut store = Store::open_in_memory().expect("store");
+            store
+                .upsert_conversations(
+                    &ws,
+                    &[
+                        make_conv("C_A_ARCHIVED", "ops", true, true),
+                        make_conv("C_B_NONMEMBER", "ops", false, false),
+                        make_conv("C_C_ACTIVE_MEMBER", "ops", false, true),
+                    ],
+                )
+                .expect("upsert");
+            let resolved = store
+                .resolve_channel(&ws, "#ops")
+                .expect("resolve")
+                .expect("found");
+            assert_eq!(resolved.id, ChannelId::from("C_C_ACTIVE_MEMBER"));
+        }
+
+        // Order 2: active member inserted first, then archived with smaller id.
+        {
+            let mut store = Store::open_in_memory().expect("store");
+            store
+                .upsert_conversations(
+                    &ws,
+                    &[
+                        make_conv("C_Z_ACTIVE", "ops", false, true),
+                        make_conv("C_A_ARCHIVED", "ops", true, true),
+                    ],
+                )
+                .expect("upsert");
+            let resolved = store
+                .resolve_channel(&ws, "OPS")
+                .expect("resolve")
+                .expect("found");
+            assert_eq!(resolved.id, ChannelId::from("C_Z_ACTIVE"));
+        }
+
+        // When only an archived channel exists, it is still returned.
+        {
+            let mut store = Store::open_in_memory().expect("store");
+            store
+                .upsert_conversation(&ws, &make_conv("C_ONLY_ARCHIVED", "legacy", true, false))
+                .expect("upsert");
+            let resolved = store
+                .resolve_channel(&ws, "legacy")
+                .expect("resolve")
+                .expect("found");
+            assert_eq!(resolved.id, ChannelId::from("C_ONLY_ARCHIVED"));
+        }
+    }
+
+    #[test]
+    fn resolve_user_prefers_active_and_handle_match_across_insertion_orders() {
+        let ws = TeamId::from("T1");
+        let make_user =
+            |id: &str, name: &str, display: Option<&str>, real: Option<&str>, deleted: bool| User {
+                id: UserId::from(id),
+                name: name.to_owned(),
+                real_name: real.map(str::to_owned),
+                deleted,
+                profile: crate::types::Profile {
+                    display_name: display.map(str::to_owned),
+                    ..Default::default()
+                },
+                ..User::default()
+            };
+
+        // Order 1: deleted user (smaller id) inserted first, then active user.
+        {
+            let mut store = Store::open_in_memory().expect("store");
+            store
+                .upsert_users(
+                    &ws,
+                    &[
+                        make_user("U_A_DELETED", "alice", Some("alice"), None, true),
+                        make_user("U_Z_ACTIVE", "alice", Some("Alice"), None, false),
+                    ],
+                )
+                .expect("upsert");
+            assert_eq!(
+                store.resolve_user(&ws, "alice").expect("resolve"),
+                Some(UserId::from("U_Z_ACTIVE"))
+            );
+        }
+
+        // Order 2: active user inserted first, then deleted user with smaller id.
+        {
+            let mut store = Store::open_in_memory().expect("store");
+            store
+                .upsert_users(
+                    &ws,
+                    &[
+                        make_user("U_Z_ACTIVE", "alice", Some("Alice"), None, false),
+                        make_user("U_A_DELETED", "alice", Some("alice"), None, true),
+                    ],
+                )
+                .expect("upsert");
+            assert_eq!(
+                store.resolve_user(&ws, "ALICE").expect("resolve"),
+                Some(UserId::from("U_Z_ACTIVE"))
+            );
+        }
+
+        // Tie-breaking among active users: handle > display_name > real_name > id ASC.
+        {
+            let mut store = Store::open_in_memory().expect("store");
+            store
+                .upsert_users(
+                    &ws,
+                    &[
+                        make_user("U_A_REAL", "rsmith", None, Some("bob"), false),
+                        make_user("U_B_DISP", "bsmith", Some("bob"), None, false),
+                        make_user("U_C_NAME", "bob", None, None, false),
+                    ],
+                )
+                .expect("upsert");
+            assert_eq!(
+                store.resolve_user(&ws, "bob").expect("resolve"),
+                Some(UserId::from("U_C_NAME"))
+            );
+        }
+        {
+            let mut store = Store::open_in_memory().expect("store");
+            store
+                .upsert_users(
+                    &ws,
+                    &[
+                        make_user("U_A_REAL", "rsmith", None, Some("bob"), false),
+                        make_user("U_B_DISP", "bsmith", Some("bob"), None, false),
+                    ],
+                )
+                .expect("upsert");
+            assert_eq!(
+                store.resolve_user(&ws, "bob").expect("resolve"),
+                Some(UserId::from("U_B_DISP"))
+            );
+        }
+
+        // NULL display_name vs empty-string display_name: neither matches display_name, so
+        // SQLite NULL ordering must not penalize `display_name = None` behind `Some("")`;
+        // `U_A` must win by `id ASC` in both insertion orders.
+        for users in [
+            [
+                make_user("U_A", "asmith", None, Some("bob"), false),
+                make_user("U_Z", "zsmith", Some(""), Some("bob"), false),
+            ],
+            [
+                make_user("U_Z", "zsmith", Some(""), Some("bob"), false),
+                make_user("U_A", "asmith", None, Some("bob"), false),
+            ],
+        ] {
+            let mut store = Store::open_in_memory().expect("store");
+            store.upsert_users(&ws, &users).expect("upsert");
+            assert_eq!(
+                store.resolve_user(&ws, "bob").expect("resolve"),
+                Some(UserId::from("U_A"))
+            );
+        }
     }
 }

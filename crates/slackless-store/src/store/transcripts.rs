@@ -86,6 +86,14 @@ fn escape_like_prefix(raw: &str) -> String {
     out
 }
 
+fn decode_file_cues(raw: &str) -> Vec<crate::types::TranscriptCue> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    serde_json::from_str(trimmed).unwrap_or_default()
+}
+
 fn row_to_segment(row: &rusqlite::Row<'_>) -> rusqlite::Result<HuddleTranscriptSegment> {
     let channel_s: String = row.get(1)?;
     let thread_s: Option<String> = row.get(3)?;
@@ -408,5 +416,321 @@ impl Store {
             self.bump_message_revision();
         }
         Ok(deleted)
+    }
+
+    /// List persisted `file_transcript` entries for `workspace` (newest updated first), joined
+    /// with the newest live carrying message (`NEWEST_FILE_CARRIER_JOIN` when `channel` is `None`,
+    /// or the newest live message in `channel` when `Some`).
+    ///
+    /// Transcripts whose only carrying messages have `deleted = 1` are excluded; unattached
+    /// transcripts (no `message_file` rows) are included when `channel` is `None`.
+    pub fn list_file_transcripts(
+        &self,
+        workspace: &TeamId,
+        channel: Option<&ChannelId>,
+        since_secs: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<WorkspaceFileTranscript>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut bind: Vec<SqlValue> = vec![SqlValue::Text(workspace.as_str().to_owned())];
+        let mut sql = if let Some(ch) = channel {
+            bind.push(SqlValue::Text(ch.as_str().to_owned()));
+            let ch_param = bind.len();
+            format!(
+                "SELECT ft.file_id, ft.source, ft.text, ft.cues_json, ft.updated_at,
+                        carrier.channel_id, carrier.ts
+                 FROM file_transcript ft
+                 JOIN message_current carrier ON carrier.id = (
+                     SELECT mf.message_id
+                     FROM message_file mf
+                     JOIN message_current mc ON mc.id = mf.message_id
+                     WHERE mf.workspace_id = ft.workspace_id
+                       AND mf.file_id = ft.file_id
+                       AND mc.channel_id = ?{ch_param}
+                       AND mc.deleted = 0
+                     ORDER BY mc.ts_key DESC
+                     LIMIT 1
+                 )
+                 WHERE ft.workspace_id = ?1"
+            )
+        } else {
+            format!(
+                "SELECT ft.file_id, ft.source, ft.text, ft.cues_json, ft.updated_at,
+                        carrier.channel_id, carrier.ts
+                 FROM file_transcript ft
+                 {NEWEST_FILE_CARRIER_JOIN}
+                 WHERE ft.workspace_id = ?1"
+            )
+        };
+        if let Some(cutoff) = since_secs {
+            bind.push(SqlValue::Integer(cutoff));
+            sql.push_str(&format!(" AND ft.updated_at >= ?{}", bind.len()));
+        }
+        bind.push(SqlValue::Integer(super::sql_limit(limit)));
+        sql.push_str(&format!(
+            " ORDER BY ft.updated_at DESC, ft.file_id ASC LIMIT ?{}",
+            bind.len()
+        ));
+
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let rows = stmt.query_map(params_from_iter(bind), |r| {
+            let fid: String = r.get(0)?;
+            let source: String = r.get(1)?;
+            let text: String = r.get(2)?;
+            let cues_raw: String = r.get(3)?;
+            let updated_at: i64 = r.get(4)?;
+            let ch: Option<String> = r.get(5)?;
+            let message_ts: Option<String> = r.get(6)?;
+            Ok(WorkspaceFileTranscript {
+                workspace: workspace.clone(),
+                transcript: StoredFileTranscript {
+                    file_id: crate::types::FileId::from(fid),
+                    source,
+                    text,
+                    cues: decode_file_cues(&cues_raw),
+                    updated_at,
+                },
+                channel: ch.map(ChannelId::from),
+                message_ts: message_ts.map(Ts::from),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+}
+
+#[cfg(test)]
+mod list_file_transcripts_tests {
+    use super::*;
+    use crate::types::{File, FileId, TranscriptCue};
+
+    #[test]
+    fn list_file_transcripts_excludes_deleted_only_and_populates_channel_metadata() {
+        let mut store = Store::open_in_memory().expect("in-memory store");
+        let ws = TeamId::from("T1");
+        let ch_eng = ChannelId::from("C_ENG");
+        let ch_other = ChannelId::from("C_OTHER");
+
+        let del_msg = Message {
+            ts: Ts::from("1700000100.000100"),
+            text: "deleted clip".into(),
+            files: vec![File {
+                id: FileId::from("F_DEL"),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let live_msg = Message {
+            ts: Ts::from("1700000200.000100"),
+            text: "live clip".into(),
+            files: vec![File {
+                id: FileId::from("F_LIVE"),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let shared_newer_msg = Message {
+            ts: Ts::from("1700000300.000100"),
+            text: "shared newer".into(),
+            files: vec![File {
+                id: FileId::from("F_LIVE"),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let partial_del_eng_msg = Message {
+            ts: Ts::from("1700000150.000100"),
+            text: "deleted in eng only".into(),
+            files: vec![File {
+                id: FileId::from("F_PARTIAL_DEL"),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let partial_live_other_msg = Message {
+            ts: Ts::from("1700000250.000100"),
+            text: "still live in other".into(),
+            files: vec![File {
+                id: FileId::from("F_PARTIAL_DEL"),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        store
+            .upsert_messages(
+                &ws,
+                &ch_eng,
+                &[
+                    del_msg.clone(),
+                    live_msg.clone(),
+                    partial_del_eng_msg.clone(),
+                ],
+            )
+            .expect("upsert eng");
+        store
+            .upsert_messages(
+                &ws,
+                &ch_other,
+                &[shared_newer_msg.clone(), partial_live_other_msg.clone()],
+            )
+            .expect("upsert other");
+
+        store
+            .upsert_file_transcript(&ws, &FileId::from("F_DEL"), "whisper", "secret deleted")
+            .expect("del transcript");
+        store
+            .upsert_file_transcript_with_cues(
+                &ws,
+                &FileId::from("F_LIVE"),
+                "whisper",
+                "live transcript",
+                &[TranscriptCue {
+                    start_secs: 0.0,
+                    end_secs: 4.5,
+                    text: "live transcript".into(),
+                }],
+            )
+            .expect("live transcript");
+        store
+            .upsert_file_transcript(
+                &ws,
+                &FileId::from("F_PARTIAL_DEL"),
+                "whisper",
+                "deleted in eng live in other",
+            )
+            .expect("partial del transcript");
+        store
+            .upsert_file_transcript(&ws, &FileId::from("F_UNATTACHED"), "whisper", "standalone")
+            .expect("unattached transcript");
+
+        // Stamp deterministic updated_at timestamps for since_secs and limit ordering assertions.
+        for (fid, updated_at) in [
+            ("F_UNATTACHED", 1_000_i64),
+            ("F_PARTIAL_DEL", 2_000_i64),
+            ("F_LIVE", 3_000_i64),
+        ] {
+            store
+                .conn
+                .execute(
+                    "UPDATE file_transcript SET updated_at = ?1
+                     WHERE workspace_id = ?2 AND file_id = ?3",
+                    params![updated_at, ws.as_str(), fid],
+                )
+                .expect("stamp updated_at");
+        }
+
+        store
+            .record_deletion(&ws, &ch_eng, &del_msg.ts, None, None)
+            .expect("delete del_msg");
+        store
+            .record_deletion(&ws, &ch_eng, &partial_del_eng_msg.ts, None, None)
+            .expect("delete partial_del_eng_msg");
+
+        // Unfiltered: excludes F_DEL, includes F_LIVE (newest carrier C_OTHER), F_PARTIAL_DEL
+        // (live carrier C_OTHER), and F_UNATTACHED, ordered newest updated_at first.
+        let all = store
+            .list_file_transcripts(&ws, None, None, 10)
+            .expect("list all");
+        let ids: Vec<&str> = all.iter().map(|e| e.transcript.file_id.as_str()).collect();
+        assert_eq!(ids, vec!["F_LIVE", "F_PARTIAL_DEL", "F_UNATTACHED"]);
+        let live_entry = all
+            .iter()
+            .find(|e| e.transcript.file_id.as_str() == "F_LIVE")
+            .expect("F_LIVE present");
+        assert_eq!(live_entry.channel.as_ref(), Some(&ch_other));
+        assert_eq!(live_entry.message_ts.as_ref(), Some(&shared_newer_msg.ts));
+        assert_eq!(live_entry.transcript.cues.len(), 1);
+        let partial_entry = all
+            .iter()
+            .find(|e| e.transcript.file_id.as_str() == "F_PARTIAL_DEL")
+            .expect("F_PARTIAL_DEL present");
+        assert_eq!(partial_entry.channel.as_ref(), Some(&ch_other));
+        assert_eq!(
+            partial_entry.message_ts.as_ref(),
+            Some(&partial_live_other_msg.ts)
+        );
+        let unattached = all
+            .iter()
+            .find(|e| e.transcript.file_id.as_str() == "F_UNATTACHED")
+            .expect("F_UNATTACHED present");
+        assert_eq!(unattached.channel, None);
+        assert_eq!(unattached.message_ts, None);
+
+        // Filtered by C_ENG: includes F_LIVE (anchored to C_ENG live message), excludes F_DEL,
+        // F_PARTIAL_DEL (deleted in C_ENG even though still live in C_OTHER), and F_UNATTACHED.
+        let eng = store
+            .list_file_transcripts(&ws, Some(&ch_eng), None, 10)
+            .expect("list eng");
+        assert_eq!(eng.len(), 1);
+        assert_eq!(eng[0].transcript.file_id.as_str(), "F_LIVE");
+        assert_eq!(eng[0].channel.as_ref(), Some(&ch_eng));
+        assert_eq!(eng[0].message_ts.as_ref(), Some(&live_msg.ts));
+
+        // Filtered by C_OTHER: includes both F_LIVE and F_PARTIAL_DEL anchored to C_OTHER.
+        let other = store
+            .list_file_transcripts(&ws, Some(&ch_other), None, 10)
+            .expect("list other");
+        let other_ids: Vec<&str> = other
+            .iter()
+            .map(|e| e.transcript.file_id.as_str())
+            .collect();
+        assert_eq!(other_ids, vec!["F_LIVE", "F_PARTIAL_DEL"]);
+
+        // since_secs cutoff is inclusive on `updated_at >= cutoff`.
+        let since_2000 = store
+            .list_file_transcripts(&ws, None, Some(2_000), 10)
+            .expect("since 2000");
+        let since_2000_ids: Vec<&str> = since_2000
+            .iter()
+            .map(|e| e.transcript.file_id.as_str())
+            .collect();
+        assert_eq!(since_2000_ids, vec!["F_LIVE", "F_PARTIAL_DEL"]);
+
+        let since_2500 = store
+            .list_file_transcripts(&ws, None, Some(2_500), 10)
+            .expect("since 2500");
+        let since_2500_ids: Vec<&str> = since_2500
+            .iter()
+            .map(|e| e.transcript.file_id.as_str())
+            .collect();
+        assert_eq!(since_2500_ids, vec!["F_LIVE"]);
+
+        assert!(
+            store
+                .list_file_transcripts(&ws, None, Some(4_000), 10)
+                .expect("since future")
+                .is_empty()
+        );
+
+        // limit = 0 returns empty for both unfiltered and channel-scoped queries.
+        assert!(
+            store
+                .list_file_transcripts(&ws, None, None, 0)
+                .expect("limit 0 all")
+                .is_empty()
+        );
+        assert!(
+            store
+                .list_file_transcripts(&ws, Some(&ch_eng), None, 0)
+                .expect("limit 0 eng")
+                .is_empty()
+        );
+
+        // limit truncation keeps the newest updated_at rows.
+        let top_one = store
+            .list_file_transcripts(&ws, None, None, 1)
+            .expect("limit 1");
+        assert_eq!(top_one.len(), 1);
+        assert_eq!(top_one[0].transcript.file_id.as_str(), "F_LIVE");
+
+        let top_two = store
+            .list_file_transcripts(&ws, None, None, 2)
+            .expect("limit 2");
+        let top_two_ids: Vec<&str> = top_two
+            .iter()
+            .map(|e| e.transcript.file_id.as_str())
+            .collect();
+        assert_eq!(top_two_ids, vec!["F_LIVE", "F_PARTIAL_DEL"]);
     }
 }

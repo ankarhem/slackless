@@ -718,7 +718,7 @@ async fn deliver_claimed_outbox_item<B: Backend>(
         Err(CoreError::Cancelled) => {
             let ws = ctx.workspace.clone();
             if let Ok(all) = with_store(&ctx.store, move |s| {
-                s.reset_outbox_item_pending(id)?;
+                s.release_sending_outbox_item(id)?;
                 s.list_outbox(&ws)
             })
             .await
@@ -734,7 +734,7 @@ async fn deliver_claimed_outbox_item<B: Backend>(
             tracing::info!(id, %err, "outbox send failed transiently; re-flushing with backoff");
             let ws = ctx.workspace.clone();
             match with_store(&ctx.store, move |s| {
-                s.reset_outbox_item_pending(id)?;
+                s.release_sending_outbox_item(id)?;
                 s.list_outbox(&ws)
             })
             .await

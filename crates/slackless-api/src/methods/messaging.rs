@@ -384,6 +384,9 @@ impl SlackApi {
         ];
         content.push(&mut params)?;
         let mut posted: PostedMessage = self.call(method::CHAT_UPDATE, params).await?.data;
+        if posted.ts.as_str().is_empty() {
+            posted.ts = ts.clone();
+        }
         posted.backfill_message();
         Ok(posted)
     }
@@ -730,8 +733,9 @@ impl SlackApi {
         if !clean_handle.is_empty() {
             params.push(("handle", clean_handle.to_owned()));
         }
-        if !description.trim().is_empty() {
-            params.push(("description", description.trim().to_owned()));
+        let clean_description = description.trim();
+        if usergroup.is_some() || !clean_description.is_empty() {
+            params.push(("description", clean_description.to_owned()));
         }
         if let Some(channels) = channels {
             let csv = channels
@@ -929,5 +933,85 @@ impl SlackApi {
             .await?
             .data
             .emoji)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use wiremock::matchers::{method as http_method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn usergroups_update_sends_empty_description_to_clear_it() {
+        let server = MockServer::start().await;
+        Mock::given(http_method("POST"))
+            .and(path("/api/usergroups.update"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "usergroup": {
+                    "id": "S123",
+                    "name": "On-call",
+                    "handle": "oncall",
+                    "description": ""
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(http_method("POST"))
+            .and(path("/api/usergroups.create"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "usergroup": {
+                    "id": "S456",
+                    "name": "New Group",
+                    "handle": "newgroup",
+                    "description": ""
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let api = SlackApi::new(&format!("{}/api/", server.uri()), "xoxc-test", "xoxd-test")
+            .expect("api");
+        let updated = api
+            .usergroups_update("S123", "On-call", "@oncall", "", None)
+            .await
+            .expect("usergroups_update");
+        assert_eq!(updated.id.as_str(), "S123");
+
+        let created = api
+            .usergroups_create("New Group", "newgroup", "   ", &[])
+            .await
+            .expect("usergroups_create");
+        assert_eq!(created.id.as_str(), "S456");
+
+        let reqs = server.received_requests().await.expect("requests");
+        assert_eq!(reqs.len(), 2);
+
+        let update_params: HashMap<String, String> = url::form_urlencoded::parse(&reqs[0].body)
+            .into_owned()
+            .collect();
+        assert_eq!(
+            update_params.get("usergroup").map(String::as_str),
+            Some("S123")
+        );
+        assert_eq!(
+            update_params.get("description").map(String::as_str),
+            Some(""),
+            "usergroups.update must send empty `description=` so Slack clears the field"
+        );
+
+        let create_params: HashMap<String, String> = url::form_urlencoded::parse(&reqs[1].body)
+            .into_owned()
+            .collect();
+        assert!(
+            !create_params.contains_key("description"),
+            "usergroups.create should omit blank description"
+        );
     }
 }

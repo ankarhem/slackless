@@ -300,13 +300,33 @@ impl Store {
         }
     }
 
-    /// Reset a single outbox row back to `pending` (e.g. user clicked Retry while still offline).
+    /// Reset a single non-in-flight outbox row back to `pending` (e.g. user clicked Retry while
+    /// still offline). Leaves rows currently in `'sending'` untouched so an active delivery cannot
+    /// be double-claimed.
     pub fn reset_outbox_item_pending(&mut self, id: i64) -> Result<bool> {
         self.ensure_writable()?;
         let mut stmt = self.conn.prepare_cached(
             "UPDATE outbox
              SET status = 'pending', last_error = NULL, updated_at = ?2
-             WHERE id = ?1",
+             WHERE id = ?1 AND status != 'sending'",
+        )?;
+        let changed = stmt.execute(params![id, now_epoch_secs()])?;
+        if changed > 0 {
+            self.bump_message_revision();
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Release an actively claimed (`'sending'`) outbox row back to `'pending'` after cancellation
+    /// or a transient delivery error. Returns `false` if the row is no longer in `'sending'`.
+    pub fn release_sending_outbox_item(&mut self, id: i64) -> Result<bool> {
+        self.ensure_writable()?;
+        let mut stmt = self.conn.prepare_cached(
+            "UPDATE outbox
+             SET status = 'pending', last_error = NULL, updated_at = ?2
+             WHERE id = ?1 AND status = 'sending'",
         )?;
         let changed = stmt.execute(params![id, now_epoch_secs()])?;
         if changed > 0 {
@@ -528,5 +548,103 @@ mod tests {
             .expect("migrate empty")
             .expect("empty moved");
         assert_eq!(moved_empty.thread_ts, None);
+    }
+
+    #[test]
+    fn reset_outbox_item_pending_guards_sending_and_release_transitions_only_sending() {
+        let mut store = Store::open_in_memory().expect("open store");
+        let ws = TeamId::from("T1");
+        let ch = ChannelId::from("C1");
+
+        let item = store
+            .enqueue_outbox(
+                &ws,
+                &NewOutboxItem {
+                    channel_id: &ch,
+                    thread_ts: None,
+                    kind: OutboxKind::Message,
+                    payload_json: r#"{"Message":{"content":{"text":"hi","blocks":[]},"client_msg_id":"cid-guard"}}"#,
+                    last_error: None,
+                },
+            )
+            .expect("enqueue");
+
+        // While Pending, `release_sending_outbox_item` is a no-op.
+        assert!(
+            !store
+                .release_sending_outbox_item(item.id)
+                .expect("release while pending")
+        );
+
+        // Mark Failed -> `release_sending_outbox_item` must not touch it; `reset_outbox_item_pending` resets it.
+        assert!(
+            store
+                .mark_outbox_failed(item.id, "perm_err")
+                .expect("mark failed")
+        );
+        assert!(
+            !store
+                .release_sending_outbox_item(item.id)
+                .expect("release while failed")
+        );
+        let still_failed = store
+            .get_outbox_item(item.id)
+            .expect("get failed")
+            .expect("row exists");
+        assert_eq!(still_failed.status, OutboxStatus::Failed);
+        assert_eq!(still_failed.last_error.as_deref(), Some("perm_err"));
+
+        assert!(
+            store
+                .reset_outbox_item_pending(item.id)
+                .expect("reset failed to pending")
+        );
+        let pending = store
+            .get_outbox_item(item.id)
+            .expect("get pending")
+            .expect("row exists");
+        assert_eq!(pending.status, OutboxStatus::Pending);
+        assert_eq!(pending.last_error, None);
+
+        // Fail then claim (`Sending`): `reset_outbox_item_pending` must leave `Sending` untouched
+        // (preserving status and `last_error`), while `release_sending_outbox_item` transitions it
+        // back to `Pending` and clears `last_error`.
+        assert!(
+            store
+                .mark_outbox_failed(item.id, "prior_err")
+                .expect("mark failed again")
+        );
+        assert!(store.mark_outbox_sending(item.id).expect("claim sending"));
+
+        assert!(
+            !store
+                .reset_outbox_item_pending(item.id)
+                .expect("reset must ignore sending")
+        );
+        let still_sending = store
+            .get_outbox_item(item.id)
+            .expect("get sending")
+            .expect("row exists");
+        assert_eq!(still_sending.status, OutboxStatus::Sending);
+        assert_eq!(still_sending.last_error.as_deref(), Some("prior_err"));
+
+        assert!(
+            store
+                .release_sending_outbox_item(item.id)
+                .expect("release sending")
+        );
+        let released = store
+            .get_outbox_item(item.id)
+            .expect("get released")
+            .expect("row exists");
+        assert_eq!(released.status, OutboxStatus::Pending);
+        assert_eq!(released.last_error, None);
+
+        // Releasing a second time (now `Pending`) returns `false`.
+        assert!(
+            !store
+                .release_sending_outbox_item(item.id)
+                .expect("release second time")
+        );
     }
 }

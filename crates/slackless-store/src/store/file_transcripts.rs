@@ -179,6 +179,52 @@ fn refresh_messages_for_file(
     Ok(updated)
 }
 
+fn map_workspace_file_transcript(
+    r: &rusqlite::Row<'_>,
+) -> rusqlite::Result<WorkspaceFileTranscript> {
+    let ws: String = r.get(0)?;
+    let fid: String = r.get(1)?;
+    let source: String = r.get(2)?;
+    let text: String = r.get(3)?;
+    let cues_raw: String = r.get(4)?;
+    let updated_at: i64 = r.get(5)?;
+    let channel: Option<String> = r.get(6)?;
+    let message_ts: Option<String> = r.get(7)?;
+    Ok(WorkspaceFileTranscript {
+        workspace: TeamId::from(ws),
+        transcript: StoredFileTranscript {
+            file_id: FileId::from(fid),
+            source,
+            text,
+            cues: decode_cues_json(&cues_raw),
+            updated_at,
+        },
+        channel: channel.map(ChannelId::from),
+        message_ts: message_ts.map(Ts::from),
+    })
+}
+
+fn transcript_matches_terms(
+    transcript: &StoredFileTranscript,
+    terms: &[String],
+    excluded: &[String],
+) -> bool {
+    if terms.is_empty() && excluded.is_empty() {
+        return true;
+    }
+    let lower = transcript.text.to_lowercase();
+    let id_lower = transcript.file_id.as_str().to_lowercase();
+    let matches_pos = terms
+        .iter()
+        .all(|t| lower.contains(t.as_str()) || id_lower.contains(t.as_str()));
+    if !matches_pos {
+        return false;
+    }
+    !excluded
+        .iter()
+        .any(|t| lower.contains(t.as_str()) || id_lower.contains(t.as_str()))
+}
+
 impl Store {
     /// Persist a video/audio file transcript and update `message_current.file_transcripts` (and
     /// `message_fts`) for every message carrying `(workspace, file_id)`. Returns the number of
@@ -395,44 +441,104 @@ impl Store {
         sql.push_str(" ORDER BY ft.updated_at DESC, ft.file_id ASC");
 
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(args), |r| {
-            let ws: String = r.get(0)?;
-            let fid: String = r.get(1)?;
-            let source: String = r.get(2)?;
-            let text: String = r.get(3)?;
-            let cues_raw: String = r.get(4)?;
-            let updated_at: i64 = r.get(5)?;
-            let channel: Option<String> = r.get(6)?;
-            let message_ts: Option<String> = r.get(7)?;
-            Ok(WorkspaceFileTranscript {
-                workspace: TeamId::from(ws),
-                transcript: StoredFileTranscript {
-                    file_id: FileId::from(fid),
-                    source,
-                    text,
-                    cues: decode_cues_json(&cues_raw),
-                    updated_at,
-                },
-                channel: channel.map(ChannelId::from),
-                message_ts: message_ts.map(Ts::from),
-            })
-        })?;
+        let rows = stmt.query_map(params_from_iter(args), map_workspace_file_transcript)?;
 
         let mut out = Vec::new();
         for row in rows {
             let entry = row?;
-            let lower = entry.transcript.text.to_lowercase();
-            let id_lower = entry.transcript.file_id.as_str().to_lowercase();
-            let matches_pos = terms
-                .iter()
-                .all(|t| lower.contains(t.as_str()) || id_lower.contains(t.as_str()));
-            if !matches_pos {
+            if !transcript_matches_terms(&entry.transcript, &terms, &excluded) {
                 continue;
             }
-            if excluded
-                .iter()
-                .any(|t| lower.contains(t.as_str()) || id_lower.contains(t.as_str()))
-            {
+            out.push(entry);
+            if out.len() >= limit {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Search persisted `file_transcript` entries in `workspace`, scoping carrying messages to
+    /// `channels` (`mc.channel_id IN (...)`) when `Some`.
+    ///
+    /// When `channels` is `Some(chs)`:
+    /// - returns empty if `chs` is empty;
+    /// - matches only transcripts with at least one non-deleted carrying message in `chs`,
+    ///   anchored to the newest live carrying message inside `chs` (so a file shared across `#eng`
+    ///   and a newer `#random` post still matches `in:#eng` with `#eng`'s carrier timestamp);
+    /// - permits filter-only queries (empty positive and excluded terms) so `in:#eng` and
+    ///   `in:#eng in:#ops` list matching channel transcripts.
+    ///
+    /// When `channels` is `None`, delegates to [`Self::search_file_transcripts`].
+    pub fn search_file_transcripts_in_channels(
+        &self,
+        workspace: &TeamId,
+        query: &SearchQuery,
+        channels: Option<&[ChannelId]>,
+        limit: usize,
+    ) -> Result<Vec<WorkspaceFileTranscript>> {
+        let Some(channels) = channels else {
+            return self.search_file_transcripts(Some(workspace), query, limit);
+        };
+        if limit == 0 || channels.is_empty() {
+            return Ok(Vec::new());
+        }
+        let terms: Vec<String> = query
+            .terms
+            .iter()
+            .map(|t| t.trim_end_matches('*').to_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+        let excluded: Vec<String> = query
+            .excluded_terms
+            .iter()
+            .map(|t| t.trim_end_matches('*').to_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if !query.terms.is_empty() && terms.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut args: Vec<SqlValue> = Vec::with_capacity(channels.len() + 2);
+        args.push(SqlValue::Text(workspace.as_str().to_owned()));
+        let mut seen = HashSet::with_capacity(channels.len());
+        let mut in_placeholders = Vec::with_capacity(channels.len());
+        for ch in channels {
+            if seen.insert(ch.as_str()) {
+                args.push(SqlValue::Text(ch.as_str().to_owned()));
+                in_placeholders.push(format!("?{}", args.len()));
+            }
+        }
+        let in_clause = in_placeholders.join(", ");
+        let mut sql = format!(
+            "SELECT ft.workspace_id, ft.file_id, ft.source, ft.text, ft.cues_json, ft.updated_at,
+                    carrier.channel_id, carrier.ts
+             FROM file_transcript ft
+             JOIN message_current carrier ON carrier.id = (
+                 SELECT mf.message_id
+                 FROM message_file mf
+                 JOIN message_current mc ON mc.id = mf.message_id
+                 WHERE mf.workspace_id = ft.workspace_id
+                   AND mf.file_id = ft.file_id
+                   AND mc.channel_id IN ({in_clause})
+                   AND mc.deleted = 0
+                 ORDER BY mc.ts_key DESC
+                 LIMIT 1
+             )
+             WHERE ft.workspace_id = ?1
+             ORDER BY ft.updated_at DESC, ft.file_id ASC"
+        );
+        if terms.is_empty() && excluded.is_empty() {
+            args.push(SqlValue::Integer(super::sql_limit(limit)));
+            sql.push_str(&format!(" LIMIT ?{}", args.len()));
+        }
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(args), map_workspace_file_transcript)?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let entry = row?;
+            if !transcript_matches_terms(&entry.transcript, &terms, &excluded) {
                 continue;
             }
             out.push(entry);
@@ -465,5 +571,173 @@ impl Store {
         } else {
             Ok(false)
         }
+    }
+}
+
+#[cfg(test)]
+mod search_file_transcripts_in_channels_tests {
+    use super::*;
+
+    #[test]
+    fn search_file_transcripts_in_channels_anchors_shared_files_to_allowed_channels() {
+        let mut store = Store::open_in_memory().expect("in-memory store");
+        let ws = TeamId::from("T1");
+        let ch_eng = ChannelId::from("C_ENG");
+        let ch_ops = ChannelId::from("C_OPS");
+        let ch_random = ChannelId::from("C_RANDOM");
+
+        let shared_eng = Message {
+            ts: Ts::from("1700000100.000100"),
+            text: "shared in eng".into(),
+            files: vec![File {
+                id: FileId::from("F_SHARED"),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let shared_random = Message {
+            ts: Ts::from("1700000500.000100"),
+            text: "shared newer in random".into(),
+            files: vec![File {
+                id: FileId::from("F_SHARED"),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let ops_only = Message {
+            ts: Ts::from("1700000200.000100"),
+            text: "ops clip".into(),
+            files: vec![File {
+                id: FileId::from("F_OPS"),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let deleted_in_eng = Message {
+            ts: Ts::from("1700000150.000100"),
+            text: "deleted in eng".into(),
+            files: vec![File {
+                id: FileId::from("F_DEL_ENG"),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let live_in_random = Message {
+            ts: Ts::from("1700000300.000100"),
+            text: "still live in random".into(),
+            files: vec![File {
+                id: FileId::from("F_DEL_ENG"),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        store
+            .upsert_messages(&ws, &ch_eng, &[shared_eng.clone(), deleted_in_eng.clone()])
+            .expect("upsert eng");
+        store
+            .upsert_message(&ws, &ch_ops, &ops_only)
+            .expect("upsert ops");
+        store
+            .upsert_messages(&ws, &ch_random, &[shared_random, live_in_random])
+            .expect("upsert random");
+        store
+            .record_deletion(&ws, &ch_eng, &deleted_in_eng.ts, None, None)
+            .expect("delete in eng");
+
+        store
+            .upsert_file_transcript(
+                &ws,
+                &FileId::from("F_SHARED"),
+                "whisper",
+                "deploy checklist shared",
+            )
+            .expect("shared transcript");
+        store
+            .upsert_file_transcript(
+                &ws,
+                &FileId::from("F_OPS"),
+                "whisper",
+                "deploy checklist ops draft",
+            )
+            .expect("ops transcript");
+        store
+            .upsert_file_transcript(
+                &ws,
+                &FileId::from("F_DEL_ENG"),
+                "whisper",
+                "deploy deleted from eng",
+            )
+            .expect("del eng transcript");
+
+        // Single allowed channel: finds F_SHARED anchored to C_ENG's older ts (not C_RANDOM)
+        // and excludes F_DEL_ENG whose only C_ENG carrier is deleted.
+        let eng_deploy = store
+            .search_file_transcripts_in_channels(
+                &ws,
+                &SearchQuery::parse("deploy"),
+                Some(std::slice::from_ref(&ch_eng)),
+                10,
+            )
+            .expect("eng deploy");
+        assert_eq!(eng_deploy.len(), 1);
+        assert_eq!(eng_deploy[0].transcript.file_id.as_str(), "F_SHARED");
+        assert_eq!(eng_deploy[0].channel.as_ref(), Some(&ch_eng));
+        assert_eq!(eng_deploy[0].message_ts.as_ref(), Some(&shared_eng.ts));
+
+        // Multi-channel filter-only query: finds both F_SHARED (anchored to C_ENG) and F_OPS.
+        let eng_and_ops = [ch_eng.clone(), ch_ops];
+        let eng_or_ops = store
+            .search_file_transcripts_in_channels(
+                &ws,
+                &SearchQuery::parse(""),
+                Some(eng_and_ops.as_slice()),
+                10,
+            )
+            .expect("eng or ops");
+        let ids: Vec<&str> = eng_or_ops
+            .iter()
+            .map(|e| e.transcript.file_id.as_str())
+            .collect();
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains(&"F_SHARED"));
+        assert!(ids.contains(&"F_OPS"));
+
+        // Excluded term inside multi-channel query drops F_OPS ("draft").
+        let no_draft = store
+            .search_file_transcripts_in_channels(
+                &ws,
+                &SearchQuery::parse("deploy -draft"),
+                Some(eng_and_ops.as_slice()),
+                10,
+            )
+            .expect("no draft");
+        assert_eq!(no_draft.len(), 1);
+        assert_eq!(no_draft[0].transcript.file_id.as_str(), "F_SHARED");
+
+        // Edge cases: empty channel slice and limit == 0 both return empty.
+        let empty: &[ChannelId] = &[];
+        assert!(
+            store
+                .search_file_transcripts_in_channels(
+                    &ws,
+                    &SearchQuery::parse("deploy"),
+                    Some(empty),
+                    10
+                )
+                .expect("empty channels")
+                .is_empty()
+        );
+        assert!(
+            store
+                .search_file_transcripts_in_channels(
+                    &ws,
+                    &SearchQuery::parse("deploy"),
+                    Some(std::slice::from_ref(&ch_eng)),
+                    0
+                )
+                .expect("limit 0")
+                .is_empty()
+        );
     }
 }

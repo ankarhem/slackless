@@ -478,6 +478,14 @@ fn extract_validation_errors(raw: &Value) -> std::collections::HashMap<String, S
 pub(in crate::methods) fn parse_view_submit_response(
     raw: &Value,
 ) -> crate::Result<ViewSubmitResponse> {
+    if raw.get("ok").and_then(Value::as_bool) != Some(true)
+        && let Some(code) = raw.get("error").and_then(Value::as_str)
+    {
+        let err = crate::ApiError::from_slack_error(code);
+        if err.is_auth_expired() {
+            return Err(err);
+        }
+    }
     let response_action = raw
         .get("response_action")
         .and_then(Value::as_str)
@@ -711,5 +719,48 @@ mod tests {
         }))
         .expect_err("token_revoked must take precedence over validation errors");
         assert!(revoked_with_errors.is_auth_expired());
+    }
+
+    #[test]
+    fn parse_view_submit_response_classifies_auth_expired_before_validation_errors() {
+        let revoked = parse_view_submit_response(&serde_json::json!({
+            "ok": false,
+            "error": "token_revoked",
+            "errors": { "b1": "invalid" }
+        }))
+        .expect_err("token_revoked must return AuthExpired even when errors map is present");
+        assert!(
+            matches!(revoked, crate::ApiError::AuthExpired(ref code) if code == "token_revoked"),
+            "expected AuthExpired(token_revoked), got {revoked:?}"
+        );
+
+        let invalid_auth_with_action = parse_view_submit_response(&serde_json::json!({
+            "ok": false,
+            "error": "invalid_auth",
+            "response_action": "errors",
+            "errors": { "b1": "invalid" }
+        }))
+        .expect_err("invalid_auth must take precedence over response_action=errors");
+        assert!(
+            matches!(
+                invalid_auth_with_action,
+                crate::ApiError::AuthExpired(ref code) if code == "invalid_auth"
+            ),
+            "expected AuthExpired(invalid_auth), got {invalid_auth_with_action:?}"
+        );
+
+        // Non-auth validation errors still surface as `ViewSubmitResponse::Errors`.
+        let validation = parse_view_submit_response(&serde_json::json!({
+            "ok": false,
+            "error": "validation_errors",
+            "errors": { "b1": "Field is required" }
+        }))
+        .expect("validation errors should return Ok(Errors)");
+        match validation {
+            ViewSubmitResponse::Errors(map) => {
+                assert_eq!(map.get("b1").map(String::as_str), Some("Field is required"));
+            }
+            other => panic!("expected ViewSubmitResponse::Errors, got {other:?}"),
+        }
     }
 }
