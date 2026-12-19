@@ -10,6 +10,8 @@ use gpui_kit::component::menu::ContextMenuExt as _;
 use super::*;
 
 pub(super) use buttons::{button, overflow, workflow_button};
+#[cfg(test)]
+pub(super) use inputs::apply_file_input_selection;
 pub(super) use inputs::{
     file_input_element, rich_text_input_value, text_input, validate_text_input,
 };
@@ -226,6 +228,15 @@ pub(super) fn dispatch_action(
     }
 }
 
+/// Active (non-deleted) workspace members selectable in `users_select` / `multi_users_select`.
+pub(super) fn selectable_users(fixtures: &Fixtures) -> Vec<(String, String)> {
+    fixtures
+        .people()
+        .filter(|user| !user.deleted)
+        .map(|user| (user.display_name().to_owned(), user.id.to_string()))
+        .collect()
+}
+
 /// One interactive (or image) element of `block` (its `actions`, accessory or `input`).
 pub(super) fn block_element(
     element: &Json,
@@ -245,12 +256,7 @@ pub(super) fn block_element(
             external_select(element, block, key, kcx, cx)
         }
         "users_select" | "multi_users_select" => {
-            let users = kcx
-                .fixtures
-                .people()
-                .map(|user| (user.display_name().to_owned(), user.id.to_string()))
-                .collect();
-            select(element, block, key, users, kcx, cx)
+            select(element, block, key, selectable_users(kcx.fixtures), kcx, cx)
         }
         "conversations_select"
         | "channels_select"
@@ -455,13 +461,12 @@ pub(super) fn image_element(element: &Json, kcx: &KitCx, size: f32, cx: &App) ->
     picture(image_url_of(element), alt, size, size, kcx, cx)
 }
 
-pub(super) fn image_block(raw: &Json, kcx: &KitCx, cx: &App) -> Div {
+pub(super) fn image_block(raw: &Json, ix: usize, kcx: &KitCx, cx: &App) -> Div {
     let alt = raw["alt_text"].as_str().unwrap_or_default();
-    let key = format!(
-        "{}-img-{}",
-        kcx.ts.as_str(),
-        raw["block_id"].as_str().unwrap_or_default()
-    );
+    let key = match raw["block_id"].as_str().filter(|id| !id.is_empty()) {
+        Some(block_id) => format!("{}-img-{ix}-{block_id}", kcx.ts.as_str()),
+        None => format!("{}-img-{ix}", kcx.ts.as_str()),
+    };
     let collapsed = kcx
         .kit
         .is_some_and(|kit| kit.read(cx).collapsed.contains(&key));
@@ -473,8 +478,11 @@ pub(super) fn image_block(raw: &Json, kcx: &KitCx, cx: &App) -> Div {
         .when_some(text_of(&raw["title"]), |column, title| {
             // Slack's title row: the muted title and a blue caret, which collapses the image
             // (and then points right).
+            let title_id = format!("img-title-{key}");
+            let selector = title_id.clone();
             let row = h_flex()
-                .id(SharedString::from(format!("img-title-{key}")))
+                .id(SharedString::from(title_id))
+                .debug_selector(move || selector)
                 .gap(px(6.5))
                 .items_center()
                 .text_size(px(13.))

@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use gpui_kit::gpui::http_client::http::HeaderValue;
 use gpui_kit::gpui::http_client::{AsyncBody, HttpClient, Request, Response, Url};
-use gpui_kit::gpui::{App, ImageSource};
+use gpui_kit::gpui::{App, ImageSource, Resource};
 use slackless_core::Fetcher;
 
 /// Maximum number of transiently failed image URLs tracked for automatic cache-poison recovery.
@@ -134,6 +134,8 @@ pub fn retry_failed_images(cx: &mut App, reset_budget: bool) -> usize {
         return 0;
     }
     for url in &urls {
+        let resource = Resource::Uri(url.clone().into());
+        super::cache::evict_resource_from_caches(&resource, cx);
         ImageSource::from(url.clone()).remove_asset(cx);
     }
     cx.refresh_windows();
@@ -262,5 +264,72 @@ mod tests {
         }
         assert!(tracker().lock().unwrap().entries.len() <= MAX_TRACKED_FAILED_URLS);
         tracker().lock().unwrap().entries.clear();
+    }
+
+    #[gpui::test]
+    fn retry_failed_images_evicts_poisoned_entries_from_bounded_image_cache(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{Context, Entity, IntoElement, Render, Window, div};
+
+        let url = "https://avatars.slack-edge.com/test-bounded-cache-poison_72.png";
+        let resource = Resource::Uri(url.into());
+        note_image_success(url);
+
+        struct LoadHost {
+            cache: Entity<super::super::BoundedImageCache>,
+            resource: Resource,
+        }
+        impl Render for LoadHost {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let _ = self
+                    .cache
+                    .update(cx, |c, cx| c.load(&self.resource, window, cx));
+                div()
+            }
+        }
+
+        let cache = cx.update(|cx| {
+            cx.set_http_client(std::sync::Arc::new(OfflineHttp));
+            let cache = super::super::BoundedImageCache::new(
+                super::super::DEFAULT_MEDIA_IMAGE_CACHE_BYTES,
+                cx,
+            );
+            super::super::set_default_image_cache(cache.clone(), cx);
+            cache
+        });
+
+        let host_cache = cache.clone();
+        let host_resource = resource.clone();
+        let (host, vcx) = cx.add_window_view(move |_, _| LoadHost {
+            cache: host_cache,
+            resource: host_resource,
+        });
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            host.update(cx, |_, cx| cx.notify());
+            let _ = window.draw(cx);
+            assert!(
+                matches!(cache.read(cx).peek(&resource), Some(Err(_))),
+                "OfflineHttp load must settle into a cached error entry"
+            );
+            assert!(
+                cache.read(cx).contains(&resource),
+                "failed resource must remain in BoundedImageCache prior to retry eviction"
+            );
+
+            note_image_failure(url, "http error: connection reset");
+            let retried = retry_failed_images(cx, false);
+            assert!(retried >= 1);
+            assert!(
+                !cache.read(cx).contains(&resource),
+                "retry_failed_images must evict poisoned entry from BoundedImageCache"
+            );
+            assert!(cache.read(cx).peek(&resource).is_none());
+        });
+        note_image_success(url);
     }
 }

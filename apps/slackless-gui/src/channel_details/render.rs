@@ -303,7 +303,9 @@ impl ChannelDetails {
                         .label("Huddle"),
                     cx,
                 )
-                .on_click(cx.listener(|_, _, _, cx| cx.emit(ChannelDetailsEvent::StartHuddle))),
+                .on_click(cx.listener(|this, _, _, cx| {
+                    cx.emit(ChannelDetailsEvent::StartHuddle(this.channel.clone()));
+                })),
             )
     }
 

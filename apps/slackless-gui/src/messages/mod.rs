@@ -1050,44 +1050,83 @@ impl MessageList {
         if !visible {
             return;
         }
-        let history = history_of(&self.messages, &self.channel);
-        let (unchanged, prefix, tail_added, preserves_window) = {
-            let shown = &self.data.read(cx).messages;
-            if same_messages(shown, &history) {
-                (true, 0, 0, true)
-            } else if let Some(first_shown) = shown.first() {
-                let prefix = history.iter().take_while(|m| m.ts < first_shown.ts).count();
-                let matches_start = history.get(prefix).is_some_and(|m| m.ts == first_shown.ts);
-                let preserves = matches_start && history.len() >= prefix + shown.len();
-                let tail_added = (history.len().saturating_sub(prefix)).saturating_sub(shown.len());
-                (false, prefix, tail_added, preserves)
-            } else {
-                (false, 0, 0, false)
-            }
-        };
-        if unchanged {
+        let next_shown = history_of(&self.messages, &self.channel);
+        let prev_shown = self.data.read(cx).messages.clone();
+        if same_messages(&prev_shown, &next_shown) {
             return;
         }
-        if !preserves_window {
+        let show_deleted = crate::preferences::display_prefs(cx).show_deleted_messages;
+        let mut diff = diff_sorted_history(&prev_shown, &next_shown, show_deleted);
+        if diff.shared == 0
+            || prev_shown.is_empty()
+            || next_shown.is_empty()
+            || self.scroller.read(cx).item_count() != prev_shown.len()
+        {
             return self.sync(cx);
         }
         // Keep an in-flight older-page request across tail/in-place updates (S5): only forget it
-        // when the front of the window itself moved (`prefix > 0`).
-        if prefix > 0 {
+        // when the front of the window itself moved.
+        if prev_shown.first().map(|m| &m.ts) != next_shown.first().map(|m| &m.ts) {
             self.requested_older = None;
         }
-        self.data.update(cx, |data, _| {
-            data.messages = history;
+        let next_len = next_shown.len();
+        let (prev_unread_ts, next_unread_ix) = self.data.update(cx, |data, _| {
+            let prev_unread_ts = data
+                .first_unread_ix
+                .and_then(|ix| data.messages.get(ix))
+                .map(|m| m.ts.clone());
+            data.messages = next_shown;
             data.recompute_first_unread();
-        });
-        self.scroller.update(cx, |scroller, cx| {
-            if prefix > 0 {
-                scroller.prepend(prefix, cx);
+            // Keep active inline edits on surviving messages; drop editing only if the edited
+            // message itself was removed.
+            if let Some(edit_ts) = data.editing.as_ref()
+                && data
+                    .messages
+                    .binary_search_by(|m| m.ts.cmp(edit_ts))
+                    .is_err()
+            {
+                data.editing = None;
             }
-            if tail_added > 0 {
-                scroller.append(tail_added, cx);
-            } else if prefix == 0 {
-                scroller.remeasure(cx);
+            if let Some(active_ts) = data.active.as_ref()
+                && data
+                    .messages
+                    .binary_search_by(|m| m.ts.cmp(active_ts))
+                    .is_err()
+            {
+                data.active = None;
+            }
+            (prev_unread_ts, data.first_unread_ix)
+        });
+        let next_unread_ts =
+            next_unread_ix.and_then(|ix| self.data.read(cx).messages.get(ix).map(|m| m.ts.clone()));
+        if prev_unread_ts != next_unread_ts {
+            if let Some(old_ts) = prev_unread_ts
+                && let Ok(old_ix) = self
+                    .data
+                    .read(cx)
+                    .messages
+                    .binary_search_by(|m| m.ts.cmp(&old_ts))
+            {
+                diff.remeasure.push(old_ix);
+            }
+            if let Some(new_ix) = next_unread_ix {
+                diff.remeasure.push(new_ix);
+            }
+        }
+        let ranges = remeasure_ranges(&mut diff.remeasure, next_len);
+        self.scroller.update(cx, |scroller, cx| {
+            for splice in diff.splices {
+                match splice {
+                    HistorySplice::Insert { at, count } => {
+                        scroller.splice(at..at, count, cx);
+                    }
+                    HistorySplice::Remove { at, count } => {
+                        scroller.splice(at..at + count, 0, cx);
+                    }
+                }
+            }
+            for range in ranges {
+                scroller.remeasure_items(range, cx);
             }
         });
         cx.notify();
@@ -1115,7 +1154,9 @@ impl MessageList {
             return;
         }
         let next_len = next_shown.len();
-        let (splices, replaced) = diff_sorted_history(&prev_shown, &next_shown);
+        let show_deleted = crate::preferences::display_prefs(cx).show_deleted_messages;
+        let mut diff = diff_sorted_history(&prev_shown, &next_shown, show_deleted);
+        let ranges = remeasure_ranges(&mut diff.remeasure, next_len);
         self.data.update(cx, |data, _| {
             data.messages = next_shown;
             data.recompute_first_unread();
@@ -1124,7 +1165,7 @@ impl MessageList {
             if prev_shown.is_empty() {
                 scroller.reset(next_len, cx);
             } else {
-                for splice in splices {
+                for splice in diff.splices {
                     match splice {
                         HistorySplice::Insert { at, count } => {
                             scroller.splice(at..at, count, cx);
@@ -1134,8 +1175,8 @@ impl MessageList {
                         }
                     }
                 }
-                for ix in replaced {
-                    scroller.remeasure_items(ix..ix + 1, cx);
+                for range in ranges {
+                    scroller.remeasure_items(range, cx);
                 }
             }
         });
@@ -2750,21 +2791,76 @@ enum HistorySplice {
     Remove { at: usize, count: usize },
 }
 
+/// Result of diffing two timestamp-sorted visible message snapshots.
+struct HistoryDiff {
+    splices: Vec<HistorySplice>,
+    /// Final indices in `next` whose rendered height/content may have changed (edited rows or
+    /// surviving rows immediately after an insertion/removal whose grouping or divider changed).
+    remeasure: Vec<usize>,
+    /// Number of timestamps retained from `prev` in `next`.
+    shared: usize,
+}
+
 /// Diff two timestamp-sorted visible message lists into sequential scroller splices plus final
-/// indices of rows replaced in place, so middle insertions preserve any scroll anchor below them.
+/// indices of rows to remeasure, so insertions, deletions, and edits preserve the scroll anchor.
 fn diff_sorted_history(
     prev: &[Rc<Message>],
     next: &[Rc<Message>],
-) -> (Vec<HistorySplice>, Vec<usize>) {
+    show_deleted_messages: bool,
+) -> HistoryDiff {
+    let is_hidden_ghost = |m: &Message| {
+        !show_deleted_messages && is_deleted_ghost(m) && m.reply_count.unwrap_or(0) == 0
+    };
+    let advance_membership_head = |head: &mut Option<usize>, idx: usize| {
+        let msg = &next[idx];
+        if is_hidden_ghost(msg) {
+            return;
+        }
+        if let Some(head_ix) = *head
+            && rows::membership_run(&next[head_ix], msg)
+        {
+            return;
+        }
+        *head = rows::membership_run(msg, msg).then_some(idx);
+    };
+
     let mut splices = Vec::new();
-    let mut replaced = Vec::new();
+    let mut remeasure = Vec::new();
+    let mut shared = 0usize;
+    let mut prev_was_splice = false;
+    let mut last_membership_head: Option<usize> = None;
     let (mut i, mut j, mut cur) = (0usize, 0usize, 0usize);
     while i < prev.len() && j < next.len() {
         match prev[i].ts.cmp(&next[j].ts) {
             std::cmp::Ordering::Equal => {
-                if !Rc::ptr_eq(&prev[i], &next[j]) && prev[i] != next[j] {
-                    replaced.push(cur);
+                shared += 1;
+                let changed = !Rc::ptr_eq(&prev[i], &next[j]) && prev[i] != next[j];
+                let was_hidden = is_hidden_ghost(&prev[i]);
+                let now_hidden = is_hidden_ghost(&next[j]);
+                let folded_in_next = !now_hidden
+                    && last_membership_head
+                        .is_some_and(|head_ix| rows::membership_run(&next[head_ix], &next[j]));
+                if changed || prev_was_splice {
+                    remeasure.push(cur);
                 }
+                let ghost_reply_flipped = (is_deleted_ghost(&prev[i])
+                    || is_deleted_ghost(&next[j]))
+                    && ((prev[i].reply_count.unwrap_or(0) == 0)
+                        != (next[j].reply_count.unwrap_or(0) == 0));
+                let triggers_next = changed
+                    && (is_deleted_ghost(&prev[i]) != is_deleted_ghost(&next[j])
+                        || prev[i].subtype != next[j].subtype
+                        || was_hidden != now_hidden
+                        || ghost_reply_flipped);
+                if triggers_next && let Some(head_ix) = last_membership_head {
+                    remeasure.push(head_ix);
+                }
+                prev_was_splice = if now_hidden || folded_in_next {
+                    prev_was_splice || triggers_next
+                } else {
+                    triggers_next
+                };
+                advance_membership_head(&mut last_membership_head, j);
                 i += 1;
                 j += 1;
                 cur += 1;
@@ -2775,34 +2871,90 @@ fn diff_sorted_history(
                     j += 1;
                 }
                 let count = j - start_j;
+                let prev_head = last_membership_head;
+                let mut any_non_hidden = false;
+                for (idx, msg) in next.iter().enumerate().take(j).skip(start_j) {
+                    if !is_hidden_ghost(msg) {
+                        any_non_hidden = true;
+                    }
+                    advance_membership_head(&mut last_membership_head, idx);
+                }
+                if any_non_hidden && let Some(head_ix) = prev_head {
+                    remeasure.push(head_ix);
+                }
                 splices.push(HistorySplice::Insert { at: cur, count });
                 cur += count;
+                prev_was_splice = true;
             }
             std::cmp::Ordering::Less => {
                 let start_i = i;
                 while i < prev.len() && prev[i].ts < next[j].ts {
                     i += 1;
                 }
+                if let Some(head_ix) = last_membership_head
+                    && prev[start_i..i].iter().any(|m| !is_hidden_ghost(m))
+                {
+                    remeasure.push(head_ix);
+                }
                 splices.push(HistorySplice::Remove {
                     at: cur,
                     count: i - start_i,
                 });
+                prev_was_splice = true;
             }
         }
     }
     if j < next.len() {
+        if let Some(head_ix) = last_membership_head
+            && next[j..]
+                .iter()
+                .find(|m| !is_hidden_ghost(m))
+                .is_some_and(|m| rows::membership_run(&next[head_ix], m))
+        {
+            remeasure.push(head_ix);
+        }
         splices.push(HistorySplice::Insert {
             at: cur,
             count: next.len() - j,
         });
     }
     if i < prev.len() {
+        if let Some(head_ix) = last_membership_head
+            && prev[i..]
+                .iter()
+                .find(|m| !is_hidden_ghost(m))
+                .is_some_and(|m| rows::membership_run(&next[head_ix], m))
+        {
+            remeasure.push(head_ix);
+        }
         splices.push(HistorySplice::Remove {
             at: cur,
             count: prev.len() - i,
         });
     }
-    (splices, replaced)
+    HistoryDiff {
+        splices,
+        remeasure,
+        shared,
+    }
+}
+
+/// Coalesce final row indices into sorted, non-overlapping half-open ranges within `0..len`.
+fn remeasure_ranges(indices: &mut Vec<usize>, len: usize) -> Vec<std::ops::Range<usize>> {
+    indices.retain(|&ix| ix < len);
+    indices.sort_unstable();
+    indices.dedup();
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    for &ix in indices.iter() {
+        if let Some(last) = ranges.last_mut()
+            && last.end == ix
+        {
+            last.end = ix + 1;
+        } else {
+            ranges.push(ix..ix + 1);
+        }
+    }
+    ranges
 }
 
 /// Merge `older` (a page of history in any order) into `history` (oldest first), inserting new
@@ -2878,7 +3030,7 @@ impl Render for MessageList {
                 let store = data.read(cx);
                 let len = store.messages.len();
                 if len == 0 {
-                    return div();
+                    return div().id(("transcript-empty", ix)).into_any_element();
                 }
                 let message = &store.messages[ix];
                 let has_inputs = message.blocks.iter().any(
@@ -2907,8 +3059,13 @@ impl Render for MessageList {
             if let Some(message) = with_inputs {
                 blockkit::prepare_inputs(&kit, &message, window, cx);
             }
-            let store = data.read(cx);
-            transcript_row(store, ix, &this, &now, cx)
+            let start = std::time::Instant::now();
+            let row = {
+                let store = data.read(cx);
+                transcript_row(store, ix, &this, &now, cx)
+            };
+            crate::perf::record_list_row_render(start.elapsed().as_secs_f64() * 1000.0);
+            row
         })
         .jump_button(detached_new_count.is_none())
         // Rows carry their own gap (see `ROW_GAP`), so a row that shows nothing takes no space;

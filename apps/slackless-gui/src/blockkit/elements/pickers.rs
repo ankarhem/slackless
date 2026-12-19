@@ -283,6 +283,9 @@ pub(in crate::blockkit) fn datepicker(
                                 kit.update(cx, |state, cx| {
                                     state.choices.insert(key_c.clone(), iso_click.clone());
                                     state.open_calendars.remove(&key_c);
+                                    if let Some(block_id) = key_c.split('/').nth(1) {
+                                        state.clear_block_error(block_id);
+                                    }
                                     cx.notify();
                                 });
                             }

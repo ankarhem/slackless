@@ -431,6 +431,7 @@ impl App {
         cx: &mut Context<Self>,
     ) {
         let key = (channel.clone(), thread_ts.clone());
+        self.ws.explicit_unread_threads.remove(&key);
         let already_marked = self
             .ws
             .marked_threads
@@ -458,9 +459,9 @@ impl App {
         cursor: Ts,
         cx: &mut Context<Self>,
     ) {
-        self.ws
-            .marked_threads
-            .insert((channel.clone(), thread_ts.clone()), cursor.clone());
+        let key = (channel.clone(), thread_ts.clone());
+        self.ws.explicit_unread_threads.insert(key.clone());
+        self.ws.marked_threads.insert(key, cursor.clone());
         self.bridge.send(MessagingCommand::MarkThreadRead {
             channel: channel.clone(),
             thread_ts: thread_ts.clone(),
@@ -483,6 +484,7 @@ impl App {
             .update(cx, |threads, cx| threads.clear_all_unreads(false, cx));
         for (channel, thread_ts, ts) in targets {
             let key = (channel.clone(), thread_ts.clone());
+            self.ws.explicit_unread_threads.remove(&key);
             if !self
                 .ws
                 .marked_threads
@@ -504,6 +506,7 @@ impl App {
 
     /// Explicitly mark all unread threads read (`Esc` in Threads view or "Mark all read" button).
     pub(super) fn mark_all_threads_read(&mut self, cx: &mut Context<Self>) {
+        self.ws.explicit_unread_threads.clear();
         let targets = self
             .threads
             .update(cx, |threads, cx| threads.clear_all_unreads(true, cx));
@@ -574,6 +577,7 @@ impl App {
     /// Shift+Esc: Slack marks every conversation and thread read (`users.markAllRead`); the
     /// sidebar un-bolds at once and the core's fresh counts follow.
     pub(super) fn mark_all_read(&mut self, cx: &mut Context<Self>) {
+        self.ws.explicit_unread_threads.clear();
         self.bridge.send(MessagingCommand::MarkAllRead);
         for (id, counts) in &mut self.ws.counts {
             counts.clear_unreads();
@@ -771,6 +775,7 @@ pub(super) enum OutgoingOrigin {
     ThreadPanel,
     ThreadsView,
     Scheduled(Box<Entry>),
+    UnreadsReply,
     External,
 }
 
@@ -1721,6 +1726,7 @@ impl App {
             files: _,
             origin,
         } = msg;
+        let from_unreads = matches!(origin, OutgoingOrigin::UnreadsReply);
         if let OutgoingOrigin::Scheduled(entry) = origin
             && let Some(id) = entry.id
             && let Some(bridge) = self.workspace_bridge(entry.workspace)
@@ -1731,9 +1737,36 @@ impl App {
             });
         }
         let Some(thread_ts) = thread_ts else {
+            let unreads_ch = from_unreads.then(|| channel.clone());
             self.send_to_conversation(channel, content, cx);
+            if let Some(ch) = unreads_ch {
+                self.unreads.update(cx, |view, cx| view.mark_read(&ch, cx));
+            }
             return;
         };
+        let sent_text = if content.text.is_empty() {
+            content
+                .attachments
+                .first()
+                .and_then(|a| a.fallback.clone())
+                .unwrap_or_default()
+        } else {
+            content.text.clone()
+        };
+        self.ws
+            .explicit_unread_threads
+            .remove(&(channel.clone(), thread_ts.clone()));
+        let entry = Entry {
+            id: None,
+            workspace: self.workspace,
+            channel: channel.clone(),
+            thread_ts: Some(thread_ts.clone()),
+            label: self.label(&channel),
+            text: sent_text,
+            at: now_secs(),
+        };
+        self.drafts
+            .update(cx, |drafts, cx| drafts.record_sent(entry, cx));
         self.bridge.send(MessagingCommand::ReplyThread {
             channel,
             thread_ts,
@@ -1771,9 +1804,9 @@ impl App {
             }
             OutgoingOrigin::Scheduled(entry) => {
                 self.drafts
-                    .update(cx, |drafts, cx| drafts.schedule(*entry, cx));
+                    .update(cx, |drafts, cx| drafts.restore_scheduled(*entry, cx));
             }
-            OutgoingOrigin::External => {}
+            OutgoingOrigin::UnreadsReply | OutgoingOrigin::External => {}
         }
     }
 
@@ -1925,6 +1958,11 @@ impl App {
             ..
         } = msg;
         let content = (content != MessageContent::default()).then_some(content);
+        if let Some(root_ts) = &thread_ts {
+            self.ws
+                .explicit_unread_threads
+                .remove(&(channel.clone(), root_ts.clone()));
+        }
         let shown = thread_ts.is_none() && channel == self.channel;
         if self.bridge.store().is_some() {
             let uploads = files

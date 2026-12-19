@@ -4807,6 +4807,9 @@ fn drafts_status_picker_emoji_gifs_and_activity_views_render_and_emit_events(
                     ActivityEvent::ToggleSetting(_) => "toggle_setting",
                     ActivityEvent::OpenNotificationSettings => "open_notification_settings",
                     ActivityEvent::ViewsChanged => "views",
+                    ActivityEvent::SaveForLater { .. } => "save_for_later",
+                    ActivityEvent::CopyLink { .. } => "copy_link",
+                    ActivityEvent::OpenInNewWindow { .. } => "open_in_new_window",
                 };
                 a_sub.borrow_mut().push(tag);
             })
@@ -5718,5 +5721,165 @@ fn catchup_title_save_for_later_sync_thread_connect_bar_and_leave_guard(
                 );
             }
         });
+    });
+}
+
+/// Regression tests for:
+/// 1. UnreadsView keystroke interceptor must NOT swallow modified keystrokes (`Shift+Esc` ->
+///    `MarkAllRead`, `Alt+Down` -> `NextConversation`).
+/// 2. `SearchEvent::Open` with `thread_ts: Some(root)` opens the thread panel at `root`.
+/// 3. `DraftsEvent::Open` with `thread_ts: Some(root)` opens the thread panel, and sending a
+///    thread reply records it in `DraftsView` with its `thread_ts`.
+#[gpui::test]
+fn unreads_modified_shortcuts_and_search_drafts_thread_routing(cx: &mut gpui::TestAppContext) {
+    let mut fx = crate::fixtures::load();
+    // Ensure at least two non-selected, non-muted conversations remain unread across step 1's
+    // `Alt+Down` so step 2's `Shift+Esc` (`MarkAllRead`) is distinguishable from single-group `Esc`.
+    fx.messages
+        .entry(ChannelId::from("C0ENG"))
+        .or_default()
+        .push(Message {
+            ts: Ts::from("1999999999.000100"),
+            user: Some(UserId::from("U0ALICE")),
+            text: "fresh unread engineering update".into(),
+            ..Default::default()
+        });
+    let (_root, app, cx) = mount_test_app(fx, cx);
+
+    // 1. On MainPage::Unreads, Alt+Down must reach NextConversation (leaving Unreads for Channel)
+    //    instead of being swallowed by UnreadsView::handle_key("down").
+    let initial_unreads = cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.open_unreads(window, cx);
+            app.focus.focus(window, cx);
+        });
+        let _ = window.draw(cx);
+        let unreads = app.read(cx).sidebar.read(cx).unread_ids();
+        assert_eq!(app.read(cx).page, MainPage::Unreads);
+        assert!(
+            unreads.len() >= 2,
+            "sample fixture must have at least 2 unread conversations, got {:?}",
+            unreads
+        );
+        unreads
+    });
+    cx.simulate_keystrokes("alt-down");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert_eq!(
+            app.read(cx).page,
+            MainPage::Channel,
+            "Alt+Down on Unreads must invoke NextConversation rather than being swallowed"
+        );
+    });
+
+    // 2. On MainPage::Unreads, Shift+Esc must reach MarkAllRead (marking EVERY conversation read)
+    //    instead of being swallowed by UnreadsView::handle_key("escape") (which marks only one).
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.preferences.update(cx, |prefs, cx| {
+                let mut settings = prefs.settings().clone();
+                settings.confirm_mark_all = false;
+                prefs.load_settings(settings, window, cx);
+            });
+            app.open_unreads(window, cx);
+            app.focus.focus(window, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    cx.simulate_keystrokes("shift-escape");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let remaining = app.read(cx).sidebar.read(cx).unread_ids();
+        assert!(
+            remaining.is_empty(),
+            "Shift+Esc on Unreads must trigger MarkAllRead (started with {} unreads, {} left)",
+            initial_unreads.len(),
+            remaining.len()
+        );
+    });
+
+    // 3. SearchEvent::Open for a thread reply opens the thread panel on the root message.
+    let (thread_ch, root_ts, reply_ts) = cx.update(|_, cx| {
+        let fx = &app.read(cx).fixtures;
+        let ch = ChannelId::from("C0ENG");
+        let root = fx
+            .messages
+            .get(&ch)
+            .and_then(|msgs| msgs.iter().find(|m| m.reply_count.unwrap_or(0) > 0))
+            .map(|m| m.ts.clone())
+            .expect("C0ENG has a thread root");
+        let reply = fx
+            .threads
+            .get(&(ch.clone(), root.clone()))
+            .and_then(|replies| replies.first())
+            .map(|m| m.ts.clone())
+            .unwrap_or_else(|| Ts::from("1760000000.065432"));
+        (ch, root, reply)
+    });
+    cx.update(|_, cx| {
+        let results = app.read(cx).results.clone();
+        results.update(cx, |_, cx| {
+            cx.emit(crate::search::SearchEvent::Open {
+                channel: thread_ch.clone(),
+                thread_ts: Some(root_ts.clone()),
+                ts: reply_ts.clone(),
+            });
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let a = app.read(cx);
+        assert_eq!(a.channel, thread_ch);
+        assert!(
+            a.right_pane.is_thread(),
+            "SearchEvent::Open on a thread reply must open the thread panel"
+        );
+        assert_eq!(
+            a.thread.read(cx).open_thread(),
+            Some((thread_ch.clone(), root_ts.clone()))
+        );
+    });
+
+    // 4. DraftsEvent::Open carrying thread_ts reopens the thread panel, and sending a thread reply
+    //    records it in DraftsView's Sent tab with its thread_ts preserved.
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.close_thread(cx);
+            assert!(!app.right_pane.is_thread());
+            let ok = app.submit(
+                messaging::OutgoingMessage {
+                    channel: thread_ch.clone(),
+                    thread_ts: Some(root_ts.clone()),
+                    broadcast: false,
+                    content: composer::content_of("thread reply recorded", &app.fixtures),
+                    files: None,
+                    origin: messaging::OutgoingOrigin::ThreadPanel,
+                },
+                window,
+                cx,
+            );
+            assert!(ok);
+        });
+        let drafts = app.read(cx).drafts.clone();
+        drafts.update(cx, |_, cx| {
+            cx.emit(crate::drafts::DraftsEvent::Open {
+                workspace: 0,
+                channel: thread_ch.clone(),
+                thread_ts: Some(root_ts.clone()),
+            });
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let a = app.read(cx);
+        assert!(
+            a.right_pane.is_thread(),
+            "DraftsEvent::Open with thread_ts must open the thread panel"
+        );
+        assert_eq!(
+            a.thread.read(cx).open_thread(),
+            Some((thread_ch.clone(), root_ts.clone()))
+        );
     });
 }

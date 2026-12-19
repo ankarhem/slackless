@@ -1476,6 +1476,10 @@ impl ThreadPanel {
         let this = cx.entity();
         if self.editing.as_ref() == Some(&ts) {
             return div()
+                .id(SharedString::from(format!(
+                    "thread-item-edit-{}",
+                    ts.as_str()
+                )))
                 .w_full()
                 .min_w_0()
                 .px_2()
@@ -1524,6 +1528,7 @@ impl ThreadPanel {
             )
             .w_full()
             .px_2()
+            .when(!is_root, |el| el.pb_1())
             .into_any_element();
         }
 
@@ -1604,8 +1609,9 @@ impl ThreadPanel {
             }
             None => card,
         };
-        // Straddling the row's top edge would cut the root's bar off at the panel's top, so
-        // Slack keeps it inside the row, 3pt down.
+        // `ThreadListItem::Root` reserves `pt_5()` (20px) above the root card so the hover bar can
+        // straddle the root card's top edge at `top(-18px)` without clipping at the panel's top
+        // edge or colliding with the root message's header line.
         let quick = crate::preferences::active_quick_reactions(&self.fixtures.quick_reactions, cx);
         let hover_fixtures = self.fixtures.clone();
         let menu_handler = handler.clone();
@@ -1620,7 +1626,8 @@ impl ThreadPanel {
                 .min_w_0()
                 .px_2()
                 .when(!grouped, |row| row.pt_1())
-                .pb_1()
+                .when(is_root, |row| row.pb_1())
+                .when(!is_root, |row| row.pb_2())
                 .when(highlighted, |row| row.bg(thread_bg))
                 .when(!highlighted && revealed, |row| row.bg(hover_bg))
                 .when(saved, |row| row.child(actions::saved_banner(cx)))
@@ -1636,7 +1643,7 @@ impl ThreadPanel {
                             &hover,
                             cx,
                         )
-                        .when(is_root, |bar| bar.top(px(3.))),
+                        .when(is_root, |bar| bar.top(px(-18.))),
                     )
                 })
                 .on_hover(hover.host_on_hover())
@@ -1657,79 +1664,104 @@ impl ThreadPanel {
 
     /// Render a single virtualized row for `self.list_state`.
     fn render_list_item(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
-        let Some(item) = self.list_items.get(ix) else {
-            return div().into_any_element();
-        };
-        let theme = cx.theme();
-        let border = theme.border;
-        let muted = theme.muted_foreground;
-        let danger = theme.danger;
-        match item {
-            ThreadListItem::NewDivider => div()
-                .w_full()
-                .px_2()
-                .pb_1()
-                .child(crate::messages::new_messages_divider(cx))
-                .into_any_element(),
-            ThreadListItem::Root(_) => match self.root.as_ref() {
-                Some(root) => div()
-                    .w_full()
-                    .pb_1()
-                    .child(self.thread_message_row(root, true, false, cx))
-                    .into_any_element(),
-                None => div().into_any_element(),
-            },
-            ThreadListItem::LoadingReplies => div()
-                .w_full()
-                .px_4()
-                .py_2()
-                .text_xs()
-                .text_color(muted)
-                .child("Loading replies…")
-                .into_any_element(),
-            ThreadListItem::RepliesDivider {
-                reply_count,
-                new_count,
-            } => {
-                let replies = match *reply_count {
-                    1 => "1 reply".to_owned(),
-                    n => format!("{n} replies"),
-                };
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap_2()
-                    .px_4()
-                    .pt_1()
-                    .pb_2()
-                    .child(div().text_xs().text_color(muted).child(replies))
-                    .when(*new_count > 0, |row| {
-                        row.child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(danger)
-                                .child(format!("{new_count} new")),
-                        )
-                    })
-                    .child(div().flex_1().h(px(1.)).bg(border))
-                    .into_any_element()
+        let start = std::time::Instant::now();
+        let element = match self.list_items.get(ix) {
+            None => div().id(("thread-item-missing", ix)).into_any_element(),
+            Some(item) => {
+                let theme = cx.theme();
+                let border = theme.border;
+                let muted = theme.muted_foreground;
+                let danger = theme.danger;
+                match item {
+                    ThreadListItem::NewDivider => div()
+                        .id("thread-item-new")
+                        .w_full()
+                        .px_2()
+                        .pb_1()
+                        .child(crate::messages::new_messages_divider(cx))
+                        .into_any_element(),
+                    ThreadListItem::Root(ts) => match self.root.as_ref() {
+                        Some(root) => div()
+                            .id(SharedString::from(format!(
+                                "thread-item-root-{}",
+                                ts.as_str()
+                            )))
+                            .w_full()
+                            .pt_5()
+                            .pb_1()
+                            .child(self.thread_message_row(root, true, false, cx))
+                            .into_any_element(),
+                        None => div()
+                            .id(SharedString::from(format!(
+                                "thread-item-root-empty-{}",
+                                ts.as_str()
+                            )))
+                            .into_any_element(),
+                    },
+                    ThreadListItem::LoadingReplies => div()
+                        .id("thread-item-loading")
+                        .w_full()
+                        .px_4()
+                        .py_2()
+                        .text_xs()
+                        .text_color(muted)
+                        .child("Loading replies…")
+                        .into_any_element(),
+                    ThreadListItem::RepliesDivider {
+                        reply_count,
+                        new_count,
+                    } => {
+                        let replies = match *reply_count {
+                            1 => "1 reply".to_owned(),
+                            n => format!("{n} replies"),
+                        };
+                        h_flex()
+                            .id("thread-item-replies-div")
+                            .w_full()
+                            .items_center()
+                            .gap_2()
+                            .px_4()
+                            .pt_1()
+                            .pb_2()
+                            .child(div().text_xs().text_color(muted).child(replies))
+                            .when(*new_count > 0, |row| {
+                                row.child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(danger)
+                                        .child(format!("{new_count} new")),
+                                )
+                            })
+                            .child(div().flex_1().h(px(1.)).bg(border))
+                            .into_any_element()
+                    }
+                    ThreadListItem::Reply { index, ts, grouped } => {
+                        match self.replies.get(*index) {
+                            Some(message) => self.thread_message_row(message, false, *grouped, cx),
+                            None => div()
+                                .id(SharedString::from(format!(
+                                    "thread-item-reply-empty-{}",
+                                    ts.as_str()
+                                )))
+                                .into_any_element(),
+                        }
+                    }
+                    ThreadListItem::EmptyState => self
+                        .empty_state(cx)
+                        .id("thread-item-empty")
+                        .py_12()
+                        .into_any_element(),
+                }
             }
-            ThreadListItem::Reply { index, grouped, .. } => match self.replies.get(*index) {
-                Some(message) => div()
-                    .w_full()
-                    .pb_1()
-                    .child(self.thread_message_row(message, false, *grouped, cx))
-                    .into_any_element(),
-                None => div().into_any_element(),
-            },
-            ThreadListItem::EmptyState => self.empty_state(cx).py_12().into_any_element(),
-        }
+        };
+        crate::perf::record_list_row_render(start.elapsed().as_secs_f64() * 1000.0);
+        element
     }
 }
 
 impl Render for ThreadPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let show_deleted = crate::preferences::display_prefs(cx).show_deleted_messages;
         self.sync_list(show_deleted, false);
         if let Some(reveal_ts) = self.reveal.clone()
@@ -2012,7 +2044,11 @@ impl Render for ThreadPanel {
                         ),
                 )
             })
-            .child(self.composer.clone());
+            .child(crate::composer::cached_composer(
+                self.composer.clone(),
+                window,
+                cx,
+            ));
 
         v_flex()
             .size_full()

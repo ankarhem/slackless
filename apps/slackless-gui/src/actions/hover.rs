@@ -35,12 +35,21 @@ struct HoverOverlayState {
     host: bool,
     overlay: bool,
     menu: bool,
+    pending_host: bool,
+    settle_gen: u64,
 }
 
 impl HoverOverlayState {
     fn revealed(self) -> bool {
         self.host || self.overlay || self.menu
     }
+}
+
+#[derive(Clone, Copy)]
+enum HoverTarget {
+    Host,
+    Overlay,
+    Menu,
 }
 
 /// Callback invoked whenever a [`HoverOverlay`]'s unified revealed state transitions.
@@ -66,31 +75,95 @@ impl HoverHandle {
 
     /// Attach to the host element (`Stateful<Div>::on_hover`).
     pub fn host_on_hover(&self) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
-        self.transition(|s, v| s.host = v)
+        self.transition(HoverTarget::Host)
     }
 
     /// Attach to the overhanging interactive overlay (`Stateful<Div>::on_hover`).
     pub fn overlay_on_hover(&self) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
-        self.transition(|s, v| s.overlay = v)
+        self.transition(HoverTarget::Overlay)
     }
 
     /// Attach to a dropdown menu (`DropdownMenuPopover::on_open_change`) inside the overlay so
     /// moving the pointer into the popup menu keeps the overlay mounted until dismissal.
     pub fn menu_on_open_change(&self) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
-        self.transition(|s, v| s.menu = v)
+        self.transition(HoverTarget::Menu)
     }
 
-    fn transition(
-        &self,
-        set: fn(&mut HoverOverlayState, bool),
-    ) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
+    fn transition(&self, target: HoverTarget) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
         let state = self.state.clone();
         let owner_view = self.owner_view;
         let on_revealed = self.on_revealed.clone();
         move |next: &bool, window: &mut Window, cx: &mut App| {
+            let next = *next;
+            if matches!(target, HoverTarget::Host) && next && crate::perf::is_actively_scrolling() {
+                let settle_gen = state.update(cx, |s, _| {
+                    if s.host {
+                        return None;
+                    }
+                    s.pending_host = true;
+                    s.settle_gen = s.settle_gen.wrapping_add(1);
+                    Some(s.settle_gen)
+                });
+                if let Some(settle_gen) = settle_gen {
+                    let weak_state = state.downgrade();
+                    let on_revealed = on_revealed.clone();
+                    window
+                        .spawn(cx, async move |cx| {
+                            loop {
+                                if let Some(rem) = crate::perf::scroll_settle_remaining() {
+                                    cx.background_executor()
+                                        .timer(rem + std::time::Duration::from_millis(20))
+                                        .await;
+                                    let still_pending = cx
+                                        .update(|_, cx| {
+                                            weak_state.upgrade().is_some_and(|e| {
+                                                let s = e.read(cx);
+                                                s.pending_host && s.settle_gen == settle_gen
+                                            })
+                                        })
+                                        .unwrap_or(false);
+                                    if !still_pending {
+                                        return;
+                                    }
+                                    continue;
+                                }
+                                let _ = cx.update(|window, cx| {
+                                    let Ok((was, now)) = weak_state.update(cx, |s, _| {
+                                        if !s.pending_host || s.settle_gen != settle_gen {
+                                            return (false, false);
+                                        }
+                                        let was = s.revealed();
+                                        s.pending_host = false;
+                                        s.host = true;
+                                        (was, s.revealed())
+                                    }) else {
+                                        return;
+                                    };
+                                    if was != now {
+                                        if let Some(cb) = &on_revealed {
+                                            cb(now, window, cx);
+                                        }
+                                        cx.notify(owner_view);
+                                    }
+                                });
+                                return;
+                            }
+                        })
+                        .detach();
+                }
+                return;
+            }
             let (was, now) = state.update(cx, |s, _| {
                 let was = s.revealed();
-                set(s, *next);
+                match target {
+                    HoverTarget::Host => {
+                        s.pending_host = false;
+                        s.settle_gen = s.settle_gen.wrapping_add(1);
+                        s.host = next;
+                    }
+                    HoverTarget::Overlay => s.overlay = next,
+                    HoverTarget::Menu => s.menu = next,
+                }
                 (was, s.revealed())
             });
             if was != now {
@@ -759,5 +832,143 @@ mod tests {
             1,
             "leaving row must not rebuild unrelated cached sibling panes"
         );
+    }
+
+    #[gpui::test]
+    fn host_hover_during_active_scroll_defers_reveal_and_cancels_on_leave(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        crate::perf::reset_for_test();
+
+        struct ScrollHoverHarness {
+            renders: Rc<Cell<u32>>,
+            revealed_now: Rc<Cell<bool>>,
+            callbacks: Rc<RefCell<Vec<bool>>>,
+            row_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+        }
+
+        impl Render for ScrollHoverHarness {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                let revealed_now = self.revealed_now.clone();
+                let callbacks = self.callbacks.clone();
+                let row_bounds = self.row_bounds.clone();
+                div().w(px(300.)).h(px(200.)).pt(px(40.)).pl(px(40.)).child(
+                    HoverOverlay::new("scroll-hover-row", move |hover, _, cx| {
+                        revealed_now.set(hover.revealed(cx));
+                        let rb = row_bounds.clone();
+                        div()
+                            .id("scroll-hover-row")
+                            .w(px(200.))
+                            .h(px(60.))
+                            .child(
+                                canvas(
+                                    move |bounds, _, _| *rb.borrow_mut() = Some(bounds),
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .inset_0(),
+                            )
+                            .on_hover(hover.host_on_hover())
+                            .into_any_element()
+                    })
+                    .on_revealed(move |revealed, _, _| callbacks.borrow_mut().push(revealed)),
+                )
+            }
+        }
+
+        let renders = Rc::new(Cell::new(0));
+        let revealed_now = Rc::new(Cell::new(false));
+        let callbacks = Rc::new(RefCell::new(Vec::new()));
+        let row_bounds = Rc::new(RefCell::new(None));
+
+        let (_view, vcx) = cx.add_window_view({
+            let (renders, revealed_now, callbacks, row_bounds) = (
+                renders.clone(),
+                revealed_now.clone(),
+                callbacks.clone(),
+                row_bounds.clone(),
+            );
+            move |_, _| ScrollHoverHarness {
+                renders,
+                revealed_now,
+                callbacks,
+                row_bounds,
+            }
+        });
+        vcx.run_until_parked();
+        assert!(!revealed_now.get(), "row must start unhovered");
+        let base_renders = renders.get();
+        let rb = row_bounds.borrow().expect("row bounds recorded");
+
+        // 1. Entering while actively scrolling must NOT immediately reveal or re-render.
+        crate::perf::record_scroll_activity();
+        vcx.simulate_mouse_move(rb.center(), None, Modifiers::none());
+        vcx.run_until_parked();
+        assert!(
+            !revealed_now.get(),
+            "hover enter during active scroll must not reveal immediately"
+        );
+        assert_eq!(
+            renders.get(),
+            base_renders,
+            "hover enter during active scroll must not notify/re-render owner view"
+        );
+        assert!(callbacks.borrow().is_empty());
+
+        // 2. Leaving the row before settle cancels the pending reveal cleanly.
+        vcx.simulate_mouse_move(point(px(250.), px(150.)), None, Modifiers::none());
+        vcx.run_until_parked();
+        crate::perf::reset_for_test();
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(160));
+        vcx.run_until_parked();
+        assert!(
+            !revealed_now.get(),
+            "leaving before settle must cancel pending deferred reveal"
+        );
+        assert_eq!(renders.get(), base_renders);
+        assert!(callbacks.borrow().is_empty());
+
+        // 3. Entering while scrolling through a long continuous scroll (>140ms) keeps the
+        //    overlay hidden while scrolling continues, then reveals once scrolling stops.
+        crate::perf::record_scroll_activity();
+        vcx.simulate_mouse_move(rb.center(), None, Modifiers::none());
+        vcx.run_until_parked();
+        assert!(!revealed_now.get());
+        assert_eq!(renders.get(), base_renders);
+
+        // Two consecutive 160ms ticks while scroll activity stays fresh (>300ms continuous scroll).
+        for _ in 0..2 {
+            crate::perf::record_scroll_activity();
+            vcx.executor()
+                .advance_clock(std::time::Duration::from_millis(160));
+            vcx.run_until_parked();
+            assert!(
+                !revealed_now.get(),
+                "continuous scroll must keep deferred hover hidden until scrolling stops"
+            );
+            assert_eq!(renders.get(), base_renders);
+        }
+
+        // Once scrolling finally settles, the settle loop reveals the hovered row.
+        crate::perf::reset_for_test();
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(160));
+        vcx.run_until_parked();
+        assert!(
+            revealed_now.get(),
+            "staying on row after long continuous scroll settles must reveal overlay"
+        );
+        assert!(renders.get() > base_renders);
+        assert_eq!(*callbacks.borrow(), vec![true]);
+
+        // 4. Leaving while revealed hides immediately.
+        vcx.simulate_mouse_move(point(px(250.), px(150.)), None, Modifiers::none());
+        vcx.run_until_parked();
+        assert!(!revealed_now.get());
+        assert_eq!(*callbacks.borrow(), vec![true, false]);
+
+        crate::perf::reset_for_test();
     }
 }

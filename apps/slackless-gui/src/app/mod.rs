@@ -456,6 +456,10 @@ pub(super) struct WorkspaceState {
     /// respects this pin until the user leaves the channel, sends a message, or explicitly marks
     /// it read again (`Esc` / "Mark as Read").
     pub(super) explicit_unread: HashSet<ChannelId>,
+    /// Threads the user explicitly marked unread while viewing them; `load_thread` respects this
+    /// pin until the user closes/reopens the thread, replies to it, or explicitly marks it (or
+    /// all threads) read.
+    pub(crate) explicit_unread_threads: HashSet<(ChannelId, Ts)>,
     /// Deduplicates `subscriptions.thread.mark` calls: last cursor sent per `(channel, thread_ts)`.
     pub(super) marked_threads: HashMap<(ChannelId, Ts), Ts>,
     /// Live archive backfill progress snapshot for this workspace (`Event::BackfillProgress`).

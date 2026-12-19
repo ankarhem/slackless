@@ -1493,6 +1493,14 @@ impl App {
         thread_ts: &Ts,
         cx: &mut Context<Self>,
     ) {
+        // Drop explicit-unread pins for any other thread, and also clear this thread's pin when
+        // opening it fresh while the thread panel is hidden (close + reopen).
+        let key = (channel.clone(), thread_ts.clone());
+        if !self.thread_visible() {
+            self.ws.explicit_unread_threads.remove(&key);
+        }
+        self.ws.explicit_unread_threads.retain(|k| k == &key);
+
         let Some(read) = self.bridge.thread(channel.clone(), thread_ts.clone()) else {
             return;
         };
@@ -1518,7 +1526,12 @@ impl App {
                     app.thread.update(cx, |panel, cx| {
                         panel.set_thread(channel.clone(), thread_ts.clone(), messages, cx)
                     });
-                    if app.thread_visible() {
+                    if app.thread_visible()
+                        && !app
+                            .ws
+                            .explicit_unread_threads
+                            .contains(&(channel.clone(), thread_ts.clone()))
+                    {
                         let settings = app.preferences.read(cx).settings();
                         let allow_mark = settings.mark_read != 2
                             && (!settings.no_bg_mark_read || app.window_active);

@@ -226,6 +226,7 @@ impl Composer {
     pub(super) fn sync_focus(&mut self, focused: bool, cx: &mut Context<Self>) {
         self.was_focused = focused;
         self.spell_typing_end = None;
+        self.invalidate_layout_measure();
         self.sync_presentation(cx);
     }
 

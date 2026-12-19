@@ -65,17 +65,31 @@ impl Sidebar {
             .child(add_btn)
     }
 
-    /// Slack's tab rail, the left edge of the workspace panel the root rounds: the nav
-    /// destinations (Home and DMs carry an unread dot, Activity its unread count) over the
-    /// control strip (create, focus mode, the user's avatar).
-    pub(crate) fn tab_rail(&self, cx: &mut Context<Self>) -> Div {
+    /// Cached `(home_dot, dm_dot)` lookup keyed by [`Sidebar::unread_rev`] so [`Self::tab_rail`]
+    /// stays O(1) on every scroll frame.
+    pub(super) fn rail_unread_dots(&self) -> (bool, bool) {
+        if let Some((rev, home_dot, dm_dot)) = self.rail_dots_cache.get()
+            && rev == self.unread_rev
+        {
+            return (home_dot, dm_dot);
+        }
         let watermark = self.read_watermark();
         let unread = |conversations: &[Conversation]| {
             self.total_unread(conversations, watermark.as_ref()).count > 0
         };
         let home_dot = unread(&self.fixtures.channels) || unread(&self.joined);
-        let focus = self.self_state.focused();
         let dm_dot = unread(&self.fixtures.dms);
+        self.rail_dots_cache
+            .set(Some((self.unread_rev, home_dot, dm_dot)));
+        (home_dot, dm_dot)
+    }
+
+    /// Slack's tab rail, the left edge of the workspace panel the root rounds: the nav
+    /// destinations (Home and DMs carry an unread dot, Activity its unread count) over the
+    /// control strip (create, focus mode, the user's avatar).
+    pub(crate) fn tab_rail(&self, cx: &mut Context<Self>) -> Div {
+        let (home_dot, dm_dot) = self.rail_unread_dots();
+        let focus = self.self_state.focused();
         // Owned color copies: `cx.theme()` borrows `cx`, so nothing may outlive the
         // statement that reads it across the `&mut Context` calls below.
         let theme = cx.theme();

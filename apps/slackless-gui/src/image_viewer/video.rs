@@ -271,15 +271,22 @@ impl ImageViewer {
 
     /// Toggle play/pause on the viewer's currently open video.
     pub fn toggle_video_play(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Playback::Video(pb)) = self.playback.as_mut() else {
-            return;
+        let playing = {
+            let Some(Playback::Video(pb)) = self.playback.as_mut() else {
+                return;
+            };
+            let Some(player) = pb.player.as_ref() else {
+                return;
+            };
+            player.toggle_play();
+            if let Some(frame) = crate::media::copy_player_surface(player) {
+                pb.last_frame = Some(frame);
+            }
+            player.state().playing
         };
-        let Some(player) = pb.player.as_ref() else {
-            return;
-        };
-        player.toggle_play();
-        if let Some(frame) = crate::media::copy_player_surface(player) {
-            pb.last_frame = Some(frame);
+        if playing {
+            crate::media::stop_audio(window, cx);
+            crate::media::stop_active_inline_video(window, cx);
         }
         self.spawn_video_tick_loop(window, cx);
         cx.notify();
@@ -350,5 +357,88 @@ impl ImageViewer {
         }
         self.spawn_video_tick_loop(window, cx);
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use gpui::{Entity, ImageSource, IntoElement, Render, Resource};
+
+    use super::*;
+    use crate::image_viewer::{ViewerImage, ViewerMedia};
+
+    #[gpui::test]
+    fn viewer_video_poster_routes_through_viewer_cache_and_evicts_on_close(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let default_cache = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+            cx.set_http_client(Arc::new(crate::media::OfflineHttp));
+            let cache = crate::media::BoundedImageCache::new(
+                crate::media::DEFAULT_MEDIA_IMAGE_CACHE_BYTES,
+                cx,
+            );
+            crate::media::set_default_image_cache(cache.clone(), cx);
+            cache
+        });
+
+        // Extensionless URI previously fell back to `default_image_cache` because `Picture`
+        // treated extensionless URIs as potentially animated when no explicit cache was passed.
+        let poster_res = Resource::Uri("https://example.invalid/video-poster-no-ext".into());
+        let items = Rc::new(vec![ViewerImage {
+            source: ImageSource::Resource(poster_res.clone()),
+            name: "clip.mp4".into(),
+            user: None,
+            taken_at: None,
+            download: None,
+            media: ViewerMedia::Video(ViewerVideo {
+                file_id: "F_POSTER_CACHE".into(),
+                url: "https://files.slack.com/pri/clip.mp4".into(),
+                ext: "mp4".into(),
+                duration_ms: Some(4_000),
+                inline_transcript: None,
+                vtt_url: None,
+            }),
+        }]);
+
+        let (host, vcx) = cx.add_window_view(|window, cx| {
+            let entity = ImageViewer::new(
+                Arc::new(crate::fixtures::load()),
+                "#eng".into(),
+                items,
+                0,
+                window,
+                cx,
+            );
+            struct Host(Entity<ImageViewer>);
+            impl Render for Host {
+                fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                    self.0.clone()
+                }
+            }
+            Host(entity)
+        });
+
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let iv = host.read(cx).0.clone();
+            assert!(
+                iv.read(cx).image_cache.read(cx).contains(&poster_res),
+                "ImageViewer video poster must load through the viewer's transient image_cache"
+            );
+            assert!(
+                !default_cache.read(cx).contains(&poster_res),
+                "ImageViewer video poster must not leak into the workspace default_image_cache"
+            );
+
+            iv.update(cx, |v, cx| v.evict_assets(window, cx));
+            assert!(
+                !iv.read(cx).image_cache.read(cx).contains(&poster_res),
+                "evict_assets must evict the video poster on viewer close"
+            );
+        });
     }
 }

@@ -6,8 +6,7 @@ use std::sync::Arc;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::gpui::{
-    App, ClipboardItem, Image, ImageFormat, ImageSource, ImgResourceLoader, RenderImage, Resource,
-    Window,
+    App, ClipboardItem, Entity, Image, ImageFormat, ImageSource, RenderImage, Resource, Window,
 };
 use image::ImageEncoder as _;
 
@@ -142,8 +141,9 @@ fn finish_copy_result(
 /// Copy an image to the system clipboard.
 ///
 /// Prefers full-resolution original bytes when `original_url` is provided and an authenticated
-/// fetcher is active; otherwise uses in-memory [`Image`] bytes, local file bytes, or GPUI's
-/// already-decoded [`RenderImage`] (encoded to PNG off the UI thread).
+/// fetcher is active; otherwise uses in-memory [`Image`] bytes, local file bytes, or an
+/// already-decoded [`RenderImage`] looked up non-fetchingly from [`super::BoundedImageCache`]
+/// (encoded to PNG off the UI thread).
 pub fn copy_image_to_clipboard(
     source: ImageSource,
     original_url: Option<String>,
@@ -151,11 +151,26 @@ pub fn copy_image_to_clipboard(
     window: &mut Window,
     cx: &mut App,
 ) {
+    copy_image_to_clipboard_with_cache(source, original_url, label, None, window, cx);
+}
+
+/// Copy an image to the system clipboard, checking an explicit transient [`super::BoundedImageCache`]
+/// before falling back to the workspace default and active caches (never triggering a fetch into
+/// GPUI's unbounded global asset map).
+pub fn copy_image_to_clipboard_with_cache(
+    source: ImageSource,
+    original_url: Option<String>,
+    label: String,
+    cache: Option<&Entity<super::BoundedImageCache>>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let cached_render: Option<Arc<RenderImage>> = match &source {
         ImageSource::Render(render) => Some(render.clone()),
-        ImageSource::Resource(resource) => window
-            .get_asset::<ImgResourceLoader>(resource, cx)
-            .and_then(Result::ok),
+        ImageSource::Resource(resource) => cache
+            .and_then(|c| c.read(cx).peek(resource))
+            .and_then(Result::ok)
+            .or_else(|| super::cache::peek_any_image_cache(resource, cx)),
         _ => None,
     };
 
@@ -351,8 +366,8 @@ mod tests {
     };
 
     use super::{
-        clipboard_image_from_bytes, copy_image_to_clipboard, detect_image_format,
-        encode_bgra_to_png,
+        clipboard_image_from_bytes, copy_image_to_clipboard, copy_image_to_clipboard_with_cache,
+        detect_image_format, encode_bgra_to_png,
     };
 
     #[test]
@@ -611,5 +626,156 @@ mod tests {
         assert!(after_dl > before_dl);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[gpui_kit::gpui::test]
+    fn copy_image_to_clipboard_reads_from_bounded_image_cache_offline(cx: &mut TestAppContext) {
+        use std::future::Future;
+        use std::pin::Pin;
+
+        use ::gpui::http_client::http::HeaderValue;
+        use ::gpui::http_client::{AsyncBody, HttpClient, Request, Response, Url};
+        use ::gpui::{Context, Entity, IntoElement, Render, Resource, Window, div};
+
+        struct StaticPngHttp(Vec<u8>);
+        impl HttpClient for StaticPngHttp {
+            fn user_agent(&self) -> Option<&HeaderValue> {
+                None
+            }
+            fn proxy(&self) -> Option<&Url> {
+                None
+            }
+            fn send(
+                &self,
+                _request: Request<AsyncBody>,
+            ) -> Pin<Box<dyn Future<Output = anyhow::Result<Response<AsyncBody>>> + Send>>
+            {
+                let bytes = self.0.clone();
+                Box::pin(async move {
+                    Ok(Response::builder()
+                        .status(200)
+                        .body(AsyncBody::from(bytes))?)
+                })
+            }
+        }
+
+        struct CacheLoaderHost {
+            default_cache: Entity<super::super::BoundedImageCache>,
+            default_res: Resource,
+            transient_cache: Entity<super::super::BoundedImageCache>,
+            transient_res: Resource,
+        }
+        impl Render for CacheLoaderHost {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let _ = self
+                    .default_cache
+                    .update(cx, |c, cx| c.load(&self.default_res, window, cx));
+                let _ = self
+                    .transient_cache
+                    .update(cx, |c, cx| c.load(&self.transient_res, window, cx));
+                div()
+            }
+        }
+
+        // 2x2 green-tinted pixel in BGRA8: B=10, G=200, R=40, A=255 -> RGBA [40, 200, 10, 255].
+        let pixels = [10u8, 200, 40, 255].repeat(4);
+        let png = encode_bgra_to_png(2, 2, &pixels).expect("encode 2x2 png");
+
+        let (default_cache, transient_cache) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+            super::super::disable_downloads(cx);
+            cx.set_http_client(Arc::new(StaticPngHttp(png.clone())));
+            let default_cache = super::super::BoundedImageCache::new(
+                super::super::DEFAULT_MEDIA_IMAGE_CACHE_BYTES,
+                cx,
+            );
+            super::super::set_default_image_cache(default_cache.clone(), cx);
+            let transient_cache =
+                super::super::BoundedImageCache::new(super::super::TRANSIENT_IMAGE_CACHE_BYTES, cx);
+            (default_cache, transient_cache)
+        });
+
+        let default_res = Resource::Uri("https://example.invalid/default-cached.png".into());
+        let transient_res = Resource::Uri("https://example.invalid/transient-cached.png".into());
+        let dc = default_cache.clone();
+        let dr = default_res.clone();
+        let tc = transient_cache.clone();
+        let tr = transient_res.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let loader = cx.new(|_| CacheLoaderHost {
+                default_cache: dc,
+                default_res: dr,
+                transient_cache: tc,
+                transient_res: tr,
+            });
+            Root::new(loader, window, cx)
+        });
+
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+
+        // Switch to OfflineHttp so any accidental network fetch would fail.
+        vcx.update(|window, cx| {
+            cx.set_http_client(Arc::new(super::super::OfflineHttp));
+            assert!(
+                matches!(default_cache.read(cx).peek(&default_res), Some(Ok(_))),
+                "default_image_cache must hold decoded RenderImage"
+            );
+            copy_image_to_clipboard(
+                ImageSource::Resource(default_res.clone()),
+                None,
+                "cached-offline.png".to_owned(),
+                window,
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+
+        let copied = vcx
+            .read_from_clipboard()
+            .and_then(|item| {
+                item.entries().iter().find_map(|entry| match entry {
+                    ClipboardEntry::Image(img) => Some(img.clone()),
+                    _ => None,
+                })
+            })
+            .expect("offline copy from default BoundedImageCache must write PNG to clipboard");
+        assert_eq!(copied.format, ImageFormat::Png);
+        let decoded = image::load_from_memory_with_format(&copied.bytes, image::ImageFormat::Png)
+            .expect("decode clipboard PNG")
+            .to_rgba8();
+        assert_eq!(decoded.dimensions(), (2, 2));
+        assert_eq!(decoded.get_pixel(0, 0).0, [40, 200, 10, 255]);
+
+        // Also verify explicit transient cache lookup via `copy_image_to_clipboard_with_cache`.
+        vcx.update(|window, cx| {
+            assert!(matches!(
+                transient_cache.read(cx).peek(&transient_res),
+                Some(Ok(_))
+            ));
+            copy_image_to_clipboard_with_cache(
+                ImageSource::Resource(transient_res.clone()),
+                None,
+                "viewer-cached.png".to_owned(),
+                Some(&transient_cache),
+                window,
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+
+        let copied2 = vcx
+            .read_from_clipboard()
+            .and_then(|item| {
+                item.entries().iter().find_map(|entry| match entry {
+                    ClipboardEntry::Image(img) => Some(img.clone()),
+                    _ => None,
+                })
+            })
+            .expect("offline copy with explicit BoundedImageCache must write PNG to clipboard");
+        assert_eq!(copied2.format, ImageFormat::Png);
     }
 }

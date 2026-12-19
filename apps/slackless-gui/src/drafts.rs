@@ -8,7 +8,7 @@
 //! fixture mode; "Send now" delivers one immediately and "Cancel" drops it.
 //!
 //! `DraftsView::new(&mut App) -> Entity<DraftsView>`
-//! emits `DraftsEvent::Open { workspace, channel }` / `DraftsEvent::SendNow(Entry)` /
+//! emits `DraftsEvent::Open { workspace, channel, thread_ts }` / `DraftsEvent::SendNow(Entry)` /
 //! `DraftsEvent::Close`
 
 use gpui_kit::assets::IconName;
@@ -99,6 +99,9 @@ pub fn when_label(at: u64, now: u64) -> String {
 /// Pure local-timezone label formatter with an explicit UTC offset in seconds.
 pub fn when_label_with_offset(at: u64, now: u64, offset_secs: i64) -> String {
     const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
     let local_at = i64::try_from(at)
         .unwrap_or(i64::MAX)
         .saturating_add(offset_secs);
@@ -109,13 +112,24 @@ pub fn when_label_with_offset(at: u64, now: u64, offset_secs: i64) -> String {
     let today = local_now.div_euclid(DAY as i64);
     let secs_in_day = local_at.rem_euclid(DAY as i64) as u64;
     let clock = format!("{:02}:{:02}", secs_in_day / HOUR, (secs_in_day % HOUR) / 60);
-    let date = match day.saturating_sub(today) {
+    let delta = day.saturating_sub(today);
+    let date = match delta {
         0 => "Today".to_owned(),
         1 => "Tomorrow".to_owned(),
         -1 => "Yesterday".to_owned(),
-        _ => {
+        d if d.unsigned_abs() <= 6 => {
             let (year, month, dom) = time::civil_from_days(day);
             WEEKDAYS[time::weekday_sunday0(year, month, dom) as usize].to_owned()
+        }
+        _ => {
+            let (year, month, dom) = time::civil_from_days(day);
+            let mon = MONTHS[(month.saturating_sub(1) as usize).min(11)];
+            let (now_year, _, _) = time::civil_from_days(today);
+            if year != now_year {
+                format!("{mon} {dom}, {year}")
+            } else {
+                format!("{mon} {dom}")
+            }
         }
     };
     format!("{date} {clock}")
@@ -149,6 +163,7 @@ pub enum DraftsEvent {
     Open {
         workspace: usize,
         channel: ChannelId,
+        thread_ts: Option<slackless_core::types::Ts>,
     },
     /// Deliver a scheduled message now (already removed from the schedule).
     SendNow(Entry),
@@ -168,6 +183,10 @@ pub struct DraftsView {
     drafts: Vec<Entry>,
     scheduled: Vec<Entry>,
     sent: Vec<Entry>,
+    /// Optimistic scheduled entries (`id: None`) canceled or sent-now before Slack's
+    /// `Event::MessageScheduled` returned their `scheduled_message_id`. When confirmation arrives,
+    /// we immediately emit `DraftsEvent::CancelScheduled` with the confirmed id so Slack deletes it.
+    canceled_optimistic: Vec<(usize, ChannelId, u64)>,
 }
 
 impl EventEmitter<DraftsEvent> for DraftsView {}
@@ -180,6 +199,7 @@ impl DraftsView {
             drafts: Vec::new(),
             scheduled: Vec::new(),
             sent: Vec::new(),
+            canceled_optimistic: Vec::new(),
         })
     }
 
@@ -256,6 +276,19 @@ impl DraftsView {
         cx.notify();
     }
 
+    /// Put a scheduled entry back after a canceled send guard, clearing one matching pending
+    /// optimistic-cancel marker recorded when "Send now" removed it.
+    pub fn restore_scheduled(&mut self, entry: Entry, cx: &mut Context<Self>) {
+        if entry.id.is_none()
+            && let Some(pos) = self.canceled_optimistic.iter().position(|(ws, ch, at)| {
+                *ws == entry.workspace && *ch == entry.channel && *at == entry.at
+            })
+        {
+            self.canceled_optimistic.remove(pos);
+        }
+        self.schedule(entry, cx);
+    }
+
     /// Pending scheduled top-level messages for one conversation, paired with their index in
     /// `scheduled` (earliest first), excluding scheduled thread replies so they never appear in
     /// the main channel banner above the composer.
@@ -276,6 +309,8 @@ impl DraftsView {
 
     /// Attach Slack's authoritative `scheduled_message_id` to an optimistic local scheduled entry
     /// once `Event::MessageScheduled` confirms it, so immediate Cancel / Send now reaches Slack.
+    /// If the user already canceled or sent-now that optimistic entry before confirmation arrived,
+    /// immediately emit `DraftsEvent::CancelScheduled` with the confirmed id so Slack deletes it.
     pub fn confirm_scheduled(
         &mut self,
         workspace: usize,
@@ -288,6 +323,24 @@ impl DraftsView {
             e.workspace == workspace && e.channel == *channel && e.id.is_none() && e.at == post_at
         }) {
             entry.id = Some(id);
+            cx.notify();
+            return;
+        }
+        if let Some(pos) = self
+            .canceled_optimistic
+            .iter()
+            .position(|(ws, ch, at)| *ws == workspace && ch == channel && *at == post_at)
+        {
+            self.canceled_optimistic.remove(pos);
+            cx.emit(DraftsEvent::CancelScheduled(Entry {
+                id: Some(id),
+                workspace,
+                channel: channel.clone(),
+                thread_ts: None,
+                label: String::new(),
+                text: String::new(),
+                at: post_at,
+            }));
             cx.notify();
         }
     }
@@ -310,6 +363,8 @@ impl DraftsView {
         let before = self.scheduled.len();
         self.scheduled
             .retain(|e| !(e.workspace == workspace && e.id.is_none()));
+        self.canceled_optimistic
+            .retain(|(ws, _, _)| *ws != workspace);
         if self.scheduled.len() != before {
             cx.notify();
         }
@@ -438,6 +493,13 @@ impl DraftsView {
                 })?
             })?;
         let entry = self.scheduled.remove(pos);
+        if entry.id.is_none() {
+            if self.canceled_optimistic.len() >= 64 {
+                self.canceled_optimistic.remove(0);
+            }
+            self.canceled_optimistic
+                .push((entry.workspace, entry.channel.clone(), entry.at));
+        }
         cx.notify();
         Some(entry)
     }
@@ -499,12 +561,13 @@ impl DraftsView {
 impl Render for DraftsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (border, muted, foreground, link, hover) = (
+        let (border, muted, foreground, link, hover, secondary) = (
             theme.border,
             theme.muted_foreground,
             theme.foreground,
             theme.link,
             theme.accent,
+            theme.secondary.opacity(0.65),
         );
         let now = now_secs();
         let offset_secs = crate::messages::local_offset_now();
@@ -574,7 +637,12 @@ impl Render for DraftsView {
                     }
                     _ => when_label_with_offset(entry.at, now, offset_secs),
                 };
-                let (workspace, channel) = (entry.workspace, entry.channel.clone());
+                let (workspace, channel, thread_ts) = (
+                    entry.workspace,
+                    entry.channel.clone(),
+                    entry.thread_ts.clone(),
+                );
+                let is_thread = thread_ts.as_ref().is_some_and(|t| !t.as_str().is_empty());
                 let actions = match tab {
                     DraftsTab::Drafts => {
                         let del_ch = channel.clone();
@@ -639,12 +707,28 @@ impl Render for DraftsView {
                             .gap_0p5()
                             .child(
                                 h_flex()
+                                    .items_center()
                                     .gap_2()
                                     .child(
                                         div()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .child(entry.label.clone()),
                                     )
+                                    .when(is_thread, |row| {
+                                        row.child(
+                                            div()
+                                                .debug_selector(move || {
+                                                    format!("drafts-thread-badge-{ix}")
+                                                })
+                                                .px_1p5()
+                                                .py(px(1.))
+                                                .rounded(px(4.))
+                                                .bg(secondary)
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child("Thread"),
+                                        )
+                                    })
                                     .child(div().text_xs().text_color(muted).child(stamp)),
                             )
                             .child(
@@ -659,6 +743,7 @@ impl Render for DraftsView {
                         cx.emit(DraftsEvent::Open {
                             workspace,
                             channel: channel.clone(),
+                            thread_ts: thread_ts.clone(),
                         });
                     }))
             })
@@ -1126,5 +1211,166 @@ mod tests {
                     .any(|e| e.workspace == 1 && e.text == "ws1 channel sched")
             );
         });
+    }
+
+    #[test]
+    fn when_label_includes_month_and_day_for_dates_at_least_seven_days_away() {
+        // Day 20 = 1970-01-21 10:00 UTC.
+        let base = 20 * DAY + 10 * HOUR;
+        // Within 6 days: still weekday only.
+        assert_eq!(
+            when_label_with_offset(26 * DAY + 9 * HOUR, base, 0),
+            "Tue 09:00"
+        );
+        assert_eq!(
+            when_label_with_offset(14 * DAY + 9 * HOUR, base, 0),
+            "Thu 09:00"
+        );
+        // 14 days in the future (1970-02-04 09:00) -> includes month + day.
+        assert_eq!(
+            when_label_with_offset(34 * DAY + 9 * HOUR, base, 0),
+            "Feb 4 09:00"
+        );
+        // 14 days in the past (1970-01-07 09:00) -> includes month + day.
+        assert_eq!(
+            when_label_with_offset(6 * DAY + 9 * HOUR, base, 0),
+            "Jan 7 09:00"
+        );
+        // Cross-year date (1969-12-18 09:00 from 1970-01-01) -> includes month, day, and year.
+        let jan1_1970 = 10 * HOUR;
+        assert_eq!(
+            when_label_with_offset(365 * DAY + 9 * HOUR, jan1_1970, 0),
+            "Jan 1, 1971 09:00"
+        );
+    }
+
+    #[gpui::test]
+    fn canceling_or_sending_optimistic_scheduled_emits_cancel_on_late_confirmation(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let view = cx.update(DraftsView::new);
+        let c1 = ChannelId::from("C1");
+        let canceled_ids = std::rc::Rc::new(std::cell::RefCell::new(Vec::<Option<String>>::new()));
+        let canceled_sub = canceled_ids.clone();
+        cx.update(|cx| {
+            cx.subscribe(&view, move |_, event, _| {
+                if let DraftsEvent::CancelScheduled(entry) = event {
+                    canceled_sub.borrow_mut().push(entry.id.clone());
+                }
+            })
+            .detach();
+        });
+
+        let entry = Entry {
+            id: None,
+            workspace: 0,
+            channel: c1.clone(),
+            thread_ts: None,
+            label: "# general".into(),
+            text: "ship it".into(),
+            at: 9_000,
+        };
+        view.update(cx, |v, cx| {
+            v.schedule(entry.clone(), cx);
+            assert!(v.cancel_scheduled_entry(&entry, cx));
+            // Late Slack confirmation arrives after the local cancel: must emit CancelScheduled
+            // carrying the authoritative `Q_LATE` id so Slack deletes the server-side schedule.
+            v.confirm_scheduled(0, &c1, 9_000, "Q_LATE".to_owned(), cx);
+        });
+        assert_eq!(
+            *canceled_ids.borrow(),
+            vec![None, Some("Q_LATE".to_owned())]
+        );
+
+        // Restoring after a canceled send guard clears the optimistic-cancel marker so the
+        // confirmation attaches to the restored entry instead of deleting it.
+        let entry2 = Entry {
+            id: None,
+            workspace: 0,
+            channel: c1.clone(),
+            thread_ts: None,
+            label: "# general".into(),
+            text: "guarded".into(),
+            at: 10_000,
+        };
+        view.update(cx, |v, cx| {
+            v.schedule(entry2.clone(), cx);
+            assert!(v.send_scheduled_now(&entry2, cx));
+            v.restore_scheduled(entry2.clone(), cx);
+            v.confirm_scheduled(0, &c1, 10_000, "Q_RESTORED".to_owned(), cx);
+            assert_eq!(v.scheduled.len(), 1);
+            assert_eq!(v.scheduled[0].id.as_deref(), Some("Q_RESTORED"));
+        });
+        assert_eq!(
+            *canceled_ids.borrow(),
+            vec![None, Some("Q_LATE".to_owned())],
+            "restored entry must not emit a late CancelScheduled"
+        );
+    }
+
+    #[gpui::test]
+    fn drafts_open_event_carries_thread_ts_and_renders_thread_badge(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = mounted.clone();
+        let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(
+            usize,
+            ChannelId,
+            Option<slackless_core::types::Ts>,
+        )>::new()));
+        let opened_sub = opened.clone();
+        let (_root, cx) = cx.add_window_view(|window, cx| {
+            let view = DraftsView::new(cx);
+            cx.subscribe(&view, move |_, _, event, _| {
+                if let DraftsEvent::Open {
+                    workspace,
+                    channel,
+                    thread_ts,
+                } = event
+                {
+                    opened_sub
+                        .borrow_mut()
+                        .push((*workspace, channel.clone(), thread_ts.clone()));
+                }
+            })
+            .detach();
+            *slot.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let view = mounted.borrow_mut().take().expect("DraftsView mounted");
+        let ch = ChannelId::from("C0ENG");
+        let root_ts = slackless_core::types::Ts::from("1760000100.000100");
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.record_sent(
+                    Entry {
+                        id: None,
+                        workspace: 0,
+                        channel: ch.clone(),
+                        thread_ts: Some(root_ts.clone()),
+                        label: "# engineering".into(),
+                        text: "replied in thread".into(),
+                        at: now_secs(),
+                    },
+                    cx,
+                );
+                v.show(DraftsTab::Sent, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        assert!(
+            cx.debug_bounds("drafts-thread-badge-0").is_some(),
+            "thread entry in DraftsView must render the Thread badge"
+        );
+        let row_pt = cx
+            .debug_bounds("drafts-row-0")
+            .expect("sent thread row")
+            .center();
+        cx.simulate_click(row_pt, gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(*opened.borrow(), vec![(0, ch, Some(root_ts))]);
     }
 }

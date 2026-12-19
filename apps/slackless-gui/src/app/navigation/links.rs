@@ -214,12 +214,14 @@ impl App {
                             .extra
                             .iter()
                             .find(|(k, _)| k.eq_ignore_ascii_case("thread_ts"))
-                            .map(|(_, v)| Ts::new(v.clone()));
+                            .and_then(|(_, v)| normalize_slack_ts(v))
+                            .map(Ts::new);
                         let extra_msg = slack
                             .extra
                             .iter()
                             .find(|(k, _)| k.eq_ignore_ascii_case("message"))
-                            .map(|(_, v)| Ts::new(v.clone()));
+                            .and_then(|(_, v)| normalize_slack_ts(v))
+                            .map(Ts::new);
                         return self.open_slack_channel_link(
                             &target,
                             extra_thread,
@@ -228,7 +230,16 @@ impl App {
                             cx,
                         );
                     }
-                    team_id.is_some()
+                    if team_id.is_some() {
+                        return true;
+                    }
+                    notify(
+                        "Slack link could not be opened",
+                        "This Slack link did not specify a workspace or conversation.",
+                        window,
+                        cx,
+                    );
+                    true
                 }
             },
             DeepLink::WebClient(web) => {
@@ -268,7 +279,13 @@ impl App {
                     return true;
                 }
                 if self.fixtures.conversation(&ch).is_none() {
-                    return false;
+                    notify(
+                        "Conversation not found",
+                        format!("{channel_id} isn't a conversation in this workspace."),
+                        window,
+                        cx,
+                    );
+                    return true;
                 }
                 self.select(ch.clone(), cx);
                 self.ask_to_join_huddle(ch, window, cx);
@@ -276,11 +293,18 @@ impl App {
             }
             DeepLink::AppHome {
                 team_id,
+                workspace_domain,
                 app_id,
                 tab,
                 ..
             } => {
-                if !self.resolve_deep_link_workspace(team_id.as_deref(), None, None, window, cx) {
+                if !self.resolve_deep_link_workspace(
+                    team_id.as_deref(),
+                    workspace_domain.as_deref(),
+                    None,
+                    window,
+                    cx,
+                ) {
                     return true;
                 }
                 let target_tab = if tab.as_deref() == Some("messages") {
@@ -618,21 +642,90 @@ fn launch_external_url(url: &str, browser_choice: usize, cx: &mut gpui::App) {
     crate::zoom::open_trusted_url(url, cx);
 }
 
+/// Normalize a Slack message or thread timestamp from dotted (`1700000001.234567`),
+/// permalink (`p1700000001234567` / `P1700000001234567`), or bare numeric (`1700000001234567`)
+/// form. Returns `None` for empty or malformed values.
+fn normalize_slack_ts(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 40 {
+        return None;
+    }
+    if let Some(digits) = s.strip_prefix(['p', 'P']) {
+        if digits.len() > 6 && digits.bytes().all(|b| b.is_ascii_digit()) {
+            let split = digits.len() - 6;
+            return Some(format!("{}.{}", &digits[..split], &digits[split..]));
+        }
+        return None;
+    }
+    if let Some((secs, frac)) = s.split_once('.') {
+        if !secs.is_empty()
+            && !frac.is_empty()
+            && secs.bytes().all(|b| b.is_ascii_digit())
+            && frac.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Some(format!("{secs}.{frac}"));
+        }
+        return None;
+    }
+    if s.len() > 6 && s.bytes().all(|b| b.is_ascii_digit()) {
+        let split = s.len() - 6;
+        return Some(format!("{}.{}", &s[..split], &s[split..]));
+    }
+    None
+}
+
 /// Whether `url` is a Slack Workflow Builder link trigger (`https://slack.com/shortcuts/Ft...`,
 /// `F-COLLAB-319`, `F-COLLAB-376`).
 pub(in crate::app) fn is_workflow_trigger_url(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("https://") else {
+    let trimmed = url.trim();
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
         return false;
     };
-    let Some((host, path)) = rest.split_once('/') else {
+    if !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let Some((authority, path_and_more)) = rest.split_once('/') else {
         return false;
     };
-    (host == "slack.com" || host.ends_with(".slack.com")) && path.starts_with("shortcuts/Ft")
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('\\')
+        || authority.contains('?')
+        || authority.contains('#')
+        || authority
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return false;
+    }
+    let host = match authority.split_once(':') {
+        Some((h, "443")) => h,
+        Some(_) => return false,
+        None => authority,
+    };
+    if host.starts_with('.') || !slackless_core::types::net::is_trusted_slack_host(host) {
+        return false;
+    }
+    let path = path_and_more.split(['?', '#']).next().unwrap_or("");
+    let mut segs = path.split('/');
+    let Some(first) = segs.next() else {
+        return false;
+    };
+    let Some(id) = segs.next() else {
+        return false;
+    };
+    first == "shortcuts"
+        && id.strip_prefix("Ft").is_some_and(|rest_id| {
+            !rest_id.is_empty()
+                && rest_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::is_workflow_trigger_url;
+    use super::{is_workflow_trigger_url, normalize_slack_ts};
 
     #[test]
     fn is_workflow_trigger_url_matches_slack_shortcuts_ft_only() {
@@ -642,13 +735,45 @@ mod tests {
         assert!(is_workflow_trigger_url(
             "https://acme.slack.com/shortcuts/Ft999/run"
         ));
+        assert!(is_workflow_trigger_url(
+            "https://SLACK.COM/shortcuts/Ft0123ABC"
+        ));
+        assert!(is_workflow_trigger_url(
+            "HTTPS://ACME.SLACK.COM/shortcuts/Ft0123ABC?source=link#go"
+        ));
+        assert!(is_workflow_trigger_url(
+            "https://slack.com:443/shortcuts/Ft0123ABC"
+        ));
 
-        // Reject insecure scheme, lookalike host, wrong path prefix, or non-Ft ID.
+        // Reject insecure scheme, lookalike/credentialed/malformed hosts, wrong path, or empty Ft ID.
         assert!(!is_workflow_trigger_url(
             "http://slack.com/shortcuts/Ft0123ABC"
         ));
         assert!(!is_workflow_trigger_url(
             "https://evilslack.com/shortcuts/Ft0123ABC"
+        ));
+        assert!(!is_workflow_trigger_url(
+            "https://user@acme.slack.com/shortcuts/Ft0123ABC"
+        ));
+        assert!(!is_workflow_trigger_url(
+            "https://user:pass@slack.com/shortcuts/Ft0123ABC"
+        ));
+        assert!(!is_workflow_trigger_url(
+            "https://.slack.com/shortcuts/Ft0123ABC"
+        ));
+        assert!(!is_workflow_trigger_url(
+            "https://a..slack.com/shortcuts/Ft0123ABC"
+        ));
+        assert!(!is_workflow_trigger_url(
+            "https://slack.com:8443/shortcuts/Ft0123ABC"
+        ));
+        assert!(!is_workflow_trigger_url("https://slack.com/shortcuts/Ft"));
+        assert!(!is_workflow_trigger_url("https://slack.com/shortcuts/Ft/"));
+        assert!(!is_workflow_trigger_url(
+            "https://slack.com/shortcuts/Ft?x=1"
+        ));
+        assert!(!is_workflow_trigger_url(
+            "https://slack.com/shortcuts/Ft#frag"
         ));
         assert!(!is_workflow_trigger_url(
             "https://slack.com/shortcuts/Ab0123"
@@ -657,5 +782,127 @@ mod tests {
             "https://acme.slack.com/archives/C0ENG/p1234567890123456"
         ));
         assert!(!is_workflow_trigger_url("https://slack.com"));
+    }
+
+    #[test]
+    fn normalize_slack_ts_handles_dotted_permalink_and_rejects_empty_or_bad() {
+        assert_eq!(
+            normalize_slack_ts("1700000001.234567").as_deref(),
+            Some("1700000001.234567")
+        );
+        assert_eq!(
+            normalize_slack_ts("p1700000001234567").as_deref(),
+            Some("1700000001.234567")
+        );
+        assert_eq!(
+            normalize_slack_ts("P1700000001234567").as_deref(),
+            Some("1700000001.234567")
+        );
+        assert_eq!(
+            normalize_slack_ts("1700000001234567").as_deref(),
+            Some("1700000001.234567")
+        );
+        assert_eq!(normalize_slack_ts(""), None);
+        assert_eq!(normalize_slack_ts("   "), None);
+        assert_eq!(normalize_slack_ts("p123456"), None);
+        assert_eq!(normalize_slack_ts("1700.abc"), None);
+        assert_eq!(normalize_slack_ts("not-a-ts"), None);
+    }
+
+    #[gpui::test]
+    fn deep_link_handles_unknown_huddle_bare_open_app_redirect_domain_and_open_ts(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::{App, ChannelId, CoreBridge, LinkTarget, fixtures};
+        use gpui_kit::base::Root;
+        use gpui_kit::component::WindowExt as _;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::sync::Arc;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let app = App::new(
+                Arc::new(fixtures::load()),
+                CoreBridge::offline(),
+                window,
+                cx,
+            );
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted App");
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                // Bug 17: unknown-channel huddle and bare slack://open show a toast and return true.
+                let before_huddle = window.notifications(cx).len();
+                assert!(
+                    app.handle_deep_link("slack://huddle?id=C_UNKNOWN", window, cx),
+                    "unknown-channel huddle must be handled in-app instead of leaking slack:// externally"
+                );
+                assert!(
+                    window.notifications(cx).len() > before_huddle,
+                    "unknown-channel huddle must surface a toast notification"
+                );
+
+                let before_open = window.notifications(cx).len();
+                assert!(
+                    app.handle_deep_link("slack://open", window, cx),
+                    "bare slack://open must be handled in-app instead of leaking slack:// externally"
+                );
+                assert!(
+                    window.notifications(cx).len() > before_open,
+                    "bare slack://open must surface a toast notification"
+                );
+
+                // Bug 16: app_redirect?app=... preserves workspace_domain; unknown domain surfaces toast & returns true.
+                let before_app = window.notifications(cx).len();
+                assert!(
+                    app.handle_deep_link(
+                        "https://unknown-ws.slack.com/app_redirect?app=A123",
+                        window,
+                        cx,
+                    ),
+                    "app_redirect with unrecognized workspace_domain must be handled in-app"
+                );
+                assert!(
+                    window.notifications(cx).len() > before_app,
+                    "app_redirect with unrecognized workspace_domain must notify workspace not signed in"
+                );
+
+                // Bug 15: slack://open normalizes p<digits> message ts and ignores empty thread_ts=.
+                assert!(app.handle_deep_link(
+                    "slack://open?id=C0ENG&message=p1700000001234567&thread_ts=",
+                    window,
+                    cx,
+                ));
+                assert_eq!(app.channel, ChannelId::from("C0ENG"));
+                assert!(
+                    app.thread.read(cx).open_thread().is_none(),
+                    "empty thread_ts= on slack://open must not open a bogus empty thread"
+                );
+
+                // Channel-only archive link opens channel without needing a message ts.
+                let prev = app.channel.clone();
+                let other = app
+                    .fixtures
+                    .channels
+                    .iter()
+                    .find(|c| c.id != prev)
+                    .map(|c| c.id.clone())
+                    .expect("sample has at least two channels");
+                let url = format!("https://acme.slack.com/archives/{}", other.as_str());
+                app.open_link(LinkTarget::Url(url.into()), window, cx);
+                assert_eq!(app.channel, other);
+            });
+        });
     }
 }

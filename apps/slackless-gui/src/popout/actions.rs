@@ -4,7 +4,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use gpui_kit::component::input::TextareaState;
+use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::gpui::{
     App, AppContext as _, ClipboardItem, Context, Focusable as _, Pixels, Point, Window,
 };
@@ -94,6 +94,25 @@ impl PopoutWindow {
             picker.open_tab(tab, show_gifs, window, cx);
         });
         self.picker = Some((target, position));
+        cx.notify();
+    }
+
+    pub(super) fn close_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.picker.take().is_none() {
+            return false;
+        }
+        if let Some(emoji_picker) = &self.emoji_picker {
+            emoji_picker.update(cx, |picker, cx| picker.release_gifs(window, cx));
+        }
+        self.focus.focus(window, cx);
+        cx.notify();
+        true
+    }
+
+    pub(super) fn toggle_deleted(&mut self, ts: &Ts, cx: &mut Context<Self>) {
+        if !self.toggled_deleted.remove(ts) {
+            self.toggled_deleted.insert(ts.clone());
+        }
         cx.notify();
     }
 
@@ -362,6 +381,7 @@ impl PopoutWindow {
         let is_editable_own = |m: &Message| {
             m.user.as_ref() == Some(&self.fixtures.self_user)
                 && !m.is_ephemeral
+                && !crate::messages::is_deleted_ghost(m)
                 && m.subtype != Some(MessageSubtype::HuddleThread)
         };
         let target = match &self.kind {
@@ -409,20 +429,35 @@ impl PopoutWindow {
             .map(|doc| doc.to_mrkdwn())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| message.text.clone());
+        let enter_sends = crate::preferences::enter_sends_pref(cx);
         let input = cx.new(|cx| {
             let mut state = TextareaState::new(window, cx)
                 .placeholder("Edit message…")
-                .auto_grow(1, 6);
+                .auto_grow(1, 6)
+                .submit_on_enter(enter_sends);
             state.set_value(initial, window, cx);
             state
         });
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            |this: &mut Self, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { secondary, shift } = event {
+                    let enter_sends = crate::preferences::enter_sends_pref(cx);
+                    if *secondary || (enter_sends && !*shift) {
+                        this.save_edit(cx);
+                        this.focus.focus(window, cx);
+                    }
+                }
+            },
+        );
         input.read(cx).focus_handle(cx).focus(window, cx);
-        self.editing = Some((channel, message.ts.clone(), input));
+        self.editing = Some((channel, message.ts.clone(), input, sub));
         cx.notify();
     }
 
     pub(super) fn save_edit(&mut self, cx: &mut Context<Self>) {
-        let Some((channel, ts, input)) = self.editing.take() else {
+        let Some((channel, ts, input, _sub)) = self.editing.take() else {
             return;
         };
         let text = input.read(cx).value().trim().to_owned();
@@ -502,11 +537,9 @@ impl PopoutWindow {
         let huddle_msgs: Vec<Message>;
         let slice: &[Message] = if matches!(self.kind, PopoutKind::Huddle { .. }) {
             huddle_msgs = self
-                .huddle_thread_store_msgs
-                .iter()
-                .chain(&self.huddle_thread_local)
-                .cloned()
-                .collect();
+                .huddle_state_entity()
+                .map(|st| self.huddle_thread_messages(st.read(cx).session()))
+                .unwrap_or_default();
             &huddle_msgs
         } else {
             &self.messages
@@ -1064,6 +1097,12 @@ impl PopoutWindow {
             | PopoutKind::Files { .. }
             | PopoutKind::Huddle { .. } => return,
         };
+        let broadcast = broadcast
+            || (thread_ts.is_some()
+                && self
+                    .composer
+                    .as_ref()
+                    .is_some_and(|c| c.update(cx, |composer, cx| composer.take_also_send(cx))));
         let mut local =
             self.fixtures
                 .local_message(&channel, content.text.clone(), thread_ts.clone());

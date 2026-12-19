@@ -49,15 +49,15 @@ impl PopoutWindow {
             root.child(
                 div()
                     .id("popout-picker-backdrop")
+                    .debug_selector(|| "popout-picker-backdrop".to_owned())
                     .occlude()
                     .on_scroll(|_, _, cx| cx.stop_propagation())
                     .absolute()
                     .inset_0()
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.picker = None;
-                            cx.notify();
+                        cx.listener(|this, _, window, cx| {
+                            this.close_picker(window, cx);
                         }),
                     ),
             )
@@ -168,11 +168,19 @@ impl PopoutWindow {
             theme.warning.opacity(0.08),
         );
         let view = cx.entity();
+        let prefs = crate::preferences::display_prefs(cx);
         let mut rows: Vec<gpui_kit::gpui::AnyElement> = Vec::with_capacity(self.messages.len());
         let mut prev_msg: Option<&Message> = None;
-        let editing = self.editing.clone();
+        let editing = self
+            .editing
+            .as_ref()
+            .map(|(_, ts, input, _)| (ts.clone(), input.clone()));
         for (ix, msg) in self.messages.iter().enumerate() {
-            if let Some((_, edit_ts, edit_input)) = &editing
+            let deleted_ghost = crate::messages::is_deleted_ghost(msg);
+            if deleted_ghost && !prefs.show_deleted_messages && msg.reply_count.unwrap_or(0) == 0 {
+                continue;
+            }
+            if let Some((edit_ts, edit_input)) = &editing
                 && *edit_ts == msg.ts
             {
                 let edit_row = v_flex()
@@ -213,6 +221,40 @@ impl PopoutWindow {
                             ),
                     );
                 rows.push(edit_row.into_any_element());
+                prev_msg = None;
+                continue;
+            }
+            let deleted_expanded = !deleted_ghost
+                || (prefs.show_deleted_messages ^ self.toggled_deleted.contains(&msg.ts));
+            let deleted_toggle = deleted_ghost.then(|| {
+                let popout = view.downgrade();
+                let toggle_ts = msg.ts.clone();
+                Rc::new(move |_: &mut Window, cx: &mut App| {
+                    let _ = popout.update(cx, |win, cx| win.toggle_deleted(&toggle_ts, cx));
+                })
+            });
+            if let Some(on_toggle) = deleted_toggle.clone().filter(|_| !deleted_expanded) {
+                let ts = msg.ts.clone();
+                let author = crate::messages::author_name_with(
+                    msg,
+                    &self.fixtures,
+                    prefs.display_names_only,
+                );
+                let stamp = crate::messages::format_clock_with(&msg.ts, prefs.clock_24h);
+                let gutter = if prefs.compact { 28. } else { 36. };
+                let collapsed = crate::messages::deleted_row(
+                    crate::messages::DeletedRow {
+                        key: format!("popout-deleted-collapsed-{}", msg.ts.as_str()),
+                        author,
+                        stamp,
+                        gutter,
+                        on_toggle,
+                    },
+                    cx,
+                )
+                .px_4()
+                .debug_selector(move || format!("popout-deleted-collapsed-{}", ts.as_str()));
+                rows.push(collapsed.into_any_element());
                 prev_msg = None;
                 continue;
             }
@@ -258,6 +300,33 @@ impl PopoutWindow {
                     grouped,
                     cx,
                 )
+            };
+            let row_body = match deleted_toggle {
+                Some(on_toggle) => {
+                    let text_inset = if prefs.compact { 36. } else { 48. };
+                    let muted = cx.theme().muted_foreground;
+                    let ts = msg.ts.clone();
+                    v_flex()
+                        .min_w_0()
+                        .debug_selector(move || format!("popout-deleted-{}", ts.as_str()))
+                        .child(div().opacity(0.65).child(row_body))
+                        .child(
+                            h_flex()
+                                .pl(px(text_inset))
+                                .pt_0p5()
+                                .items_center()
+                                .gap_1p5()
+                                .text_xs()
+                                .child(div().italic().text_color(muted).child("deleted"))
+                                .child(div().text_color(muted).child("\u{b7}"))
+                                .child(crate::messages::deleted_hide(
+                                    format!("popout-deleted-hide-{}", msg.ts.as_str()),
+                                    on_toggle,
+                                    cx,
+                                )),
+                        )
+                }
+                None => row_body,
             };
             let reply_bar_el = if is_conversation {
                 let jump = on_jump.clone();

@@ -28,7 +28,7 @@
 //! rows use `sidebar_accent`, hover rows the theme's neutral hover wash (`accent`). The only
 //! derived colors are opacity steps of `sidebar_foreground` for idle rows and icons.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -135,6 +135,13 @@ pub struct Sidebar {
     /// The Home list's conversation rows as last laid out, top to bottom, each with whether
     /// it is unread: what Opt+Up/Down and Opt+Shift+Up/Down step through ([`Self::step`]).
     pub(super) rows: RefCell<Vec<(ChannelId, bool)>>,
+    /// The first actually rendered conversation ID of each non-empty visible Home section,
+    /// in exact top-to-bottom visual order: what [`Self::step_section`] steps across.
+    pub(super) section_heads: RefCell<Vec<ChannelId>>,
+    /// Monotonic revision bumped whenever state driving the rail's unread dots changes,
+    /// paired with a cached `(rev, home_dot, dm_dot)` tuple so `tab_rail(&self)` stays O(1).
+    pub(super) unread_rev: u64,
+    pub(super) rail_dots_cache: Cell<Option<(u64, bool, bool)>>,
     /// The open "More conversations" popover.
     pub(in crate::sidebar) section_search: Option<SectionSearch>,
     /// Whether the press on a "More conversations" button found its popover open: the press
@@ -279,6 +286,9 @@ impl Sidebar {
                 pending_star: HashMap::new(),
                 notify_override: HashMap::new(),
                 rows: RefCell::default(),
+                section_heads: RefCell::default(),
+                unread_rev: 0,
+                rail_dots_cache: Cell::new(None),
                 section_search: None,
                 search_was_open: false,
                 section_form_mode: SectionFormMode::Create,
@@ -327,7 +337,12 @@ impl Sidebar {
         // The snapshot read the store after every fresher read kept here.
         self.fresh_latest.clear();
         self.fixtures = fixtures;
+        self.bump_unread_rev();
         cx.notify();
+    }
+
+    pub(super) fn bump_unread_rev(&mut self) {
+        self.unread_rev = self.unread_rev.wrapping_add(1);
     }
 
     /// Update the configured VIP list driving the top-level VIPs sidebar section (`F-SHELL-058`).
@@ -370,6 +385,9 @@ impl Sidebar {
     /// Mark `channel` selected without emitting (the root opened it from elsewhere).
     pub fn set_selected(&mut self, channel: ChannelId, cx: &mut Context<Self>) {
         if self.selected != channel || self.active_home_page.is_some() {
+            if self.selected != channel {
+                self.bump_unread_rev();
+            }
             self.selected = channel;
             self.active_home_page = None;
             cx.notify();
@@ -460,6 +478,7 @@ impl Sidebar {
     /// Show `channel` as read (the root just marked it read in Slack).
     pub fn mark_read(&mut self, channel: ChannelId, cx: &mut Context<Self>) {
         if self.read.insert(channel) {
+            self.bump_unread_rev();
             cx.notify();
         }
     }
@@ -467,6 +486,7 @@ impl Sidebar {
     /// Allow `channel` to display as unread again (e.g. a new message arrived or it was marked unread).
     pub fn mark_unread(&mut self, channel: &ChannelId, cx: &mut Context<Self>) {
         if self.read.remove(channel) {
+            self.bump_unread_rev();
             cx.notify();
         }
     }
@@ -482,6 +502,7 @@ impl Sidebar {
             || self.self_state.status != state.status;
         self.self_state = state;
         if changed {
+            self.bump_unread_rev();
             cx.notify();
         }
     }
@@ -506,6 +527,7 @@ impl Sidebar {
     pub fn set_nav_prefs(&mut self, prefs: NavPrefs, cx: &mut Context<Self>) {
         if self.nav_prefs != prefs {
             self.nav_prefs = prefs;
+            self.bump_unread_rev();
             cx.notify();
         }
     }
@@ -583,12 +605,16 @@ impl Sidebar {
     pub fn add_channel(&mut self, conversation: Conversation, cx: &mut Context<Self>) {
         if !self.joined.iter().any(|c| c.id == conversation.id) {
             self.joined.push(conversation);
+            self.bump_unread_rev();
             cx.notify();
         }
     }
 
     pub(crate) fn select_row(&mut self, id: ChannelId, cx: &mut Context<Self>) {
         self.hover_prefetch = None;
+        if self.selected != id {
+            self.bump_unread_rev();
+        }
         self.selected = id.clone();
         cx.emit(SidebarEvent::SelectConversation(id));
         cx.notify();

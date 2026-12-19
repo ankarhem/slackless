@@ -2,6 +2,18 @@
 
 use super::super::*;
 
+/// Build the [`BlockKitState`] message-ts namespace for an App Home tab.
+/// Falls back to the DM channel ID when `view["id"]` is absent or empty so different apps
+/// without a view ID never collide on `"home-"`.
+fn app_home_kit_ts(view_id: &str, channel: &ChannelId) -> Ts {
+    let id = view_id.trim();
+    if id.is_empty() {
+        Ts::from(format!("home-{}", channel.as_str()))
+    } else {
+        Ts::from(format!("home-{id}"))
+    }
+}
+
 impl App {
     /// Open or toggle the active huddle's thread in the right-hand thread panel
     /// (`F-COLLAB-014`, `F-COLLAB-015`). Targets the huddle's own channel (even when browsing
@@ -167,7 +179,7 @@ impl App {
                         .child("This app's Home tab is currently empty.")
                         .into_any_element()
                 } else {
-                    let ts = Ts::from(format!("home-{view_id}"));
+                    let ts = app_home_kit_ts(&view_id, &channel);
                     crate::blockkit::prepare_raw_inputs(
                         &self.app_home_kit,
                         &ts,
@@ -586,5 +598,143 @@ impl App {
                         .children(rows),
                 ),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use gpui_kit::base::Root;
+
+    use super::*;
+
+    #[test]
+    fn app_home_kit_ts_uses_channel_fallback_when_view_id_empty() {
+        let ch1 = ChannelId::from("D_APP_1");
+        let ch2 = ChannelId::from("D_APP_2");
+        assert_eq!(app_home_kit_ts("V0123", &ch1), Ts::from("home-V0123"));
+        assert_eq!(app_home_kit_ts("", &ch1), Ts::from("home-D_APP_1"));
+        assert_eq!(app_home_kit_ts("   ", &ch2), Ts::from("home-D_APP_2"));
+        assert_ne!(
+            app_home_kit_ts("", &ch1),
+            app_home_kit_ts("", &ch2),
+            "apps with missing view['id'] in different DM channels must not collide on 'home-'"
+        );
+    }
+
+    #[::gpui::test]
+    fn app_home_kit_isolates_empty_view_ids_and_resets_on_workspace_switch(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+        let fx = fixtures::load();
+        let slot: Rc<RefCell<Option<Entity<App>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new(Arc::new(fx), CoreBridge::offline(), window, cx);
+            *slot_in.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = slot.borrow_mut().take().expect("App");
+
+        let d1 = ChannelId::from("D_APP_ONE");
+        let d2 = ChannelId::from("D_APP_TWO");
+        let blocks1 = vec![serde_json::json!({
+            "type": "input",
+            "block_id": "b1",
+            "label": { "type": "plain_text", "text": "Note" },
+            "element": {
+                "type": "plain_text_input",
+                "action_id": "a1",
+                "initial_value": "from-app-1"
+            }
+        })];
+        let blocks2 = vec![serde_json::json!({
+            "type": "input",
+            "block_id": "b1",
+            "label": { "type": "plain_text", "text": "Note" },
+            "element": {
+                "type": "plain_text_input",
+                "action_id": "a1",
+                "initial_value": "from-app-2"
+            }
+        })];
+
+        // 1. Two App Home views with missing view["id"] keep independent BlockKitState inputs.
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.ws.app_homes.insert(
+                    d1.clone(),
+                    Ok(slackless_core::api::AppHomeResponse {
+                        home_tab_enabled: true,
+                        messages_tab_enabled: true,
+                        home_view: Some(serde_json::json!({
+                            "app_id": "A1",
+                            "blocks": blocks1,
+                        })),
+                    }),
+                );
+                app.ws.app_homes.insert(
+                    d2.clone(),
+                    Ok(slackless_core::api::AppHomeResponse {
+                        home_tab_enabled: true,
+                        messages_tab_enabled: true,
+                        home_view: Some(serde_json::json!({
+                            "app_id": "A2",
+                            "blocks": blocks2,
+                        })),
+                    }),
+                );
+                app.channel = d1.clone();
+                let _ = app.app_home_view(window, cx);
+                app.channel = d2.clone();
+                let _ = app.app_home_view(window, cx);
+
+                let v1 = crate::blockkit::collect_modal_state_errors(
+                    &app_home_kit_ts("", &d1),
+                    &blocks1,
+                    &app.app_home_kit,
+                    cx,
+                )
+                .expect("app 1 state");
+                let v2 = crate::blockkit::collect_modal_state_errors(
+                    &app_home_kit_ts("", &d2),
+                    &blocks2,
+                    &app.app_home_kit,
+                    cx,
+                )
+                .expect("app 2 state");
+                assert_eq!(v1["b1"]["a1"]["value"], "from-app-1");
+                assert_eq!(v2["b1"]["a1"]["value"], "from-app-2");
+
+                // 2. Workspace switch resets shared app_home_kit completely.
+                app.app_home_kit.update(cx, |kit, _| {
+                    kit.set_block_errors(HashMap::from([("b1".to_owned(), "stale".to_owned())]));
+                    assert_eq!(
+                        kit.begin_suggestion_request("ext-key", "q").as_deref(),
+                        Some("ext-key#seq=1")
+                    );
+                });
+                assert!(app.slots.len() >= 2, "sample fixture has multiple workspaces");
+                app.switch_workspace(1, window, cx);
+
+                assert!(
+                    app.app_home_kit.read(cx).block_error("b1").is_none(),
+                    "switch_workspace must clear app_home_kit block errors"
+                );
+                app.app_home_kit.update(cx, |kit, _| {
+                    assert_eq!(
+                        kit.begin_suggestion_request("ext-key", "q").as_deref(),
+                        Some("ext-key#seq=1"),
+                        "switch_workspace must reset app_home_kit suggestion sequence & loading state"
+                    );
+                });
+            });
+        });
     }
 }

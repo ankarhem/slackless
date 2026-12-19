@@ -30,11 +30,15 @@ mod tests;
 mod transcript;
 mod video;
 
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
-use gpui_kit::gpui::{App, AppContext as _, Context, Entity, EventEmitter, Subscription, Window};
+use gpui_kit::gpui::{
+    App, AppContext as _, Bounds, Context, Entity, EventEmitter, Pixels, Point, Subscription,
+    Window, point, px,
+};
 use slackless_core::types::{FileId, TranscriptCue};
 
 use crate::fixtures::Fixtures;
@@ -109,6 +113,12 @@ pub struct ImageViewer {
     /// Bounded LRU image cache scoped to this viewer instance so closing drops Metal GPU textures
     /// for viewed images without ever triggering downloads of unviewed gallery entries.
     image_cache: Entity<crate::media::BoundedImageCache>,
+    /// Current pan offset for zoomed still images (`zoom > 1.0`); reset on step and `zoom <= 1.0`.
+    pan: Point<Pixels>,
+    /// Active left-button drag `(start_pointer_pos, start_pan)` while panning a zoomed image.
+    pan_drag: Option<(Point<Pixels>, Point<Pixels>)>,
+    /// Last painted viewport bounds of the still-image stage container (for clamping pan overflow).
+    image_viewport_bounds: Rc<Cell<Bounds<Pixels>>>,
     selection_pane: crate::messages::SelectionPaneId,
 }
 
@@ -140,15 +150,16 @@ impl ImageViewer {
         let image_cache =
             crate::media::BoundedImageCache::new(crate::media::TRANSIENT_IMAGE_CACHE_BYTES, cx);
         let viewer = cx.new(|cx| {
-            let _subscription = cx.subscribe(&slider, |viewer: &mut Self, _, event, cx| {
-                if let SliderEvent::Change(SliderValue::Single(step)) = event {
-                    let ix = (step.round() as usize).min(ZOOM_STEPS.len() - 1);
-                    if viewer.zoom_ix != ix {
-                        viewer.zoom_ix = ix;
-                        cx.notify();
+            let _subscription = cx.subscribe_in(
+                &slider,
+                window,
+                |viewer: &mut Self, _, event: &SliderEvent, window, cx| {
+                    if let SliderEvent::Change(SliderValue::Single(step)) = event {
+                        let ix = (step.round() as usize).min(ZOOM_STEPS.len() - 1);
+                        viewer.apply_zoom_index(ix, false, window, cx);
                     }
-                }
-            });
+                },
+            );
             Self {
                 fixtures,
                 channel,
@@ -163,6 +174,9 @@ impl ImageViewer {
                 show_pdf_minimap: true,
                 transcript: None,
                 image_cache,
+                pan: point(px(0.), px(0.)),
+                pan_drag: None,
+                image_viewport_bounds: Rc::new(Cell::new(Bounds::default())),
                 selection_pane: crate::messages::SelectionPaneId::new(),
             }
         });
@@ -370,6 +384,7 @@ impl ImageViewer {
             return;
         }
         self.index = next as usize;
+        self.reset_image_pan();
         self.zoom_to(FIT_INDEX, window, cx);
         self.sync_current_media(window, cx);
         self.sync_transcript(window, cx);
@@ -379,23 +394,43 @@ impl ImageViewer {
         cx.notify();
     }
 
-    /// Zoom to the step at `zoom_ix` (the slider drags set it directly), moving the
-    /// slider along when the buttons or the keyboard step it.
-    fn zoom_to(&mut self, zoom_ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+    /// Apply a zoom step index from either keyboard/button controls (`sync_slider == true`) or
+    /// direct slider drags (`sync_slider == false`), keeping multi-page PDFs anchored on their
+    /// current page and clamping/resetting still-image pan bounds.
+    fn apply_zoom_index(
+        &mut self,
+        zoom_ix: usize,
+        sync_slider: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let zoom_ix = zoom_ix.min(ZOOM_STEPS.len() - 1);
         if zoom_ix == self.zoom_ix {
             return;
         }
         let anchored_page = self.is_pdf().then(|| self.pdf_page());
         self.zoom_ix = zoom_ix;
-        self.slider.update(cx, |slider, cx| {
-            slider.set_value(zoom_ix as f32, window, cx);
-        });
+        if ZOOM_STEPS[zoom_ix] <= 1.0 {
+            self.reset_image_pan();
+        } else {
+            self.clamp_image_pan(window);
+        }
+        if sync_slider {
+            self.slider.update(cx, |slider, cx| {
+                slider.set_value(zoom_ix as f32, window, cx);
+            });
+        }
         if let Some(page) = anchored_page {
             self.jump_to_pdf_page(page, window, cx);
         } else {
             cx.notify();
         }
+    }
+
+    /// Zoom to the step at `zoom_ix` (the slider drags set it directly), moving the
+    /// slider along when the buttons or the keyboard step it.
+    fn zoom_to(&mut self, zoom_ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_zoom_index(zoom_ix, true, window, cx);
     }
 
     /// Step zoom in (`+1`) or out (`-1`) through `ZOOM_STEPS` (no-op while showing a video).
@@ -412,7 +447,97 @@ impl ImageViewer {
         if self.is_video() {
             return;
         }
+        self.reset_image_pan();
         self.zoom_to(FIT_INDEX, window, cx);
+    }
+
+    /// Whether a left-button pan drag is currently active on a zoomed still image.
+    pub(super) fn is_panning_image(&self) -> bool {
+        self.pan_drag.is_some()
+    }
+
+    /// Reset pan offset and clear any active pan drag.
+    fn reset_image_pan(&mut self) {
+        self.pan = point(px(0.), px(0.));
+        self.pan_drag = None;
+    }
+
+    /// Half-overflow `(max_pan_x, max_pan_y)` in logical pixels for the current still-image zoom.
+    fn image_pan_bounds(&self, window: &Window) -> (f32, f32) {
+        let zoom = ZOOM_STEPS[self.zoom_ix];
+        if zoom <= 1.0 {
+            return (0.0, 0.0);
+        }
+        let bounds = self.image_viewport_bounds.get();
+        let (vp_w, vp_h) = if bounds.size.width > px(1.) && bounds.size.height > px(1.) {
+            (f32::from(bounds.size.width), f32::from(bounds.size.height))
+        } else {
+            let vp = window.viewport_size();
+            let gutter = if self.images.len() > 1 {
+                ARROW_GUTTER * 2.0
+            } else {
+                32.0
+            };
+            (
+                (f32::from(vp.width) - gutter).max(1.0),
+                (f32::from(vp.height) - 132.0).max(1.0),
+            )
+        };
+        (
+            (vp_w * (zoom - 1.0) * 0.5).max(0.0),
+            (vp_h * (zoom - 1.0) * 0.5).max(0.0),
+        )
+    }
+
+    /// Clamp `self.pan` inside the overflow bounds for the current zoom level.
+    fn clamp_image_pan(&mut self, window: &Window) {
+        let (max_x, max_y) = self.image_pan_bounds(window);
+        self.pan = point(
+            px(f32::from(self.pan.x).clamp(-max_x, max_x)),
+            px(f32::from(self.pan.y).clamp(-max_y, max_y)),
+        );
+    }
+
+    /// Begin left-button drag panning when viewing a zoomed still image (`zoom > 1.0`).
+    pub(super) fn begin_image_pan(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        if !matches!(self.current().media, ViewerMedia::Image) || ZOOM_STEPS[self.zoom_ix] <= 1.0 {
+            return;
+        }
+        self.pan_drag = Some((pos, self.pan));
+        cx.notify();
+    }
+
+    /// Update the active zoomed still-image pan offset clamped to overflow bounds.
+    pub(super) fn update_image_pan(
+        &mut self,
+        pos: Point<Pixels>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((origin, start_pan)) = self.pan_drag else {
+            return;
+        };
+        if ZOOM_STEPS[self.zoom_ix] <= 1.0 {
+            self.reset_image_pan();
+            cx.notify();
+            return;
+        }
+        let (max_x, max_y) = self.image_pan_bounds(window);
+        let next = point(
+            px((f32::from(start_pan.x) + f32::from(pos.x - origin.x)).clamp(-max_x, max_x)),
+            px((f32::from(start_pan.y) + f32::from(pos.y - origin.y)).clamp(-max_y, max_y)),
+        );
+        if next != self.pan {
+            self.pan = next;
+            cx.notify();
+        }
+    }
+
+    /// Finish an active still-image pan drag.
+    pub(super) fn end_image_pan(&mut self, cx: &mut Context<Self>) {
+        if self.pan_drag.take().is_some() {
+            cx.notify();
+        }
     }
 
     /// Current index in `ZOOM_STEPS` (used by tests).
@@ -431,5 +556,120 @@ impl ImageViewer {
     #[cfg(test)]
     pub fn showing_transcript(&self) -> bool {
         self.show_transcript && self.is_video()
+    }
+
+    /// Current still-image pan offset (used by tests).
+    #[cfg(test)]
+    pub fn image_pan(&self) -> Point<Pixels> {
+        self.pan
+    }
+}
+
+#[cfg(test)]
+mod pan_tests {
+    use gpui::{IntoElement, Render};
+
+    use super::item::empty_placeholder_source;
+    use super::*;
+
+    #[gpui::test]
+    fn zoomed_still_image_pans_within_clamped_bounds_and_resets_on_reset_and_step(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let items = Rc::new(vec![
+            ViewerImage {
+                source: empty_placeholder_source(),
+                name: "a.png".into(),
+                user: None,
+                taken_at: None,
+                download: None,
+                media: ViewerMedia::Image,
+            },
+            ViewerImage {
+                source: empty_placeholder_source(),
+                name: "b.png".into(),
+                user: None,
+                taken_at: None,
+                download: None,
+                media: ViewerMedia::Image,
+            },
+        ]);
+        let (host, vcx) = cx.add_window_view(|window, cx| {
+            let entity = ImageViewer::new(
+                Arc::new(crate::fixtures::load()),
+                "#design".into(),
+                items,
+                0,
+                window,
+                cx,
+            );
+            struct Host(Entity<ImageViewer>);
+            impl Render for Host {
+                fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                    self.0.clone()
+                }
+            }
+            Host(entity)
+        });
+
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let iv = host.read(cx).0.clone();
+
+            // At 1.0x fit zoom, dragging must not pan.
+            iv.update(cx, |v, cx| {
+                v.begin_image_pan(point(px(100.), px(100.)), cx);
+                assert!(!v.is_panning_image());
+                v.update_image_pan(point(px(160.), px(140.)), window, cx);
+                assert_eq!(v.image_pan(), point(px(0.), px(0.)));
+            });
+
+            // Zoom to 2.0x (`FIT_INDEX + 2 = 7`), drag within bounds, then drag past overflow.
+            iv.update(cx, |v, cx| {
+                v.zoom_step(2, window, cx);
+                assert_eq!(ZOOM_STEPS[v.zoom_index()], 2.0);
+                let (max_x, max_y) = v.image_pan_bounds(window);
+                assert!(max_x > 10.0 && max_y > 10.0);
+
+                v.begin_image_pan(point(px(200.), px(200.)), cx);
+                assert!(v.is_panning_image());
+                v.update_image_pan(point(px(240.), px(170.)), window, cx);
+                assert_eq!(v.image_pan(), point(px(40.), px(-30.)));
+
+                // Extreme drag must clamp cleanly to overflow bounds.
+                v.update_image_pan(point(px(50_000.), px(-50_000.)), window, cx);
+                assert!((f32::from(v.image_pan().x) - max_x).abs() < 0.01);
+                assert!((f32::from(v.image_pan().y) + max_y).abs() < 0.01);
+                v.end_image_pan(cx);
+                assert!(!v.is_panning_image());
+            });
+
+            // `reset_zoom` returns pan to (0, 0).
+            iv.update(cx, |v, cx| {
+                v.reset_zoom(window, cx);
+                assert_eq!(v.zoom_index(), FIT_INDEX);
+                assert_eq!(v.image_pan(), point(px(0.), px(0.)));
+            });
+
+            // Zoom again, pan, then `step(1)` must reset pan and clear drag state.
+            iv.update(cx, |v, cx| {
+                v.zoom_step(2, window, cx);
+                v.begin_image_pan(point(px(100.), px(100.)), cx);
+                v.update_image_pan(point(px(130.), px(120.)), window, cx);
+                assert_ne!(v.image_pan(), point(px(0.), px(0.)));
+                v.step(1, window, cx);
+                assert_eq!(v.current_index(), 1);
+                assert_eq!(v.zoom_index(), FIT_INDEX);
+                assert_eq!(v.image_pan(), point(px(0.), px(0.)));
+                assert!(!v.is_panning_image());
+            });
+
+            let _ = window.draw(cx);
+            iv.update(cx, |v, cx| v.evict_assets(window, cx));
+        });
     }
 }

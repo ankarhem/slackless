@@ -294,6 +294,28 @@ impl PopoutWindow {
         wrapper.into_any_element()
     }
 
+    fn save_huddle_topic(&mut self, cx: &mut Context<Self>) {
+        if let Some((inp, _sub)) = self.huddle_topic_editing.take() {
+            let text = inp.read(cx).value().trim().to_owned();
+            (self.send)(HuddleCommand::SetTopic(text.clone()).into());
+            if self.fixtures.sample
+                && let Some(dock) = self.huddle_state_entity()
+            {
+                let me = self.fixtures.self_user.clone();
+                dock.update(cx, |d, cx| {
+                    d.apply_data_event(
+                        &slackless_core::huddle::HuddleDataEvent::Topic {
+                            user: me,
+                            topic: text,
+                        },
+                        cx,
+                    );
+                });
+            }
+            cx.notify();
+        }
+    }
+
     pub(super) fn render_huddle_topic_bar(
         &self,
         topic: Option<&str>,
@@ -301,7 +323,7 @@ impl PopoutWindow {
         cx: &Context<Self>,
     ) -> gpui_kit::gpui::Div {
         let hover = pal.drawer_hover;
-        if let Some(input) = &self.huddle_topic_editing {
+        if let Some((input, _)) = &self.huddle_topic_editing {
             return h_flex()
                 .items_center()
                 .gap_1p5()
@@ -334,25 +356,7 @@ impl PopoutWindow {
                         .text_color(pal.primary_fg)
                         .child("Save")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(inp) = this.huddle_topic_editing.take() {
-                                let text = inp.read(cx).value().trim().to_owned();
-                                (this.send)(HuddleCommand::SetTopic(text.clone()).into());
-                                if this.fixtures.sample
-                                    && let Some(dock) = this.huddle_state_entity()
-                                {
-                                    let me = this.fixtures.self_user.clone();
-                                    dock.update(cx, |d, cx| {
-                                        d.apply_data_event(
-                                            &slackless_core::huddle::HuddleDataEvent::Topic {
-                                                user: me,
-                                                topic: text,
-                                            },
-                                            cx,
-                                        );
-                                    });
-                                }
-                                cx.notify();
-                            }
+                            this.save_huddle_topic(cx);
                         })),
                 )
                 .child(
@@ -403,12 +407,31 @@ impl PopoutWindow {
                     let input = cx.new(|cx| {
                         let mut st = TextareaState::new(window, cx)
                             .placeholder("What are you discussing?")
-                            .auto_grow(1, 1);
+                            .auto_grow(1, 1)
+                            .submit_on_enter(true);
                         st.set_value(init, window, cx);
                         st
                     });
+                    let sub = cx.subscribe_in(
+                        &input,
+                        window,
+                        |this: &mut Self,
+                         _,
+                         event: &gpui_kit::component::input::InputEvent,
+                         window,
+                         cx| {
+                            if let gpui_kit::component::input::InputEvent::PressEnter {
+                                shift: false,
+                                ..
+                            } = event
+                            {
+                                this.save_huddle_topic(cx);
+                                this.focus.focus(window, cx);
+                            }
+                        },
+                    );
                     input.read(cx).focus_handle(cx).focus(window, cx);
-                    this.huddle_topic_editing = Some(input);
+                    this.huddle_topic_editing = Some((input, sub));
                     cx.notify();
                 })),
         )

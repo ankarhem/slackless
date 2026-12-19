@@ -230,6 +230,7 @@ impl LegacyDialogView {
         });
         if !matches!(sent, Ok(true)) {
             self.submitting = false;
+            self.external_loading.clear();
             self.submit_error = Some("This workspace is no longer signed in.".to_owned());
             cx.notify();
         }
@@ -366,6 +367,7 @@ impl LegacyDialogView {
                     .fixtures
                     .channels
                     .iter()
+                    .chain(&self.fixtures.dms)
                     .filter(|c| !c.is_archived)
                     .map(|c| (self.fixtures.conversation_label(c), c.id.to_string()))
                     .collect();
@@ -1116,6 +1118,202 @@ mod tests {
                 this.notify_cancel_if_needed(cx);
                 assert!(this.completed);
             });
+        });
+    }
+
+    #[gpui_kit::gpui::test]
+    fn legacy_dialog_conversations_data_source_includes_dms_and_mpims_while_channels_excludes_them(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use slackless_core::types::User;
+
+        cx.update(gpui_kit::init);
+        let mut fx = crate::fixtures::load();
+        let u_alice = UserId::from("U_ALICE_LD");
+        let u_bob = UserId::from("U_BOB_LD");
+        fx.users_mut().extend([
+            User {
+                id: u_alice.clone(),
+                name: "alice".into(),
+                real_name: Some("Alice".into()),
+                ..Default::default()
+            },
+            User {
+                id: u_bob.clone(),
+                name: "bob".into(),
+                real_name: Some("Bob".into()),
+                ..Default::default()
+            },
+        ]);
+        fx.channels = vec![
+            Conversation {
+                id: ChannelId::from("C_ACTIVE"),
+                name: Some("engineering".into()),
+                is_channel: true,
+                ..Default::default()
+            },
+            Conversation {
+                id: ChannelId::from("C_ARCHIVED"),
+                name: Some("old-stuff".into()),
+                is_channel: true,
+                is_archived: true,
+                ..Default::default()
+            },
+        ];
+        fx.dms = vec![
+            Conversation {
+                id: ChannelId::from("D_ALICE"),
+                is_im: true,
+                user: Some(u_alice.clone()),
+                ..Default::default()
+            },
+            Conversation {
+                id: ChannelId::from("G_MPIM"),
+                is_mpim: true,
+                members: vec![u_alice, u_bob],
+                ..Default::default()
+            },
+            Conversation {
+                id: ChannelId::from("D_ARCHIVED"),
+                is_im: true,
+                is_archived: true,
+                ..Default::default()
+            },
+        ];
+        let conv_el = LegacyDialogElement {
+            kind: "select".into(),
+            label: "Conversation".into(),
+            name: "conv".into(),
+            data_source: Some("conversations".into()),
+            ..Default::default()
+        };
+        let chan_el = LegacyDialogElement {
+            kind: "select".into(),
+            label: "Channel".into(),
+            name: "ch".into(),
+            data_source: Some("channels".into()),
+            ..Default::default()
+        };
+        let dialog = LegacyDialog {
+            title: "Pick target".into(),
+            elements: vec![conv_el.clone(), chan_el.clone()],
+            ..Default::default()
+        };
+        let fx = Arc::new(fx);
+        let (view, vcx) = cx.add_window_view(move |window, cx| {
+            LegacyDialogView::new(
+                WeakEntity::new_invalid(),
+                fx,
+                "D_CONV".into(),
+                dialog,
+                window,
+                cx,
+            )
+        });
+        vcx.run_until_parked();
+
+        vcx.read(|cx| {
+            let v = view.read(cx);
+            let conv_ids: Vec<String> = v
+                .select_option_groups(&conv_el)
+                .into_iter()
+                .flat_map(|(_, opts)| opts.into_iter().map(|(_, id)| id))
+                .collect();
+            assert!(conv_ids.contains(&"C_ACTIVE".to_owned()));
+            assert!(
+                conv_ids.contains(&"D_ALICE".to_owned()),
+                "conversations data_source must include 1:1 DMs: {conv_ids:?}"
+            );
+            assert!(
+                conv_ids.contains(&"G_MPIM".to_owned()),
+                "conversations data_source must include Group DMs (MPIMs): {conv_ids:?}"
+            );
+            assert!(!conv_ids.contains(&"C_ARCHIVED".to_owned()));
+            assert!(!conv_ids.contains(&"D_ARCHIVED".to_owned()));
+
+            let chan_ids: Vec<String> = v
+                .select_option_groups(&chan_el)
+                .into_iter()
+                .flat_map(|(_, opts)| opts.into_iter().map(|(_, id)| id))
+                .collect();
+            assert_eq!(
+                chan_ids,
+                vec!["C_ACTIVE".to_owned()],
+                "channels data_source must exclude DMs, MPIMs, and archived channels"
+            );
+        });
+    }
+
+    #[gpui_kit::gpui::test]
+    fn legacy_dialog_external_search_clears_loading_state_when_send_fails(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui_kit::base::Root;
+        use gpui_kit::{AppContext as _, Modifiers};
+        use std::cell::RefCell;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let mut fx = crate::fixtures::load();
+        fx.sample = false;
+        let dialog = LegacyDialog {
+            title: "Lookup".into(),
+            elements: vec![LegacyDialogElement {
+                kind: "select".into(),
+                label: "Service".into(),
+                name: "ext".into(),
+                data_source: Some("external".into()),
+                optional: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let slot: Rc<RefCell<Option<Entity<LegacyDialogView>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let fx = Arc::new(fx);
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let view = cx.new(|cx| {
+                LegacyDialogView::new(
+                    WeakEntity::new_invalid(),
+                    fx,
+                    "D_EXT_FAIL".into(),
+                    dialog,
+                    window,
+                    cx,
+                )
+            });
+            *slot_in.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = slot.borrow_mut().take().expect("LegacyDialogView");
+
+        vcx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.external_queries["ext"].update(cx, |st, cx| st.set_value("auth", window, cx));
+            });
+            let _ = window.draw(cx);
+        });
+        let search_pt = vcx
+            .debug_bounds("ld-ext-go-0")
+            .expect("ld-ext-go-0 search button")
+            .center();
+        vcx.simulate_click(search_pt, Modifiers::default());
+        vcx.run_until_parked();
+
+        vcx.read(|cx| {
+            let v = view.read(cx);
+            assert!(
+                v.external_loading.is_empty(),
+                "failed send() must clear external_loading so Search button does not stay stuck in Loading…"
+            );
+            assert!(
+                v.submit_error.is_some(),
+                "failed send() must report an error in submit_error"
+            );
         });
     }
 }

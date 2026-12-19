@@ -12,14 +12,18 @@ pub(in crate::blockkit) fn button(
     kcx: &KitCx,
 ) -> Button {
     let label = emoji::replace_shortcodes(text_of(&element["text"]).unwrap_or("Button"));
-    let url = element["url"].as_str().map(str::to_owned);
+    let url = element["url"]
+        .as_str()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(str::to_owned);
     let confirm = element.get("confirm").filter(|v| v.is_object()).cloned();
     let tooltip = element["accessibility_label"].as_str().map(str::to_owned);
     let mut action = element.clone();
     if let Some(block_id) = block["block_id"].as_str() {
         action["block_id"] = block_id.into();
     }
-    let (on_action, attachment) = (kcx.on_action.clone(), kcx.attachment);
+    let (on_action, attachment, links) = (kcx.on_action.clone(), kcx.attachment, kcx.links.clone());
     let button = Button::new(SharedString::from(format!("bk-{key}")))
         .debug_selector(|| format!("bk-{key}"))
         .with_size(Size::Small)
@@ -35,11 +39,17 @@ pub(in crate::blockkit) fn button(
         .on_click(move |_, window, cx| {
             cx.stop_propagation();
             let url = url.clone();
+            let links = links.clone();
             let on_action = on_action.clone();
             let action = action.clone();
             maybe_confirm(confirm.as_ref(), window, cx, move |window, cx| {
                 match (&url, &on_action) {
-                    (Some(url), _) => cx.open_url(url),
+                    (Some(url), _) => messages::route_link(
+                        links.as_ref(),
+                        LinkTarget::Url(url.clone().into()),
+                        window,
+                        cx,
+                    ),
                     (None, Some(on_action)) => {
                         let action = actions::MessageAction::BlockAction {
                             action: action.clone(),
@@ -233,7 +243,11 @@ pub(in crate::blockkit) fn overflow(
             Some((
                 text_of(&option["text"])?.to_owned(),
                 option["value"].as_str().unwrap_or_default().to_owned(),
-                option["url"].as_str().map(str::to_owned),
+                option["url"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty())
+                    .map(str::to_owned),
             ))
         })
         .collect();
@@ -271,11 +285,12 @@ pub(in crate::blockkit) fn overflow(
                     );
                     maybe_confirm(confirm.as_ref(), window, cx, move |window, cx| {
                         if let Some(url) = &url_s {
-                            if let Some(links) = &links {
-                                links(messages::LinkTarget::Url(url.clone().into()), window, cx);
-                            } else {
-                                cx.open_url(url);
-                            }
+                            messages::route_link(
+                                links.as_ref(),
+                                LinkTarget::Url(url.clone().into()),
+                                window,
+                                cx,
+                            );
                         }
                         let mut payload = base.clone();
                         payload["selected_option"] = serde_json::json!({

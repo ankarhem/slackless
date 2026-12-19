@@ -169,8 +169,8 @@ impl App {
                         && let Some((channel, thread_ts)) = self.thread.read(cx).open_thread()
                         && (channel == self.channel || self.page == MainPage::Unreads)
                     {
-                        self.set_right_pane(RightPane::Thread, cx);
                         self.load_thread(&channel, &thread_ts, cx);
+                        self.set_right_pane(RightPane::Thread, cx);
                     } else {
                         self.set_right_pane(RightPane::Pins, cx);
                         if !self.fixtures.sample && !self.ws.pins.contains_key(&self.channel) {
@@ -498,7 +498,10 @@ impl App {
         &self,
         team_id: &slackless_core::types::TeamId,
     ) -> Option<usize> {
-        self.slots.iter().position(|slot| slot.team.id == *team_id)
+        self.rail
+            .iter()
+            .copied()
+            .find(|&ix| self.slots[ix].team.id == *team_id)
     }
 
     /// Build the list of all mounted workspace archives (active + parked live workspaces, or all
@@ -510,7 +513,8 @@ impl App {
     fn sync_search_workspace_sources_inner(&self, refresh: bool, cx: &mut Context<Self>) {
         let mut sources: Vec<SearchWorkspaceSource> = Vec::new();
         if !self.fixtures.sample {
-            for (idx, slot) in self.slots.iter().enumerate() {
+            for &idx in &self.rail {
+                let slot = &self.slots[idx];
                 if let Some(bridge) = self.workspace_bridge(idx)
                     && let (Some(store), Some(tid)) =
                         (bridge.read_store_clone(), bridge.team_id().cloned())
@@ -526,8 +530,8 @@ impl App {
                 }
             }
         } else {
-            for (idx, slot) in self.slots.iter().enumerate() {
-                let team = &slot.team;
+            for &idx in &self.rail {
+                let team = &self.slots[idx].team;
                 let fx = self
                     .workspace_fixtures(idx)
                     .unwrap_or_else(|| Arc::new(fixtures::workspace(idx)));
@@ -993,6 +997,9 @@ impl App {
         cx: &mut Context<Self>,
     ) {
         let len = self.rail.len();
+        if len <= 1 {
+            return;
+        }
         let position = self.rail_position(self.workspace);
         let next = if forward {
             (position + 1) % len
@@ -1028,7 +1035,7 @@ impl App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if index == self.workspace || index >= self.slots.len() {
+        if index == self.workspace || index >= self.slots.len() || !self.rail.contains(&index) {
             return;
         }
         // Stop any active inline video / PiP dock, inline audio, full-screen viewer, PDF render
@@ -1214,6 +1221,10 @@ impl App {
             .update(cx, |state, cx| state.set_value("", window, cx));
         crate::canvas::clear_ui_store(cx);
         crate::lists::clear_ui_store(cx);
+        self.app_home_kit.update(cx, |kit, cx| {
+            *kit = crate::blockkit::BlockKitState::default();
+            cx.notify();
+        });
         self.list_query.clear();
         self.list_search
             .update(cx, |state, cx| state.set_value("", window, cx));
@@ -1463,9 +1474,9 @@ impl App {
         use slackless_core::catchup::WorkspaceCatchUpTarget;
 
         let mut targets = Vec::new();
-        let total_workspaces = self.slots.len();
+        let total_workspaces = self.rail.len();
         let indices: Vec<usize> = if all_workspaces {
-            (0..total_workspaces).collect()
+            self.rail.clone()
         } else {
             vec![self.workspace]
         };

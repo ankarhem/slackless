@@ -208,22 +208,67 @@ pub(super) fn subscribe_workspace(
                     }
                     cx.notify();
                 }
-                SearchEvent::Open { channel, ts } => {
+                SearchEvent::Open {
+                    channel,
+                    thread_ts,
+                    ts,
+                } => {
                     this.select(channel.clone(), cx);
-                    this.messages.update(cx, |list, cx| list.reveal(ts, cx));
+                    if let Some(root) = thread_ts
+                        .as_ref()
+                        .filter(|root| !root.as_str().is_empty() && *root != ts)
+                    {
+                        this.messages.update(cx, |list, cx| list.reveal(root, cx));
+                        this.open_thread(channel.clone(), root.clone(), cx);
+                        if !ts.as_str().is_empty() {
+                            this.thread
+                                .update(cx, |panel, cx| panel.reveal(ts.clone(), cx));
+                        }
+                    } else {
+                        this.messages.update(cx, |list, cx| list.reveal(ts, cx));
+                    }
                 }
                 SearchEvent::OpenInWorkspace {
                     workspace,
                     channel,
+                    thread_ts,
                     ts,
                 } => {
-                    this.open_message_in_workspace(
-                        workspace,
-                        channel.clone(),
-                        ts.clone(),
-                        window,
-                        cx,
-                    );
+                    if let Some(root) = thread_ts
+                        .as_ref()
+                        .filter(|root| !root.as_str().is_empty() && *root != ts)
+                    {
+                        if let Some(idx) = this.workspace_index_for(workspace) {
+                            if idx != this.workspace {
+                                this.switch_workspace(idx, window, cx);
+                            }
+                            this.select(channel.clone(), cx);
+                            this.messages.update(cx, |list, cx| list.reveal(root, cx));
+                            this.open_thread(channel.clone(), root.clone(), cx);
+                            if !ts.as_str().is_empty() {
+                                this.thread
+                                    .update(cx, |panel, cx| panel.reveal(ts.clone(), cx));
+                            }
+                        } else {
+                            notify(
+                                "Workspace not loaded",
+                                format!(
+                                    "Workspace {} is archived on disk but not currently signed in.",
+                                    workspace
+                                ),
+                                window,
+                                cx,
+                            );
+                        }
+                    } else {
+                        this.open_message_in_workspace(
+                            workspace,
+                            channel.clone(),
+                            ts.clone(),
+                            window,
+                            cx,
+                        );
+                    }
                 }
                 SearchEvent::OpenChannel(channel) => {
                     this.select(channel.clone(), cx);
@@ -296,11 +341,16 @@ pub(super) fn subscribe_workspace(
                     message,
                     action,
                 } => {
+                    let thread_ts = message
+                        .thread_ts
+                        .as_ref()
+                        .filter(|root| !root.as_str().is_empty() && **root != message.ts)
+                        .cloned();
                     this.handle_message_action(
                         MessageTarget {
                             surface: MessageSurface::Search,
                             channel: channel.clone(),
-                            thread_ts: None,
+                            thread_ts,
                         },
                         (**message).clone(),
                         action.clone(),

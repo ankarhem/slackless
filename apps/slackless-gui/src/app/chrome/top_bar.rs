@@ -14,7 +14,6 @@ impl App {
         } else {
             "Start huddle"
         };
-        let calling_apps = self.calling_apps();
         let is_live = self
             .ws
             .active_huddles
@@ -39,7 +38,7 @@ impl App {
                     .text_color(chevron_color)
                     .size(px(12.)),
             )
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, cx| {
                 let this_huddle = this.clone();
                 let link = link.clone();
                 menu = menu
@@ -58,6 +57,10 @@ impl App {
                                 cx.write_to_clipboard(ClipboardItem::new_string(link.clone()))
                             }),
                     );
+                let calling_apps = this
+                    .upgrade()
+                    .map(|app| app.read(cx).calling_apps())
+                    .unwrap_or_default();
                 if !calling_apps.is_empty() {
                     menu = menu.separator().label("Calling apps");
                     for calling_app in &calling_apps {

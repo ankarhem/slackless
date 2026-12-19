@@ -3893,3 +3893,312 @@ fn middle_insertion_preserves_top_row_and_offset_and_replaces_changed_rows(
         });
     });
 }
+
+#[gpui::test]
+fn set_history_deletion_splices_preserving_scroll_and_active_edit(cx: &mut TestAppContext) {
+    with_transcript("D0ALICE", cx, |harness, cx| {
+        let list = cx.update(|_, cx| harness.read(cx).list.clone());
+        let channel = ChannelId::from("D0ALICE");
+        let me = cx.update(|_, cx| list.read(cx).fixtures.self_user.clone());
+        let t = |i: i64| Ts::from(format!("{}.000100", 1_700_000_000 + i * 10));
+        let mk = |i: i64, text: &str| Message {
+            ts: t(i),
+            user: Some(me.clone()),
+            text: text.into(),
+            ..Default::default()
+        };
+
+        let initial: Vec<Message> = (0..80_i64)
+            .map(|i| mk(i, &format!("delete-test row {i}")))
+            .collect();
+        cx.update(|window, cx| {
+            list.update(cx, |list, cx| {
+                list.set_conversation(channel.clone(), cx);
+                list.set_history_with_floor(channel.clone(), initial.clone(), None, cx);
+            });
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+        });
+
+        // Start an active inline edit on t(14), then anchor the viewport at t(12) + 11px.
+        let anchor_offset = gpui_kit::gpui::ListOffset {
+            item_ix: 12,
+            offset_in_item: gpui_kit::gpui::px(11.),
+        };
+        cx.update(|window, cx| {
+            list.update(cx, |list, cx| {
+                list.run_action(&t(14), MessageAction::Edit, window, cx);
+                assert!(list.scroller.update(cx, |scroller, cx| {
+                    scroller.scroll_to_offset(anchor_offset, cx)
+                }));
+            });
+            let _ = window.draw(cx);
+        });
+        cx.update(|_, cx| {
+            let list = list.read(cx);
+            assert_eq!(list.data.read(cx).editing, Some(t(14)));
+            let off = list.scroller.read(cx).logical_scroll_top();
+            assert_eq!(off, anchor_offset);
+            assert_eq!(list.data.read(cx).messages[off.item_ix].ts, t(12));
+        });
+
+        // Delete t(5) (above the scroll anchor) via `set_history_with_floor`: must splice without
+        // resetting scroll position or dropping the active inline edit on t(14).
+        let without_t5: Vec<Message> = initial.iter().filter(|m| m.ts != t(5)).cloned().collect();
+        cx.update(|window, cx| {
+            list.update(cx, |list, cx| {
+                list.set_history_with_floor(channel.clone(), without_t5.clone(), None, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        cx.update(|_, cx| {
+            let list = list.read(cx);
+            let data = list.data.read(cx);
+            assert_eq!(data.messages.len(), 79);
+            assert!(data.messages.iter().all(|m| m.ts != t(5)));
+            assert_eq!(
+                data.editing,
+                Some(t(14)),
+                "deleting an unrelated message must not drop an active inline edit"
+            );
+            assert!(
+                !list.scroller.read(cx).is_following_tail(),
+                "deleting a message must not reset the scroller back to the tail"
+            );
+            let off = list.scroller.read(cx).logical_scroll_top();
+            assert_eq!(
+                off.item_ix, 11,
+                "deleting one row above item 12 must shift top item_ix to 11"
+            );
+            assert_eq!(
+                data.messages[off.item_ix].ts,
+                t(12),
+                "top visible row must stay anchored on t(12)"
+            );
+            assert_eq!(
+                off.offset_in_item,
+                gpui_kit::gpui::px(11.),
+                "pixel offset inside the anchor row must survive deletion splicing"
+            );
+        });
+
+        // Deleting the edited message itself (t(14)) clears `editing` while still keeping scroll on t(12).
+        let without_t5_t14: Vec<Message> =
+            without_t5.into_iter().filter(|m| m.ts != t(14)).collect();
+        cx.update(|window, cx| {
+            list.update(cx, |list, cx| {
+                list.set_history_with_floor(channel.clone(), without_t5_t14, None, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        cx.update(|_, cx| {
+            let list = list.read(cx);
+            let data = list.data.read(cx);
+            assert_eq!(
+                data.editing, None,
+                "deleting the actively edited message must clear editing state"
+            );
+            let off = list.scroller.read(cx).logical_scroll_top();
+            assert_eq!(data.messages[off.item_ix].ts, t(12));
+            assert_eq!(off.offset_in_item, gpui_kit::gpui::px(11.));
+        });
+    });
+}
+
+#[gpui::test]
+fn set_history_edit_with_tail_append_remeasures_edited_row_and_preserves_scroll(
+    cx: &mut TestAppContext,
+) {
+    with_transcript("D0ALICE", cx, |harness, cx| {
+        let list = cx.update(|_, cx| harness.read(cx).list.clone());
+        let channel = ChannelId::from("D0ALICE");
+        let t = |i: i64| Ts::from(format!("{}.000100", 1_700_000_000 + i * 10));
+        let mk = |i: i64, text: &str| Message {
+            ts: t(i),
+            user: Some(UserId::from("U0ALICE")),
+            text: text.into(),
+            ..Default::default()
+        };
+
+        let initial: Vec<Message> = (0..50_i64)
+            .map(|i| mk(i, &format!("edit-append row {i}")))
+            .collect();
+        cx.update(|window, cx| {
+            list.update(cx, |list, cx| {
+                list.set_conversation(channel.clone(), cx);
+                list.set_history_with_floor(channel.clone(), initial.clone(), None, cx);
+            });
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+        });
+
+        let anchor_offset = gpui_kit::gpui::ListOffset {
+            item_ix: 10,
+            offset_in_item: gpui_kit::gpui::px(8.),
+        };
+        cx.update(|window, cx| {
+            list.update(cx, |list, cx| {
+                assert!(list.scroller.update(cx, |scroller, cx| {
+                    scroller.scroll_to_offset(anchor_offset, cx)
+                }));
+            });
+            let _ = window.draw(cx);
+            PAINTED.with(|p| p.borrow_mut().clear());
+            let _ = window.draw(cx);
+        });
+
+        let y = |text: &str, cx: &mut VisualTestContext| {
+            cx.update(|window, cx| painted_position(text, 0, window, cx).y)
+        };
+        let gap_before = y("edit-append row 12", cx) - y("edit-append row 11", cx);
+
+        // Edit row 11 into a tall multi-paragraph message AND append row 50 in the same update.
+        let mut updated = initial;
+        updated[11] = mk(
+            11,
+            "edit-append row 11 p1\n\nedit-append row 11 p2\n\nedit-append row 11 p3\n\nedit-append row 11 p4",
+        );
+        updated.push(mk(50, "edit-append row 50 new tail"));
+
+        cx.update(|window, cx| {
+            list.update(cx, |list, cx| {
+                list.set_history_with_floor(channel.clone(), updated, None, cx);
+            });
+            let _ = window.draw(cx);
+            PAINTED.with(|p| p.borrow_mut().clear());
+            let _ = window.draw(cx);
+        });
+
+        let gap_after = y("edit-append row 12", cx) - y("edit-append row 11 p1", cx);
+        assert!(
+            gap_after > gap_before + gpui_kit::gpui::px(40.),
+            "edited earlier row must be remeasured even when a tail message is appended in the same call (before={gap_before:?}, after={gap_after:?})"
+        );
+        cx.update(|_, cx| {
+            let list = list.read(cx);
+            let data = list.data.read(cx);
+            assert_eq!(data.messages.len(), 51);
+            assert_eq!(
+                data.messages.last().map(|m| &m.ts),
+                Some(&t(50)),
+                "new tail message must be appended"
+            );
+            assert!(!list.scroller.read(cx).is_following_tail());
+            let off = list.scroller.read(cx).logical_scroll_top();
+            assert_eq!(
+                off, anchor_offset,
+                "scroll position must stay on t(10) + 8px"
+            );
+            assert_eq!(data.messages[off.item_ix].ts, t(10));
+        });
+    });
+}
+
+#[test]
+fn diff_sorted_history_remeasures_across_hidden_ghosts_reply_flips_and_membership_heads() {
+    let t = |i: i64| Ts::from(format!("{}.000100", 1_700_000_000 + i * 10));
+    let plain = |i: i64, user: &str| {
+        Rc::new(Message {
+            ts: t(i),
+            user: Some(UserId::from(user)),
+            text: format!("msg {i}"),
+            ..Default::default()
+        })
+    };
+    let ghost = |i: i64, reply_count: Option<u32>| {
+        let mut msg = Message {
+            ts: t(i),
+            user: Some(UserId::from("U0ALICE")),
+            text: format!("deleted {i}"),
+            reply_count,
+            ..Default::default()
+        };
+        msg.extra.insert(
+            crate::bridge::DELETED_EXTRA_KEY.to_owned(),
+            serde_json::Value::Bool(true),
+        );
+        Rc::new(msg)
+    };
+    let join = |i: i64, user: &str| {
+        Rc::new(Message {
+            ts: t(i),
+            user: Some(UserId::from(user)),
+            subtype: Some(MessageSubtype::ChannelJoin),
+            ..Default::default()
+        })
+    };
+
+    // 1. Removing a message immediately before a hidden deleted ghost must keep `prev_was_splice`
+    //    armed across the hidden ghost so the next *visible* row is remeasured.
+    let prev = vec![plain(0, "U0ALICE"), ghost(1, None), plain(2, "U0ALICE")];
+    let next = vec![ghost(1, None), plain(2, "U0ALICE")];
+    let diff = diff_sorted_history(&prev, &next, false);
+    assert!(
+        diff.remeasure.contains(&1),
+        "visible row after hidden deleted ghost must be remeasured when preceding row is spliced: {:?}",
+        diff.remeasure
+    );
+
+    // 2. A deleted ghost flipping `reply_count` 0 <-> >0 toggles visibility (hidden <-> visible)
+    //    and must arm remeasurement for the next visible row too.
+    let prev_flip = vec![plain(0, "U0ALICE"), ghost(1, Some(0)), plain(2, "U0ALICE")];
+    let next_flip = vec![plain(0, "U0ALICE"), ghost(1, Some(2)), plain(2, "U0ALICE")];
+    let diff_flip = diff_sorted_history(&prev_flip, &next_flip, false);
+    assert!(
+        diff_flip.remeasure.contains(&1) && diff_flip.remeasure.contains(&2),
+        "ghost reply_count 0 -> >0 flip must remeasure both the ghost and the next visible row: {:?}",
+        diff_flip.remeasure
+    );
+
+    // 3. Splicing (inserting or removing) a later join after an adjacent membership run must
+    //    remeasure the head of that membership run so its `"and N others joined"` label updates.
+    let prev_join = vec![join(0, "U0ALICE"), join(1, "U0BOB"), plain(3, "U0ALICE")];
+    let next_join_mid = vec![
+        join(0, "U0ALICE"),
+        join(1, "U0BOB"),
+        join(2, "U0CAROL"),
+        plain(3, "U0ALICE"),
+    ];
+    let diff_join_mid = diff_sorted_history(&prev_join, &next_join_mid, false);
+    assert!(
+        diff_join_mid.remeasure.contains(&0),
+        "inserting a join into a membership run must remeasure the run head (index 0): {:?}",
+        diff_join_mid.remeasure
+    );
+
+    // Tail append of a join also remeasures the head of the preceding membership run.
+    let prev_tail = vec![join(0, "U0ALICE"), join(1, "U0BOB")];
+    let next_tail = vec![join(0, "U0ALICE"), join(1, "U0BOB"), join(2, "U0CAROL")];
+    let diff_tail = diff_sorted_history(&prev_tail, &next_tail, false);
+    assert!(
+        diff_tail.remeasure.contains(&0),
+        "appending a join at tail must remeasure the membership run head (index 0): {:?}",
+        diff_tail.remeasure
+    );
+
+    // Removing a join from the membership run also remeasures the run head.
+    let diff_rm = diff_sorted_history(&next_tail, &prev_tail, false);
+    assert!(
+        diff_rm.remeasure.contains(&0),
+        "removing a join from a membership run must remeasure the run head (index 0): {:?}",
+        diff_rm.remeasure
+    );
+
+    // 4. Splice before a folded membership line keeps `prev_was_splice` armed across the folded
+    //    line so the next visible row after the folded line is remeasured.
+    let prev_folded = vec![
+        join(0, "U0ALICE"),
+        plain(1, "U0BOB"),
+        join(2, "U0CAROL"),
+        plain(3, "U0ALICE"),
+    ];
+    let next_folded = vec![join(0, "U0ALICE"), join(2, "U0CAROL"), plain(3, "U0ALICE")];
+    let diff_folded = diff_sorted_history(&prev_folded, &next_folded, false);
+    assert!(
+        diff_folded.remeasure.contains(&0)
+            && diff_folded.remeasure.contains(&1)
+            && diff_folded.remeasure.contains(&2),
+        "removing separator between joins must remeasure run head, newly folded join, and next visible row: {:?}",
+        diff_folded.remeasure
+    );
+}

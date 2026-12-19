@@ -190,15 +190,64 @@ impl App {
         }
     }
 
-    /// Put the shown workspace's Later items on its message views' saved markers.
+    /// Persist `workspace`'s standalone personal to-dos and moved-to-todo keys to SQLite
+    /// `local_state` off the UI thread (`P2-3`).
+    pub(super) fn persist_later_todos(&self, workspace: usize, cx: &mut Context<Self>) {
+        let Some(bridge) = self.workspace_bridge(workspace) else {
+            return;
+        };
+        let (Some(store), Some(team)) = (bridge.store().cloned(), bridge.team_id().cloned()) else {
+            return;
+        };
+        let json = self.later.read(cx).export_local_todos(workspace);
+        cx.background_executor()
+            .spawn(async move {
+                let Ok(mut store) = store.lock() else {
+                    return;
+                };
+                if let Err(e) = store.set_local(&team, crate::later::LATER_TODOS_LOCAL_KEY, &json) {
+                    tracing::warn!(error = %e, "could not persist local later to-dos");
+                }
+            })
+            .detach();
+    }
+
+    /// Hydrate `workspace`'s persisted personal to-dos and moved-to-todo keys from SQLite
+    /// `local_state` once per workspace (`P2-3`).
+    pub(super) fn hydrate_later_todos(&mut self, workspace: usize, cx: &mut Context<Self>) {
+        if self.later.read(cx).todos_hydrated(workspace) {
+            return;
+        }
+        let raw = self.workspace_bridge(workspace).and_then(|bridge| {
+            let team = bridge.team_id()?;
+            let store = bridge.read_store_clone()?;
+            let guard = store.lock().ok()?;
+            guard
+                .local(team, crate::later::LATER_TODOS_LOCAL_KEY)
+                .ok()
+                .flatten()
+        });
+        self.later.update(cx, |later, cx| {
+            later.mark_todos_hydrated(workspace);
+            if let Some(json) = raw {
+                later.import_local_todos(workspace, &json, cx);
+            }
+        });
+    }
+
+    /// Put the shown workspace's Later items on its message views' and FilesPage's saved markers.
     pub(super) fn sync_saved(&mut self, cx: &mut Context<Self>) {
-        let saved: HashSet<Ts> = self
-            .later
-            .read(cx)
-            .saved_in(self.workspace)
-            .into_iter()
-            .map(|(_, ts)| ts)
-            .collect();
+        self.hydrate_later_todos(self.workspace, cx);
+        let (saved, saved_files) = {
+            let later = self.later.read(cx);
+            let saved: HashSet<Ts> = later
+                .saved_in(self.workspace)
+                .into_iter()
+                .map(|(_, ts)| ts)
+                .collect();
+            let saved_files = later.saved_files_in(self.workspace);
+            (saved, saved_files)
+        };
         self.messages
             .update(cx, |list, cx| list.replace_saved(saved.clone(), cx));
         self.thread
@@ -207,6 +256,8 @@ impl App {
             .update(cx, |threads, cx| threads.replace_saved(saved.clone(), cx));
         self.unreads
             .update(cx, |unreads, cx| unreads.replace_saved(saved, cx));
+        self.files_page
+            .update(cx, |fp, cx| fp.replace_saved_files(saved_files, cx));
     }
 
     pub(super) fn sync_later_count(&mut self, cx: &mut Context<Self>) {
@@ -238,19 +289,90 @@ impl App {
     }
 
     /// Map live `saved.list` rows into [`LaterItem`]s using `fixtures` (falling back to the
-    /// workspace's channel/user names when a message body was not returned by `messages.list`).
+    /// workspace's channel/user names when a message body was not returned by `messages.list`,
+    /// and populating saved-file metadata when `item.ts` is empty).
     pub(super) fn apply_saved_loaded(
         &mut self,
         workspace: usize,
         items: &[slackless_core::api::SavedItem],
         cx: &mut Context<Self>,
     ) {
+        self.hydrate_later_todos(workspace, cx);
         let Some(fixtures) = self.workspace_fixtures(workspace) else {
             return;
         };
         let mapped: Vec<crate::later::LaterItem> = items
             .iter()
             .map(|item| {
+                let state = match item.state {
+                    slackless_core::api::SavedItemState::InProgress => {
+                        crate::later::LaterState::InProgress
+                    }
+                    slackless_core::api::SavedItemState::Archived => {
+                        crate::later::LaterState::Archived
+                    }
+                    slackless_core::api::SavedItemState::Completed => {
+                        crate::later::LaterState::Completed
+                    }
+                };
+                if item.ts.as_str().is_empty() {
+                    let file_meta = item.file.clone().or_else(|| {
+                        fixtures
+                            .messages
+                            .values()
+                            .flatten()
+                            .flat_map(|m| m.files.iter())
+                            .find(|f| f.id.as_str() == item.channel.as_str())
+                            .cloned()
+                    });
+                    let title = file_meta
+                        .as_ref()
+                        .and_then(|f| {
+                            f.title
+                                .as_deref()
+                                .filter(|s| !s.is_empty())
+                                .or(f.name.as_deref().filter(|s| !s.is_empty()))
+                        })
+                        .unwrap_or("Saved file")
+                        .to_owned();
+                    let owner = file_meta
+                        .as_ref()
+                        .and_then(|f| f.user.as_ref())
+                        .map(|u| fixtures.user_name(u))
+                        .filter(|name| !name.is_empty());
+                    let label = match owner {
+                        Some(owner) => format!("File · {owner}"),
+                        None => "File".to_owned(),
+                    };
+                    let text = file_meta
+                        .as_ref()
+                        .and_then(|f| {
+                            f.pretty_type
+                                .as_deref()
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| {
+                                    f.name
+                                        .as_deref()
+                                        .filter(|n| !n.is_empty() && *n != title.as_str())
+                                })
+                                .or(f.filetype.as_deref().filter(|s| !s.is_empty()))
+                                .map(str::to_owned)
+                        })
+                        .unwrap_or_default();
+                    return crate::later::LaterItem {
+                        workspace,
+                        channel: item.channel.clone(),
+                        ts: item.ts.clone(),
+                        label,
+                        author: title,
+                        text,
+                        state,
+                        due: item.date_due,
+                        fired: false,
+                        is_todo: false,
+                        file: file_meta,
+                    };
+                }
                 let label = fixtures
                     .conversation(&item.channel)
                     .map(|c| fixtures.conversation_label(c))
@@ -268,17 +390,6 @@ impl App {
                     }
                     None => ("Saved message".to_owned(), String::new()),
                 };
-                let state = match item.state {
-                    slackless_core::api::SavedItemState::InProgress => {
-                        crate::later::LaterState::InProgress
-                    }
-                    slackless_core::api::SavedItemState::Archived => {
-                        crate::later::LaterState::Archived
-                    }
-                    slackless_core::api::SavedItemState::Completed => {
-                        crate::later::LaterState::Completed
-                    }
-                };
                 crate::later::LaterItem {
                     workspace,
                     channel: item.channel.clone(),
@@ -290,6 +401,7 @@ impl App {
                     due: item.date_due,
                     fired: false,
                     is_todo: false,
+                    file: None,
                 }
             })
             .collect();

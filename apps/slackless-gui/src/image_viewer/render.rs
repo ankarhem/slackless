@@ -8,7 +8,7 @@ use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     Context, FontWeight, InteractiveElement as _, IntoElement, MouseButton, MouseMoveEvent,
     MouseUpEvent, ParentElement as _, Render, ScrollDelta, ScrollEvent, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    StatefulInteractiveElement as _, Styled as _, Window, canvas, div, px,
 };
 
 use crate::avatars;
@@ -28,14 +28,23 @@ impl Render for ImageViewer {
         let content = div()
             .id("image-viewer")
             .occlude()
-            .on_mouse_move(cx.listener(|viewer, event: &MouseMoveEvent, _, cx| {
-                if viewer.is_dragging_pdf_selection() {
+            .on_mouse_move(cx.listener(|viewer, event: &MouseMoveEvent, window, cx| {
+                if viewer.is_panning_image() {
+                    if event.pressed_button == Some(MouseButton::Left) {
+                        viewer.update_image_pan(event.position, window, cx);
+                    } else {
+                        viewer.end_image_pan(cx);
+                    }
+                } else if viewer.is_dragging_pdf_selection() {
                     viewer.pdf_mouse_move(event.position, cx);
                 }
             }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|viewer, _: &MouseUpEvent, _, cx| {
+                    if viewer.is_panning_image() {
+                        viewer.end_image_pan(cx);
+                    }
                     if viewer.is_dragging_pdf_selection() {
                         viewer.pdf_mouse_up(cx);
                     }
@@ -196,15 +205,15 @@ impl ImageViewer {
         let prev_enabled = self.index > 0;
         let next_enabled = self.index + 1 < self.images.len();
         let stage = self.render_stage(chrome, video, window, cx);
+        let minimap = self.render_pdf_minimap(chrome, cx);
         let stage_gutter = if multiple { ARROW_GUTTER } else { 16.0 };
+        let viewport_bounds = self.image_viewport_bounds.clone();
         h_flex()
             .flex_1()
             .min_h_0()
             .w_full()
             .py(px(8.))
-            .when_some(self.render_pdf_minimap(chrome, cx), |row, minimap| {
-                row.child(minimap)
-            })
+            .when_some(minimap, |row, minimap| row.child(minimap))
             .child(
                 div()
                     .flex_1()
@@ -217,7 +226,26 @@ impl ImageViewer {
                     .px(px(stage_gutter))
                     .overflow_hidden()
                     .image_cache(self.image_cache.clone())
-                    .child(stage)
+                    .child(
+                        div()
+                            .size_full()
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .overflow_hidden()
+                            .child(
+                                canvas(
+                                    move |bounds, _, _| {
+                                        viewport_bounds.set(bounds);
+                                    },
+                                    |_, (), _, _| {},
+                                )
+                                .absolute()
+                                .inset_0(),
+                            )
+                            .child(stage),
+                    )
                     .when(multiple, |body| {
                         body.child(
                             div()

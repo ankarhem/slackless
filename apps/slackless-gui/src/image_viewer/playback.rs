@@ -83,6 +83,16 @@ pub(super) struct VideoPlayback {
     pub(super) tick_task: Option<Task<()>>,
 }
 
+/// Cache key for laid-out PDF page rectangles (`(zoom, stage_w, stage_h)` in IEEE-754 bits plus
+/// `page_count` so document loads or test mutations automatically invalidate stale layouts).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PdfPageLayoutKey {
+    pub(super) zoom_bits: u32,
+    pub(super) stage_w_bits: u32,
+    pub(super) stage_h_bits: u32,
+    pub(super) page_count: usize,
+}
+
 /// A PDF's parsed document, page geometry, scroll handle, and lazily rendered page textures.
 pub(super) struct PdfPlayback {
     /// True while downloading and parsing the PDF document itself.
@@ -91,6 +101,10 @@ pub(super) struct PdfPlayback {
     pub(super) doc: Option<PdfDoc>,
     /// Visual `(width_pt, height_pt)` of every page in PDF points (`0..page_count`).
     pub(super) page_dims: Vec<(f32, f32)>,
+    /// Cached laid-out main-stage page rectangles keyed by `(zoom, stage_w, stage_h, page_count)`.
+    pub(super) cached_page_layout: Option<(PdfPageLayoutKey, Rc<Vec<super::pdf::PdfPageRect>>)>,
+    /// Cached laid-out left minimap thumbnail geometries keyed by `page_count`.
+    pub(super) cached_minimap_layout: Option<(usize, Rc<Vec<super::pdf::PdfMinimapItem>>)>,
     /// Zero-based index of the page currently in view (synced with scroll and pager buttons).
     pub(super) page_index: u32,
     /// Known total page count.
@@ -106,7 +120,9 @@ pub(super) struct PdfPlayback {
     pub(super) page_bounds: HashMap<u32, Rc<Cell<Bounds<Pixels>>>>,
     /// Active text selection across one or more PDF pages.
     pub(super) selection: Option<PdfTextSelection>,
-    /// In-flight page rasterizations (`(page_index, render_tier_w)`).
+    /// Legacy test-only override used by existing `image_viewer/tests.rs` rendering-state coverage;
+    /// production code tracks in-flight renders exclusively in `render_tasks`.
+    #[cfg(test)]
     pub(super) rendering: HashSet<(u32, u32)>,
     /// In-flight minimap thumbnail rasterizations (`page_index`).
     pub(super) rendering_thumbs: HashSet<u32>,
@@ -123,12 +139,74 @@ pub(super) struct PdfPlayback {
     pub(super) last_synced_minimap_page: Option<u32>,
     /// Pending document fetch/open task (dropped on close or item switch to cancel).
     pub(super) _doc_task: Option<Task<()>>,
-    /// Active per-page render tasks (dropped on close or item switch to cancel).
-    pub(super) render_tasks: HashMap<u32, Task<()>>,
+    /// Active per-page render tasks keyed by `page_index`, storing `(render_tier_w, task)`.
+    /// Replacing an entry cancels the superseded tier's task cleanly without leaving stale
+    /// in-flight markers behind.
+    pub(super) render_tasks: HashMap<u32, (u32, Task<()>)>,
     /// Active per-page minimap thumbnail render tasks (dropped on close or item switch).
     pub(super) thumb_tasks: HashMap<u32, Task<()>>,
     /// Active per-page text extraction tasks (dropped on close or item switch to cancel).
     pub(super) text_tasks: HashMap<u32, Task<()>>,
+}
+
+impl PdfPlayback {
+    /// Whether `page_ix` currently has an in-flight render task at `tier_w`.
+    pub(super) fn is_rendering_page_at_tier(&self, page_ix: u32, tier_w: u32) -> bool {
+        self.render_tasks
+            .get(&page_ix)
+            .is_some_and(|(active_tier, _)| *active_tier == tier_w)
+    }
+
+    /// Whether `page_ix` currently has any in-flight page rasterization.
+    pub(super) fn is_rendering_page(&self, page_ix: u32) -> bool {
+        #[cfg(test)]
+        if self.rendering.iter().any(|&(p, _)| p == page_ix) {
+            return true;
+        }
+        self.render_tasks.contains_key(&page_ix)
+    }
+
+    /// Cached main-stage page layout for `(stage_w, stage_h, zoom)`, recomputed only when
+    /// viewport size, zoom level, or page count changes.
+    pub(super) fn page_layout(
+        &mut self,
+        stage_w: f32,
+        stage_h: f32,
+        zoom: f32,
+    ) -> Rc<Vec<super::pdf::PdfPageRect>> {
+        let key = PdfPageLayoutKey {
+            zoom_bits: zoom.to_bits(),
+            stage_w_bits: stage_w.to_bits(),
+            stage_h_bits: stage_h.to_bits(),
+            page_count: self.page_dims.len(),
+        };
+        if let Some((cached_key, cached)) = &self.cached_page_layout
+            && *cached_key == key
+        {
+            return Rc::clone(cached);
+        }
+        let computed = Rc::new(super::pdf::pdf_page_layout(
+            &self.page_dims,
+            stage_w,
+            stage_h,
+            zoom,
+        ));
+        self.cached_page_layout = Some((key, Rc::clone(&computed)));
+        computed
+    }
+
+    /// Cached left minimap layout, recomputed only when `page_dims` changes.
+    pub(super) fn minimap_layout(&mut self) -> Rc<Vec<super::pdf::PdfMinimapItem>> {
+        let len = self.page_dims.len();
+        if let Some((cached_len, cached)) = &self.cached_minimap_layout
+            && *cached_len == len
+        {
+            return Rc::clone(cached);
+        }
+        let computed = Rc::new(super::pdf::pdf_minimap_layout(&self.page_dims));
+        self.cached_minimap_layout = Some((len, Rc::clone(&computed)));
+        computed
+    }
 }
 
 impl ImageViewer {

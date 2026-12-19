@@ -330,6 +330,7 @@ impl App {
                     .and_then(|e| e.pronouns.clone())
             })
             .unwrap_or_default();
+        let initial_pronouns_trimmed = initial_pronouns.trim().to_owned();
         let initial_tz = me.as_ref().and_then(|u| u.tz.clone()).unwrap_or_default();
 
         let display_in = cx.new(|cx| {
@@ -461,6 +462,7 @@ impl App {
             let show_pronouns_toggle = {
                 let flag = show_pronouns_state.clone();
                 gpui_kit::component::checkbox::Checkbox::new("profile-show-pronouns")
+                    .debug_selector(|| "profile-show-pronouns".to_owned())
                     .label("Display pronouns on my profile")
                     .checked(show_pronouns_val)
                     .on_click(move |checked, window, _| {
@@ -478,6 +480,7 @@ impl App {
                 loaded_fields.clone(),
                 loaded_locks.clone(),
             );
+            let initial_pronouns_save = initial_pronouns_trimmed.clone();
             let (d_locked, t_locked, p_locked, pr_locked, tz_locked) = (
                 display_lock.is_some(),
                 title_lock.is_some(),
@@ -684,18 +687,17 @@ impl App {
                                             .then(|| t_save.read(cx).value().trim().to_owned()),
                                         phone: (!p_locked)
                                             .then(|| p_save.read(cx).value().trim().to_owned()),
-                                        pronouns: (!pr_locked).then(|| {
-                                            if show_pr {
-                                                pronouns_val.clone()
-                                            } else {
-                                                String::new()
-                                            }
-                                        }),
+                                        pronouns: (!pr_locked
+                                            && pronouns_val != initial_pronouns_save)
+                                            .then(|| pronouns_val.clone()),
                                         tz: (!tz_locked && !tz_val.is_empty()).then_some(tz_val),
                                         ..Default::default()
                                     };
                                     if let Some(app) = this_save.upgrade() {
                                         app.update(cx, |app, cx| {
+                                            if app.workspace_epoch != origin_epoch {
+                                                return;
+                                            }
                                             let me_id = app.fixtures.self_user.clone();
                                             app.profile.update(cx, |profile, cx| {
                                                 profile.set_show_pronouns(show_pr, cx);
@@ -719,14 +721,21 @@ impl App {
                                                         cx,
                                                     );
                                                 });
-                                                if let Some(write) =
-                                                    app.bridge.remember(&SETTINGS, &settings)
+                                                if let Some(ref mut saved) = app.saved_settings {
+                                                    saved.show_pronouns = show_pr;
+                                                }
+                                                if let Some(write) = app
+                                                    .workspace_bridge(origin_ws)
+                                                    .and_then(|b| b.remember(&SETTINGS, &settings))
                                                 {
                                                     cx.background_executor().spawn(write).detach();
                                                 }
                                             }
-                                            if !app.fixtures.sample {
-                                                app.bridge.send(WorkspaceCommand::UpdateProfile {
+                                            if !app.fixtures.sample
+                                                && let Some(bridge) =
+                                                    app.workspace_bridge(origin_ws)
+                                            {
+                                                bridge.send(WorkspaceCommand::UpdateProfile {
                                                     update,
                                                 });
                                             }
@@ -1200,6 +1209,188 @@ mod tests {
             let app = app.read(cx);
             assert!(app.profile_hover.card.is_none());
             assert!(app.link_hover.card.as_ref() == Some(&link_trigger));
+        });
+    }
+
+    #[::gpui::test]
+    fn profile_editor_unchecking_show_pronouns_preserves_server_pronouns_and_guards_workspace_epoch(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::sync::Mutex;
+
+        use gpui_kit::base::Root;
+        use slackless_core::auth::Session;
+        use slackless_core::store::Store;
+        use slackless_core::types::{Profile, TeamId, User};
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+
+        let team_id = TeamId::from("T0PROF");
+        let me_id = UserId::from("U0ME");
+        let (bridge, core) = cx.update(|cx| {
+            let mut store = Store::open_in_memory().expect("in-memory store");
+            store
+                .upsert_team(
+                    &team_id,
+                    &Team {
+                        id: team_id.clone(),
+                        name: "Profile Co".into(),
+                        domain: "profileco".into(),
+                        ..Default::default()
+                    },
+                )
+                .expect("upsert team");
+            store
+                .upsert_conversation(
+                    &team_id,
+                    &Conversation {
+                        id: ChannelId::from("C0GEN"),
+                        name: Some("general".into()),
+                        is_channel: true,
+                        is_member: true,
+                        ..Default::default()
+                    },
+                )
+                .expect("upsert channel");
+            store
+                .upsert_users(
+                    &team_id,
+                    &[User {
+                        id: me_id.clone(),
+                        name: "self.user".into(),
+                        real_name: Some("Self User".into()),
+                        profile: Profile {
+                            display_name: Some("Self".into()),
+                            pronouns: Some("they/them".into()),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }],
+                )
+                .expect("upsert self user");
+            let session = Session {
+                team_id: team_id.clone(),
+                user_id: me_id.clone(),
+                workspace_url: "https://profileco.slack.com".into(),
+                xoxc_token: "xoxc-test".into(),
+                d_cookie: "xoxd-test".into(),
+            };
+            CoreBridge::test_harness(session, Arc::new(Mutex::new(store)), cx)
+        });
+        let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+
+        let slot: Rc<RefCell<Option<Entity<App>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new(Arc::new(fx), bridge, window, cx);
+            *slot_in.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = slot.borrow_mut().take().expect("App");
+        let _ = core.drain_commands();
+
+        // (a) Unchecking "Display pronouns on my profile" must NOT send `pronouns: Some("")`,
+        //     and must sync `settings.show_pronouns` and `saved_settings.show_pronouns`.
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                let cur = app.preferences.read(cx).settings().clone();
+                assert!(cur.show_pronouns, "show_pronouns defaults to true");
+                app.saved_settings = Some(cur);
+                app.open_profile_editor(window, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        let cb_pt = vcx
+            .debug_bounds("profile-show-pronouns")
+            .expect("profile-show-pronouns checkbox")
+            .center();
+        vcx.simulate_click(cb_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        let save_pt = vcx
+            .debug_bounds("profile-edit-save")
+            .expect("profile-edit-save button")
+            .center();
+        vcx.simulate_click(save_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+
+        let cmds = core.drain_commands();
+        let update_cmd = cmds.iter().find_map(|c| match c {
+            Command::Workspace(WorkspaceCommand::UpdateProfile { update }) => Some(update),
+            _ => None,
+        });
+        let update = update_cmd.expect("Save Changes must emit UpdateProfile");
+        assert_ne!(
+            update.pronouns.as_deref(),
+            Some(""),
+            "unchecking Display pronouns must NOT wipe server pronouns with empty string: {update:?}"
+        );
+        assert!(
+            update.pronouns.is_none(),
+            "unchanged pronouns field should be omitted from UpdateProfile: {update:?}"
+        );
+        vcx.update(|_, cx| {
+            let app_ref = app.read(cx);
+            assert!(
+                !app_ref.preferences.read(cx).settings().show_pronouns,
+                "local show_pronouns setting must be unchecked"
+            );
+            assert_eq!(
+                app_ref.saved_settings.as_ref().map(|s| s.show_pronouns),
+                Some(false),
+                "saved_settings.show_pronouns must stay in sync"
+            );
+            let (stored_pr, _) = app_ref.profile.read(cx).loaded_profile(&me_id);
+            assert_eq!(
+                stored_pr.as_deref(),
+                Some("they/them"),
+                "local profile pronouns must be retained when merely hiding display"
+            );
+        });
+
+        // (b) Save Changes after a workspace_epoch change must be ignored (no UpdateProfile).
+        let _ = core.drain_commands();
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.open_profile_editor(window, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        let cb_pt = vcx
+            .debug_bounds("profile-show-pronouns")
+            .expect("profile-show-pronouns checkbox")
+            .center();
+        vcx.simulate_click(cb_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            app.update(cx, |app, _| {
+                app.workspace_epoch = app.workspace_epoch.wrapping_add(1);
+            });
+        });
+        let save_pt = vcx
+            .debug_bounds("profile-edit-save")
+            .expect("profile-edit-save button")
+            .center();
+        vcx.simulate_click(save_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+
+        let stale_cmds = core.drain_commands();
+        assert!(
+            !stale_cmds.iter().any(|c| matches!(
+                c,
+                Command::Workspace(WorkspaceCommand::UpdateProfile { .. })
+            )),
+            "Save Changes after workspace_epoch change must NOT send UpdateProfile: {stale_cmds:?}"
+        );
+        vcx.update(|_, cx| {
+            assert!(
+                !app.read(cx).preferences.read(cx).settings().show_pronouns,
+                "stale Save Changes must NOT mutate preferences after workspace_epoch change"
+            );
         });
     }
 }

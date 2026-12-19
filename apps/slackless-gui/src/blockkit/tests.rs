@@ -391,6 +391,8 @@ fn filtered_conversations_supports_private_im_mpim_and_exclude_bot_users() {
             is_private: true,
             ..Default::default()
         },
+    ];
+    fixtures.dms = vec![
         Conversation {
             id: ChannelId::from("D_HUM"),
             is_im: true,
@@ -407,6 +409,13 @@ fn filtered_conversations_supports_private_im_mpim_and_exclude_bot_users() {
             id: ChannelId::from("G_MPIM"),
             name: Some("mpdm-a-b".into()),
             is_mpim: true,
+            ..Default::default()
+        },
+        // Duplicate of a channel id must be deduplicated cleanly.
+        Conversation {
+            id: ChannelId::from("C_PUB"),
+            name: Some("pub".into()),
+            is_channel: true,
             ..Default::default()
         },
     ];
@@ -438,6 +447,10 @@ fn filtered_conversations_supports_private_im_mpim_and_exclude_bot_users() {
             "conversations_select"
         ),
         vec!["G_MPIM"]
+    );
+    assert_eq!(
+        ids(&json!({}), "conversations_select"),
+        vec!["C_PUB", "G_PRIV", "D_HUM", "D_BOT", "G_MPIM"]
     );
     assert_eq!(ids(&json!({}), "channels_select"), vec!["C_PUB"]);
 }
@@ -3926,4 +3939,645 @@ fn feedback_icon_file_input_dispatch_text_and_image_block_work(cx: &mut gpui::Te
             "log_button and log_attachment_action must emit toast notifications"
         );
     });
+}
+
+#[test]
+fn kit_cx_nested_shares_strictly_increasing_document_order() {
+    let fixtures = Arc::new(crate::fixtures::load());
+    let root_ts = Ts::from("1700000100.123456");
+    let kcx = KitCx::new(&fixtures, None, &root_ts);
+
+    let (_, o0) = kcx.text_theme();
+    let cell0_ts = Ts::new(format!("{}-t0r0c0", root_ts.as_str()));
+    let cell1_ts = Ts::new(format!("{}-t0r0c1", root_ts.as_str()));
+    let nested_cell0 = kcx.nested(&fixtures, None, &cell0_ts);
+    let nested_cell1 = kcx.nested(&fixtures, None, &cell1_ts);
+    let (_, o1) = nested_cell0.text_theme();
+    let (_, o2) = nested_cell1.text_theme();
+    let (_, o3) = kcx.text_theme();
+    let att_ts = Ts::new(format!("{}-att0", root_ts.as_str()));
+    let nested_att = kcx.nested(&fixtures, None, &att_ts);
+    let (_, o4) = nested_att.text_theme();
+    let (_, o5) = nested_att.text_theme();
+
+    let orders = [o0, o1, o2, o3, o4, o5];
+    for pair in orders.windows(2) {
+        assert!(
+            pair[0] < pair[1],
+            "nested KitCx orders must strictly increase: {orders:?}"
+        );
+    }
+    assert_eq!(o5 - o0, 5 * THEME_ORDER_STRIDE);
+}
+
+#[gpui::test]
+fn collect_modal_state_errors_handles_datetimepicker_required_optional_initial_and_override(
+    cx: &mut gpui::TestAppContext,
+) {
+    let ts = Ts::from("modal-dtp");
+    let blocks = vec![
+        json!({
+            "type": "input",
+            "block_id": "b_req",
+            "label": { "type": "plain_text", "text": "Start" },
+            "element": { "type": "datetimepicker", "action_id": "a_req" }
+        }),
+        json!({
+            "type": "input",
+            "block_id": "b_opt",
+            "optional": true,
+            "label": { "type": "plain_text", "text": "Reminder" },
+            "element": { "type": "datetimepicker", "action_id": "a_opt" }
+        }),
+        json!({
+            "type": "input",
+            "block_id": "b_init",
+            "label": { "type": "plain_text", "text": "Deadline" },
+            "element": {
+                "type": "datetimepicker",
+                "action_id": "a_init",
+                "initial_date_time": 1_700_000_000i64
+            }
+        }),
+    ];
+
+    let kit = cx.new(|_| BlockKitState::default());
+    cx.update(|cx| {
+        let errs = collect_modal_state_errors(&ts, &blocks, &kit, cx).unwrap_err();
+        assert!(
+            errs.contains_key("b_req"),
+            "missing required datetimepicker must report block error; got {errs:?}"
+        );
+        assert!(!errs.contains_key("b_opt"));
+        assert!(!errs.contains_key("b_init"));
+    });
+
+    kit.update(cx, |st, _| {
+        st.choices
+            .insert("modal-dtp/b_req/a_req".into(), "1700086400".into());
+    });
+    cx.update(|cx| {
+        let values = collect_modal_state_errors(&ts, &blocks, &kit, cx).expect("valid modal");
+        assert_eq!(values["b_req"]["a_req"]["type"], "datetimepicker");
+        assert_eq!(
+            values["b_req"]["a_req"]["selected_date_time"],
+            json!(1_700_086_400i64)
+        );
+        assert_eq!(values["b_opt"]["a_opt"]["type"], "datetimepicker");
+        assert_eq!(values["b_opt"]["a_opt"]["selected_date_time"], Json::Null);
+        assert_eq!(values["b_init"]["a_init"]["type"], "datetimepicker");
+        assert_eq!(
+            values["b_init"]["a_init"]["selected_date_time"],
+            json!(1_700_000_000i64)
+        );
+    });
+}
+
+#[gpui::test]
+fn button_with_url_and_overflow_url_route_through_link_handler(cx: &mut gpui::TestAppContext) {
+    use gpui::{Context, Modifiers, Render, Window};
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let fixtures = Arc::new(crate::fixtures::load());
+    let kit = cx.new(|_| BlockKitState::default());
+    let routed: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let routed_cb = routed.clone();
+    let links: LinkHandler = Rc::new(move |target, _, _| {
+        if let LinkTarget::Url(url) = target {
+            routed_cb.borrow_mut().push(url.to_string());
+        }
+    });
+
+    let blocks = vec![json!({
+        "type": "actions",
+        "block_id": "b_links",
+        "elements": [
+            {
+                "type": "button",
+                "action_id": "btn_perm",
+                "text": { "type": "plain_text", "text": "Open thread" },
+                "url": "https://acme.slack.com/archives/C0ENG/p1700000001000100"
+            },
+            {
+                "type": "overflow",
+                "action_id": "ov_url",
+                "options": [
+                    {
+                        "text": { "type": "plain_text", "text": "Open docs" },
+                        "value": "docs",
+                        "url": "slack://channel?team=T1&id=C0ENG"
+                    }
+                ]
+            }
+        ]
+    })];
+
+    struct LinkBtnHost {
+        fixtures: Arc<Fixtures>,
+        kit: Entity<BlockKitState>,
+        blocks: Vec<Json>,
+        links: LinkHandler,
+    }
+    impl Render for LinkBtnHost {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let ts = Ts::from("1700022222.000100");
+            let kcx =
+                KitCx::new(&self.fixtures, Some(&self.kit), &ts).with_links(self.links.clone());
+            div()
+                .size_full()
+                .p_4()
+                .child(render_raw_blocks(&self.blocks, &kcx, cx))
+        }
+    }
+
+    let win = cx.open_window(gpui::size(px(640.), px(400.)), move |window, cx| {
+        let host = cx.new(|_| LinkBtnHost {
+            fixtures,
+            kit,
+            blocks,
+            links,
+        });
+        gpui_kit::base::Root::new(host, window, cx)
+    });
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+
+    let btn_pt = vcx
+        .debug_bounds("bk-1700022222.000100/b_links/btn_perm")
+        .expect("url button renders")
+        .center();
+    vcx.simulate_click(btn_pt, Modifiers::default());
+    vcx.run_until_parked();
+
+    let ov_pt = vcx
+        .debug_bounds("bk-1700022222.000100/b_links/ov_url")
+        .expect("overflow menu renders")
+        .center();
+    vcx.simulate_click(ov_pt, Modifiers::default());
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    vcx.simulate_keystrokes("down enter");
+    vcx.run_until_parked();
+
+    assert_eq!(
+        routed.borrow().as_slice(),
+        &[
+            "https://acme.slack.com/archives/C0ENG/p1700000001000100",
+            "slack://channel?team=T1&id=C0ENG",
+        ],
+        "Block Kit URL button and overflow item must route through kcx.links"
+    );
+}
+
+#[gpui::test]
+fn legacy_external_select_without_on_suggest_opens_cached_options_and_disables_when_empty(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::{Context, Modifiers, Render, Window};
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let fixtures = Arc::new(crate::fixtures::load());
+    let ts = Ts::from("1700033333.000100");
+    let kit = cx.new(|_| {
+        let mut st = BlockKitState::default();
+        st.set_suggestions(
+            format!("{}-att-0-act-0", ts.as_str()),
+            vec![("Alice".into(), "alice".into())],
+        );
+        st
+    });
+    let message: Message = serde_json::from_value(json!({
+        "ts": ts.as_str(),
+        "bot_id": "B0LEGACY",
+        "attachments": [{
+            "id": 1,
+            "callback_id": "cb_ext_nosuggest",
+            "color": "good",
+            "title": "Owner",
+            "actions": [
+                {
+                    "id": "1",
+                    "name": "ext_cached",
+                    "text": "Pick cached",
+                    "type": "select",
+                    "data_source": "external"
+                },
+                {
+                    "id": "2",
+                    "name": "ext_empty",
+                    "text": "Pick empty",
+                    "type": "select",
+                    "data_source": "external"
+                }
+            ]
+        }]
+    }))
+    .expect("parse legacy attachment");
+
+    let dispatched: Rc<RefCell<Vec<actions::AttachmentActionClick>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let disp_cb = dispatched.clone();
+    let on_action: actions::ActionHandler = Rc::new(move |act, _, _| {
+        if let actions::MessageAction::AttachmentAction(click) = act {
+            disp_cb.borrow_mut().push(click);
+        }
+    });
+
+    struct ExtNoSuggestHost {
+        fixtures: Arc<Fixtures>,
+        kit: Entity<BlockKitState>,
+        message: Message,
+        on_action: actions::ActionHandler,
+    }
+    impl Render for ExtNoSuggestHost {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let kcx = KitCx::new(&self.fixtures, Some(&self.kit), &self.message.ts)
+                .dispatching_actions(self.on_action.clone());
+            div()
+                .size_full()
+                .p_4()
+                .children(attachments(&self.message, &kcx, cx))
+        }
+    }
+
+    let win = cx.open_window(gpui::size(px(640.), px(400.)), move |window, cx| {
+        let host = cx.new(|_| ExtNoSuggestHost {
+            fixtures,
+            kit,
+            message,
+            on_action,
+        });
+        gpui_kit::base::Root::new(host, window, cx)
+    });
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+
+    // Cached options without on_suggest must open a working dropdown and dispatch.
+    let cached_pt = vcx
+        .debug_bounds("bk-att-sel-1700033333.000100-att-0-act-0")
+        .expect("cached external select renders")
+        .center();
+    vcx.simulate_click(cached_pt, Modifiers::default());
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    vcx.simulate_keystrokes("down enter");
+    vcx.run_until_parked();
+    assert_eq!(dispatched.borrow().len(), 1);
+    assert_eq!(dispatched.borrow()[0].action["name"], "ext_cached");
+    assert_eq!(
+        dispatched.borrow()[0].action["selected_options"][0]["value"],
+        "alice"
+    );
+
+    // Empty options without on_suggest stays disabled and inert.
+    let empty_pt = vcx
+        .debug_bounds("bk-att-sel-1700033333.000100-att-0-act-1")
+        .expect("empty external select renders disabled")
+        .center();
+    vcx.simulate_click(empty_pt, Modifiers::default());
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    vcx.simulate_keystrokes("down enter");
+    vcx.run_until_parked();
+    assert_eq!(
+        dispatched.borrow().len(),
+        1,
+        "empty external select without on_suggest must remain inert"
+    );
+}
+
+#[gpui::test]
+fn image_blocks_without_block_id_collapse_independently(cx: &mut gpui::TestAppContext) {
+    use gpui::{Context, Modifiers, Render, Window};
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let fixtures = Arc::new(crate::fixtures::load());
+    let kit = cx.new(|_| BlockKitState::default());
+    let ts = Ts::from("1700044444.000100");
+    let blocks = vec![
+        json!({
+            "type": "image",
+            "title": { "type": "plain_text", "text": "Chart A" },
+            "image_url": "https://example.invalid/a.png",
+            "alt_text": "Chart A",
+            "image_width": 120,
+            "image_height": 80
+        }),
+        json!({
+            "type": "image",
+            "title": { "type": "plain_text", "text": "Chart B" },
+            "image_url": "https://example.invalid/b.png",
+            "alt_text": "Chart B",
+            "image_width": 120,
+            "image_height": 80
+        }),
+    ];
+
+    struct ImgHost {
+        fixtures: Arc<Fixtures>,
+        kit: Entity<BlockKitState>,
+        ts: Ts,
+        blocks: Vec<Json>,
+    }
+    impl Render for ImgHost {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let kcx = KitCx::new(&self.fixtures, Some(&self.kit), &self.ts);
+            div()
+                .size_full()
+                .p_4()
+                .child(render_raw_blocks(&self.blocks, &kcx, cx))
+        }
+    }
+
+    let kit_check = kit.clone();
+    let win = cx.open_window(gpui::size(px(640.), px(640.)), move |window, cx| {
+        let host = cx.new(|_| ImgHost {
+            fixtures,
+            kit,
+            ts,
+            blocks,
+        });
+        gpui_kit::base::Root::new(host, window, cx)
+    });
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let _ = window.draw(cx);
+    });
+
+    let title0 = vcx
+        .debug_bounds("img-title-1700044444.000100-img-0")
+        .expect("first image title must have index-scoped id");
+    let title1 = vcx
+        .debug_bounds("img-title-1700044444.000100-img-1")
+        .expect("second image title must have index-scoped id");
+    assert!(title1.origin.y > title0.origin.y);
+
+    // Collapsing only the first image must not collapse the second.
+    vcx.simulate_click(title0.center(), Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let collapsed = &kit_check.read(cx).collapsed;
+        assert!(collapsed.contains("1700044444.000100-img-0"));
+        assert!(!collapsed.contains("1700044444.000100-img-1"));
+    });
+}
+
+#[gpui::test]
+fn modal_inputs_clear_block_errors_on_mutation(cx: &mut gpui::TestAppContext) {
+    use gpui::{Context, Modifiers, Render, Window};
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let fixtures = Arc::new(crate::fixtures::load());
+    let ts = Ts::from("modal-errs");
+    let blocks = vec![
+        json!({
+            "type": "input",
+            "block_id": "b_dp",
+            "label": { "type": "plain_text", "text": "Due date" },
+            "element": { "type": "datepicker", "action_id": "a_dp", "initial_date": "2026-12-10" }
+        }),
+        json!({
+            "type": "input",
+            "block_id": "b_multi",
+            "label": { "type": "plain_text", "text": "Tags" },
+            "element": {
+                "type": "multi_static_select",
+                "action_id": "a_multi",
+                "options": [
+                    { "text": { "type": "plain_text", "text": "Urgent" }, "value": "urgent" }
+                ]
+            }
+        }),
+        json!({
+            "type": "input",
+            "block_id": "b_chk",
+            "label": { "type": "plain_text", "text": "Confirm" },
+            "element": {
+                "type": "checkboxes",
+                "action_id": "a_chk",
+                "options": [
+                    { "text": { "type": "plain_text", "text": "Ready" }, "value": "ready" }
+                ]
+            }
+        }),
+        json!({
+            "type": "input",
+            "block_id": "b_file",
+            "label": { "type": "plain_text", "text": "Files" },
+            "element": { "type": "file_input", "action_id": "a_file", "max_files": 2 }
+        }),
+    ];
+
+    let kit = cx.new(|_| {
+        let mut st = BlockKitState::default();
+        st.set_block_errors(HashMap::from([
+            ("b_dp".to_owned(), "Date required".to_owned()),
+            ("b_multi".to_owned(), "Tags required".to_owned()),
+            ("b_chk".to_owned(), "Check required".to_owned()),
+            ("b_file".to_owned(), "File required".to_owned()),
+        ]));
+        st.files.insert(
+            "modal-errs/b_file/a_file".to_owned(),
+            vec!["/tmp/old.txt".to_owned()],
+        );
+        st
+    });
+
+    struct ErrHost {
+        fixtures: Arc<Fixtures>,
+        kit: Entity<BlockKitState>,
+        ts: Ts,
+        blocks: Vec<Json>,
+    }
+    impl Render for ErrHost {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let kcx = KitCx::new(&self.fixtures, Some(&self.kit), &self.ts);
+            div()
+                .size_full()
+                .p_4()
+                .child(render_raw_blocks(&self.blocks, &kcx, cx))
+        }
+    }
+
+    let kit_check = kit.clone();
+    let win = cx.open_window(gpui::size(px(800.), px(1200.)), move |window, cx| {
+        let host = cx.new(|_| ErrHost {
+            fixtures,
+            kit,
+            ts,
+            blocks,
+        });
+        gpui_kit::base::Root::new(host, window, cx)
+    });
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+
+    // 1. Datepicker day pick clears b_dp error.
+    let dp_trigger = vcx
+        .debug_bounds("bk-modal-errs/b_dp/a_dp")
+        .expect("datepicker trigger")
+        .center();
+    vcx.simulate_click(dp_trigger, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let day15 = vcx
+        .debug_bounds("bk-cal-modal-errs/b_dp/a_dp-2026-12-15")
+        .expect("datepicker day 15")
+        .center();
+    vcx.simulate_click(day15, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            kit_check.read(cx).block_error("b_dp").is_none(),
+            "picking a date must clear b_dp block error"
+        );
+    });
+
+    // 2. multi_static_select toggle clears b_multi error.
+    let multi_trigger = vcx
+        .debug_bounds("bk-modal-errs/b_multi/a_multi")
+        .expect("multi select trigger")
+        .center();
+    vcx.simulate_click(multi_trigger, Modifiers::default());
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    vcx.simulate_keystrokes("down enter");
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("escape");
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            kit_check.read(cx).block_error("b_multi").is_none(),
+            "selecting an option in multi_static_select must clear b_multi block error"
+        );
+    });
+
+    // 3. checkboxes click clears b_chk error.
+    let chk_pt = vcx
+        .debug_bounds("bk-modal-errs/b_chk/a_chk-ready")
+        .expect("checkbox option")
+        .center();
+    vcx.simulate_click(chk_pt, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            kit_check.read(cx).block_error("b_chk").is_none(),
+            "toggling checkbox must clear b_chk block error"
+        );
+    });
+
+    // 4. file_input clear button clears b_file error; file pick also clears re-seeded b_file error.
+    let clear_pt = vcx
+        .debug_bounds("bk-file-clear-modal-errs/b_file/a_file")
+        .expect("file clear button")
+        .center();
+    vcx.simulate_click(clear_pt, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        assert!(
+            kit_check.read(cx).block_error("b_file").is_none(),
+            "clearing file_input must clear b_file block error"
+        );
+        kit_check.update(cx, |st, _| {
+            st.set_block_errors(HashMap::from([(
+                "b_file".to_owned(),
+                "File required again".to_owned(),
+            )]));
+        });
+        elements::apply_file_input_selection(
+            &kit_check,
+            "modal-errs/b_file/a_file".to_owned(),
+            vec![std::path::PathBuf::from("/tmp/new.pdf")],
+            2,
+            cx,
+        );
+        assert!(
+            kit_check.read(cx).block_error("b_file").is_none(),
+            "picking files in file_input must clear b_file block error"
+        );
+    });
+}
+
+#[test]
+fn convert_inline_markdown_preserves_balanced_parentheses_in_urls() {
+    assert_eq!(
+        standard_markdown_to_mrkdwn(
+            "See [Rust](https://en.wikipedia.org/wiki/Rust_(programming_language)) and [Go](https://go.dev)"
+        ),
+        "See <https://en.wikipedia.org/wiki/Rust_(programming_language)|Rust> and <https://go.dev|Go>"
+    );
+    assert_eq!(
+        standard_markdown_to_mrkdwn("[Nested](https://example.com/a_(b_(c)))"),
+        "<https://example.com/a_(b_(c))|Nested>"
+    );
+    // Unbalanced open paren stays literal instead of truncating.
+    assert_eq!(
+        standard_markdown_to_mrkdwn("[Broken](https://example.com/a_(b)"),
+        "[Broken](https://example.com/a_(b)"
+    );
+}
+
+#[test]
+fn selectable_users_excludes_deleted_users() {
+    use slackless_core::types::User;
+
+    let mut fixtures = crate::fixtures::load();
+    fixtures.users_mut().push(User {
+        id: UserId::from("U_ACTIVE_TEST"),
+        name: "active_user".into(),
+        deleted: false,
+        ..Default::default()
+    });
+    fixtures.users_mut().push(User {
+        id: UserId::from("U_DELETED_TEST"),
+        name: "deleted_user".into(),
+        deleted: true,
+        ..Default::default()
+    });
+
+    let ids: Vec<String> = elements::selectable_users(&fixtures)
+        .into_iter()
+        .map(|(_, id)| id)
+        .collect();
+    assert!(ids.iter().any(|id| id == "U_ACTIVE_TEST"));
+    assert!(
+        !ids.iter().any(|id| id == "U_DELETED_TEST"),
+        "deleted users must be excluded from users_select / multi_users_select"
+    );
 }

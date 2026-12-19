@@ -1,5 +1,7 @@
 //! Rendering for `SearchView`: header tabs/pills, empty states, and per-tab result lists.
 
+use std::borrow::Cow;
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_flex};
@@ -10,18 +12,24 @@ use gpui_kit::gpui::{
 };
 use slackless_core::search::{SearchHitKind, UnifiedSearchHit};
 use slackless_core::store::{SearchMode, SearchSort};
-use slackless_core::types::{ChannelId, Conversation, File, Message, Ts, User};
+use slackless_core::types::{ChannelId, File, Message, Ts};
 
-use super::query::transcript_match_excerpt;
+use super::query::transcript_match_excerpt_for_terms;
 use super::state::{SearchEvent, SearchScope, SearchSource, SearchTab, SearchView};
 use crate::messages::{list_stamp, message_row};
 
+/// Return the parent thread root when `message` is a thread reply (as opposed to a top-level
+/// message or thread root whose `thread_ts == ts`).
+fn reply_thread_ts(message: &Message) -> Option<Ts> {
+    message
+        .thread_ts
+        .as_ref()
+        .filter(|root| !root.as_str().is_empty() && **root != message.ts)
+        .cloned()
+}
+
 impl SearchView {
-    fn header(
-        &self,
-        matching_count: Option<usize>,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
+    fn header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let (muted, border, hover, foreground, link, secondary) = (
             theme.muted_foreground,
@@ -88,22 +96,13 @@ impl SearchView {
                 }
             }
             (SearchTab::Channels, _) => {
-                format!(
-                    "{} channels",
-                    matching_count.unwrap_or_else(|| self.matching_channels().len())
-                )
+                format!("{} channels", self.cached_channels.len())
             }
             (SearchTab::People, _) => {
-                format!(
-                    "{} people",
-                    matching_count.unwrap_or_else(|| self.matching_people().len())
-                )
+                format!("{} people", self.cached_people.len())
             }
             (SearchTab::Dms, _) => {
-                format!(
-                    "{} DMs",
-                    matching_count.unwrap_or_else(|| self.matching_dms().len())
-                )
+                format!("{} DMs", self.cached_dms.len())
             }
         };
 
@@ -161,7 +160,10 @@ impl SearchView {
                         div()
                             .truncate()
                             .font_weight(FontWeight::BOLD)
-                            .child(format!("Results for \u{201C}{}\u{201D}", self.query)),
+                            .child(format!(
+                                "Results for \u{201C}{}\u{201D}",
+                                self.display_query()
+                            )),
                     )
                     .child(div().text_xs().text_color(muted).child(summary))
                     .child(div().flex_1())
@@ -418,13 +420,14 @@ impl SearchView {
     }
 
     fn empty_state(&self, cx: &mut Context<Self>) -> Div {
+        let display_query = self.display_query();
         let (title, hint, offer_remote) = match (self.tab, self.source) {
             (SearchTab::Messages, SearchSource::Local) => {
                 if self.local_loading {
                     (
                         format!(
                             "Searching local archives for \u{201C}{}\u{201D}…",
-                            self.query
+                            display_query
                         ),
                         "Querying your local FTS5 archive index.",
                         false,
@@ -436,7 +439,7 @@ impl SearchView {
                     (
                         "Your local archive is empty".to_owned(),
                         "Messages you open are cached locally for instant offline search.",
-                        !self.fixtures.sample && !self.query.is_empty(),
+                        !self.fixtures.sample && self.has_active_query(),
                     )
                 } else if let Some(error) = &self.local_error {
                     (
@@ -444,7 +447,7 @@ impl SearchView {
                         "Check the query syntax and try again.",
                         false,
                     )
-                } else if self.query.is_empty() {
+                } else if !self.has_active_query() {
                     (
                         "Search your workspace".to_owned(),
                         "Type in the search bar and press Enter. Supports in:#ch, from:@user, -exclude, \"phrase\", has:file.",
@@ -452,7 +455,7 @@ impl SearchView {
                     )
                 } else {
                     (
-                        format!("No local matches for \u{201C}{}\u{201D}", self.query),
+                        format!("No local matches for \u{201C}{}\u{201D}", display_query),
                         "Local search only checks channels you've synced. Search Slack remotely for older history, unjoined channels, and files.",
                         !self.fixtures.sample,
                     )
@@ -461,7 +464,7 @@ impl SearchView {
             (SearchTab::Messages, SearchSource::Remote) => {
                 if self.remote_messages_loading {
                     (
-                        format!("Searching Slack for \u{201C}{}\u{201D}…", self.query),
+                        format!("Searching Slack for \u{201C}{}\u{201D}…", display_query),
                         "Querying Slack's full server index across workspace history and channels.",
                         false,
                     )
@@ -473,7 +476,7 @@ impl SearchView {
                     )
                 } else {
                     (
-                        format!("No Slack matches for \u{201C}{}\u{201D}", self.query),
+                        format!("No Slack matches for \u{201C}{}\u{201D}", display_query),
                         "Try fewer words, or narrow with in:#channel, from:@user, or -exclude.",
                         false,
                     )
@@ -482,7 +485,10 @@ impl SearchView {
             (SearchTab::Files, _) => {
                 if self.remote_files_loading {
                     (
-                        format!("Searching Slack files for \u{201C}{}\u{201D}…", self.query),
+                        format!(
+                            "Searching Slack files for \u{201C}{}\u{201D}…",
+                            display_query
+                        ),
                         "Searching server-indexed file names and contents.",
                         false,
                     )
@@ -494,7 +500,7 @@ impl SearchView {
                     )
                 } else {
                     (
-                        format!("No files matching \u{201C}{}\u{201D}", self.query),
+                        format!("No files matching \u{201C}{}\u{201D}", display_query),
                         "Try a filename, extension, or keyword.",
                         false,
                     )
@@ -505,7 +511,7 @@ impl SearchView {
                     (
                         format!(
                             "Searching huddle transcripts for \u{201C}{}\u{201D}…",
-                            self.query
+                            display_query
                         ),
                         "Querying local multilingual (EN/SV) huddle transcript archives.",
                         false,
@@ -514,7 +520,7 @@ impl SearchView {
                     (
                         format!(
                             "No huddle transcript matches for \u{201C}{}\u{201D}",
-                            self.query
+                            display_query
                         ),
                         "Finalized live captions and local multilingual (EN/SV) huddle transcripts are indexed here automatically.",
                         false,
@@ -549,12 +555,13 @@ impl SearchView {
                 col.child(
                     div().pt_2().child(
                         Button::new("search-empty-remote")
+                            .debug_selector(|| "search-empty-remote".to_owned())
                             .primary()
                             .with_size(Size::Small)
                             .icon(IconName::Globe)
                             .label(format!(
                                 "Search Slack remotely for \u{201C}{}\u{201D}",
-                                self.query
+                                display_query
                             ))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.set_source(SearchSource::Remote, cx);
@@ -581,6 +588,7 @@ impl SearchView {
             .or_else(|| channel_name.map(|n| format!("#{n}")))
             .unwrap_or_else(|| channel.to_string());
         let open_channel = channel.clone();
+        let thread_ts = reply_thread_ts(message);
         let ts = message.ts.clone();
         let view_weak = cx.weak_entity();
         let act_channel = channel.clone();
@@ -601,21 +609,29 @@ impl SearchView {
             });
         });
         let row = message_row(&self.fixtures, message, Some(&handler), cx);
-        let transcript_match = message.files.iter().find_map(|file| {
-            let transcript = self
-                .fixtures
-                .file_transcript(&file.id)
-                .map(str::to_owned)
-                .or_else(|| slackless_core::domain::webvtt::inline_clip_transcript(file))?;
-            let excerpt = transcript_match_excerpt(&transcript, &self.query)?;
-            let filename = file
-                .name
-                .as_deref()
-                .or(file.title.as_deref())
-                .unwrap_or(file.id.as_str())
-                .to_owned();
-            Some((filename, excerpt))
-        });
+        let transcript_match = (!self.cached_free_terms.is_empty())
+            .then(|| {
+                message.files.iter().find_map(|file| {
+                    let transcript = self
+                        .fixtures
+                        .file_transcript(&file.id)
+                        .map(Cow::Borrowed)
+                        .or_else(|| {
+                            slackless_core::domain::webvtt::inline_clip_transcript(file)
+                                .map(Cow::Owned)
+                        })?;
+                    let excerpt =
+                        transcript_match_excerpt_for_terms(&transcript, &self.cached_free_terms)?;
+                    let filename = file
+                        .name
+                        .as_deref()
+                        .or(file.title.as_deref())
+                        .unwrap_or(file.id.as_str())
+                        .to_owned();
+                    Some((filename, excerpt))
+                })
+            })
+            .flatten();
         v_flex()
             .id(("search-hit", ix))
             .debug_selector(move || format!("search-hit-{ix}"))
@@ -659,6 +675,7 @@ impl SearchView {
             .on_click(cx.listener(move |_, _, _, cx| {
                 cx.emit(SearchEvent::Open {
                     channel: open_channel.clone(),
+                    thread_ts: thread_ts.clone(),
                     ts: ts.clone(),
                 });
             }))
@@ -807,6 +824,7 @@ impl SearchView {
 
         let open_workspace = hit.workspace.clone();
         let open_channel = hit.channel.clone();
+        let thread_ts = reply_thread_ts(&hit.message);
         let ts = hit.message.ts.clone();
 
         let body_el: AnyElement = if !is_foreign {
@@ -892,21 +910,31 @@ impl SearchView {
                 (name, excerpt.clone())
             })
             .or_else(|| {
-                hit.message.files.iter().find_map(|file| {
-                    let transcript = self
-                        .fixtures
-                        .file_transcript(&file.id)
-                        .map(str::to_owned)
-                        .or_else(|| slackless_core::domain::webvtt::inline_clip_transcript(file))?;
-                    let excerpt = transcript_match_excerpt(&transcript, &self.query)?;
-                    let filename = file
-                        .name
-                        .as_deref()
-                        .or(file.title.as_deref())
-                        .unwrap_or(file.id.as_str())
-                        .to_owned();
-                    Some((filename, excerpt))
-                })
+                (!self.cached_free_terms.is_empty())
+                    .then(|| {
+                        hit.message.files.iter().find_map(|file| {
+                            let transcript = self
+                                .fixtures
+                                .file_transcript(&file.id)
+                                .map(Cow::Borrowed)
+                                .or_else(|| {
+                                    slackless_core::domain::webvtt::inline_clip_transcript(file)
+                                        .map(Cow::Owned)
+                                })?;
+                            let excerpt = transcript_match_excerpt_for_terms(
+                                &transcript,
+                                &self.cached_free_terms,
+                            )?;
+                            let filename = file
+                                .name
+                                .as_deref()
+                                .or(file.title.as_deref())
+                                .unwrap_or(file.id.as_str())
+                                .to_owned();
+                            Some((filename, excerpt))
+                        })
+                    })
+                    .flatten()
             });
 
         v_flex()
@@ -1008,11 +1036,13 @@ impl SearchView {
                     cx.emit(SearchEvent::OpenInWorkspace {
                         workspace: open_workspace.clone(),
                         channel: open_channel.clone(),
+                        thread_ts: thread_ts.clone(),
                         ts: ts.clone(),
                     });
                 } else {
                     cx.emit(SearchEvent::Open {
                         channel: open_channel.clone(),
+                        thread_ts: thread_ts.clone(),
                         ts: ts.clone(),
                     });
                 }
@@ -1161,7 +1191,6 @@ impl SearchView {
             .enumerate()
             .map(|(ix, hit)| self.local_message_hit_row(ix, hit, cx))
             .collect();
-        let query_for_cta = self.query.clone();
         v_flex()
             .flex_1()
             .min_h_0()
@@ -1173,7 +1202,7 @@ impl SearchView {
                     .min_h_0()
                     .overflow_y_scroll()
                     .children(hits)
-                    .when(!self.fixtures.sample && !query_for_cta.is_empty(), |list| {
+                    .when(!self.fixtures.sample && self.has_active_query(), |list| {
                         list.child(
                             h_flex()
                                 .px_4()
@@ -1189,6 +1218,7 @@ impl SearchView {
                                 )
                                 .child(
                                     Button::new("search-footer-remote")
+                                        .debug_selector(|| "search-footer-remote".to_owned())
                                         .outline()
                                         .with_size(Size::Small)
                                         .icon(IconName::Globe)
@@ -1271,7 +1301,8 @@ impl SearchView {
             theme.accent,
             theme.secondary.opacity(0.6),
         );
-        let query_for_click = (!self.query.trim().is_empty()).then(|| self.query.clone());
+        let free_query = self.free_text_query();
+        let query_for_click = (!free_query.is_empty()).then_some(free_query);
         let rows: Vec<_> = self
             .transcript_results
             .iter()
@@ -1480,7 +1511,7 @@ impl SearchView {
             .into_any_element()
     }
 
-    fn render_channels(&self, channels: &[&Conversation], cx: &mut Context<Self>) -> AnyElement {
+    fn render_channels(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let (muted, border, hover, fg) = (
             theme.muted_foreground,
@@ -1488,6 +1519,7 @@ impl SearchView {
             theme.accent,
             theme.foreground,
         );
+        let channels = &self.cached_channels;
         if channels.is_empty() {
             return v_flex()
                 .flex_1()
@@ -1506,7 +1538,7 @@ impl SearchView {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .children(channels.iter().enumerate().map(|(ix, &ch)| {
+            .children(channels.iter().enumerate().map(|(ix, ch)| {
                 let id = ch.id.clone();
                 let icon = if ch.is_private {
                     IconName::Lock
@@ -1555,7 +1587,7 @@ impl SearchView {
             .into_any_element()
     }
 
-    fn render_people(&self, people: &[&User], cx: &mut Context<Self>) -> AnyElement {
+    fn render_people(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let (muted, border, hover, fg) = (
             theme.muted_foreground,
@@ -1563,6 +1595,7 @@ impl SearchView {
             theme.accent,
             theme.foreground,
         );
+        let people = &self.cached_people;
         if people.is_empty() {
             return v_flex()
                 .flex_1()
@@ -1581,7 +1614,7 @@ impl SearchView {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .children(people.iter().enumerate().map(|(ix, &user)| {
+            .children(people.iter().enumerate().map(|(ix, user)| {
                 let uid = user.id.clone();
                 let name = self.fixtures.name_of(user).to_owned();
                 let title = user.profile.title.clone().unwrap_or_default();
@@ -1620,7 +1653,7 @@ impl SearchView {
             .into_any_element()
     }
 
-    fn render_dms(&self, dms: &[&Conversation], cx: &mut Context<Self>) -> AnyElement {
+    fn render_dms(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let (muted, border, hover, fg, bg) = (
             theme.muted_foreground,
@@ -1629,6 +1662,7 @@ impl SearchView {
             theme.foreground,
             theme.background,
         );
+        let dms = &self.cached_dms;
         if dms.is_empty() {
             return v_flex()
                 .flex_1()
@@ -1642,7 +1676,7 @@ impl SearchView {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .children(dms.iter().enumerate().map(|(ix, &dm)| {
+            .children(dms.iter().enumerate().map(|(ix, dm)| {
                 let id = dm.id.clone();
                 let label = self.fixtures.conversation_label(dm);
                 let avatar = crate::avatars::conversation_avatar(&self.fixtures, dm, 28., bg, cx);
@@ -1678,33 +1712,16 @@ impl Render for SearchView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tab = self.tab;
         let _perf = crate::perf::RenderTimer::start("SearchView", move || format!("tab={tab:?}"));
-        let (header, body) = match (self.tab, self.source) {
-            (SearchTab::Channels, _) => {
-                let channels = self.matching_channels();
-                let header = self.header(Some(channels.len()), cx);
-                let body = self.render_channels(&channels, cx);
-                (header, body)
-            }
-            (SearchTab::People, _) => {
-                let people = self.matching_people();
-                let header = self.header(Some(people.len()), cx);
-                let body = self.render_people(&people, cx);
-                (header, body)
-            }
-            (SearchTab::Dms, _) => {
-                let dms = self.matching_dms();
-                let header = self.header(Some(dms.len()), cx);
-                let body = self.render_dms(&dms, cx);
-                (header, body)
-            }
-            (SearchTab::Messages, SearchSource::Local) => {
-                (self.header(None, cx), self.render_local_messages(cx))
-            }
-            (SearchTab::Messages, SearchSource::Remote) => {
-                (self.header(None, cx), self.render_remote_messages(cx))
-            }
-            (SearchTab::Transcripts, _) => (self.header(None, cx), self.render_transcripts(cx)),
-            (SearchTab::Files, _) => (self.header(None, cx), self.render_files(cx)),
+        self.ensure_tab_caches();
+        let header = self.header(cx);
+        let body = match (self.tab, self.source) {
+            (SearchTab::Channels, _) => self.render_channels(cx),
+            (SearchTab::People, _) => self.render_people(cx),
+            (SearchTab::Dms, _) => self.render_dms(cx),
+            (SearchTab::Messages, SearchSource::Local) => self.render_local_messages(cx),
+            (SearchTab::Messages, SearchSource::Remote) => self.render_remote_messages(cx),
+            (SearchTab::Transcripts, _) => self.render_transcripts(cx),
+            (SearchTab::Files, _) => self.render_files(cx),
         };
         v_flex().size_full().child(header).child(body)
     }

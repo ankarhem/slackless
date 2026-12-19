@@ -427,7 +427,9 @@ fn wire_window_and_input_subscriptions(
         // Up/Down walk, Left/Right fold, Esc marks the focused group read - ahead of
         // the transcript's own arrow and Esc actions.
         cx.intercept_keystrokes(move |event, window, cx| {
-            if event.input_preference == InputPreference::CharacterInput {
+            if event.input_preference == InputPreference::CharacterInput
+                || event.keystroke.modifiers.modified()
+            {
                 return;
             }
             let _ = unreads_keys.update(cx, |app, cx| {
@@ -724,9 +726,17 @@ fn wire_feature_view_subscriptions(
                     }
                     cx.notify();
                 }
-                DraftsEvent::Open { workspace, channel } => {
+                DraftsEvent::Open {
+                    workspace,
+                    channel,
+                    thread_ts,
+                } => {
                     this.switch_workspace(*workspace, window, cx);
                     this.select(channel.clone(), cx);
+                    if let Some(root) = thread_ts.as_ref().filter(|t| !t.as_str().is_empty()) {
+                        this.messages.update(cx, |list, cx| list.reveal(root, cx));
+                        this.open_thread(channel.clone(), root.clone(), cx);
+                    }
                 }
                 DraftsEvent::SendNow(entry) => this.deliver(entry.clone(), window, cx),
                 DraftsEvent::CancelScheduled(entry) => {
@@ -777,6 +787,64 @@ fn wire_feature_view_subscriptions(
                         return;
                     }
                     this.switch_workspace(*workspace, window, cx);
+                    if ts.as_str().is_empty() {
+                        let file_id = channel.as_str().to_owned();
+                        let file = this
+                            .later
+                            .read(cx)
+                            .file_for(*workspace, &file_id)
+                            .or_else(|| this.files_page.read(cx).file_by_id(&file_id))
+                            .or_else(|| {
+                                this.ws
+                                    .files
+                                    .entries
+                                    .values()
+                                    .filter_map(|loaded| loaded.as_ref().ok())
+                                    .flatten()
+                                    .find(|f| f.id.as_str() == file_id)
+                                    .cloned()
+                            })
+                            .or_else(|| {
+                                this.fixtures
+                                    .messages
+                                    .values()
+                                    .flatten()
+                                    .flat_map(|m| m.files.iter())
+                                    .find(|f| f.id.as_str() == file_id)
+                                    .cloned()
+                            });
+                        if file
+                            .as_ref()
+                            .is_some_and(|f| f.filetype.as_deref() == Some("quip"))
+                        {
+                            this.open_live_canvas(file_id, cx);
+                        } else if file
+                            .as_ref()
+                            .is_some_and(|f| f.filetype.as_deref() == Some("list"))
+                        {
+                            this.open_live_list(file_id, cx);
+                        } else if let Some(ref f) = file
+                            && crate::files::is_pdf(f)
+                            && crate::files::download_url(f).is_some()
+                        {
+                            this.open_pdf_viewer(f, "Saved".to_owned(), window, cx);
+                        } else if let Some(url) = file.as_ref().and_then(|f| {
+                            f.permalink
+                                .clone()
+                                .or_else(|| f.url_private_download.clone())
+                                .or_else(|| f.url_private.clone())
+                        }) {
+                            cx.open_url(&url);
+                        } else {
+                            notify(
+                                "File unavailable",
+                                "Could not open this saved file — no link or preview is available.",
+                                window,
+                                cx,
+                            );
+                        }
+                        return;
+                    }
                     if this.fixtures.conversation(channel).is_some() {
                         this.select(channel.clone(), cx);
                         this.messages.update(cx, |list, cx| list.reveal(ts, cx));
@@ -788,15 +856,18 @@ fn wire_feature_view_subscriptions(
                     ts,
                 } => {
                     if channel.as_str() == crate::later::PERSONAL_TODO_CHANNEL {
+                        this.persist_later_todos(*workspace, cx);
                         return;
                     }
                     if *workspace == this.workspace {
-                        this.messages
-                            .update(cx, |list, cx| list.set_saved(ts, false, cx));
-                        this.thread
-                            .update(cx, |thread, cx| thread.set_saved(ts, false, cx));
-                        this.threads
-                            .update(cx, |threads, cx| threads.set_saved(ts, false, cx));
+                        if !ts.as_str().is_empty() {
+                            this.messages
+                                .update(cx, |list, cx| list.set_saved(ts, false, cx));
+                            this.thread
+                                .update(cx, |thread, cx| thread.set_saved(ts, false, cx));
+                            this.threads
+                                .update(cx, |threads, cx| threads.set_saved(ts, false, cx));
+                        }
                         this.sync_saved(cx);
                         this.bridge.send(MessagingCommand::DeleteSavedItem {
                             channel: channel.clone(),
@@ -808,6 +879,7 @@ fn wire_feature_view_subscriptions(
                             ts: ts.clone(),
                         });
                     }
+                    this.persist_later_todos(*workspace, cx);
                 }
                 LaterEvent::Update {
                     workspace,
@@ -817,6 +889,7 @@ fn wire_feature_view_subscriptions(
                     date_due,
                 } => {
                     if channel.as_str() == crate::later::PERSONAL_TODO_CHANNEL {
+                        this.persist_later_todos(*workspace, cx);
                         return;
                     }
                     let cmd = MessagingCommand::UpdateSavedItem {
@@ -828,13 +901,24 @@ fn wire_feature_view_subscriptions(
                     if let Some(bridge) = this.workspace_bridge(*workspace) {
                         bridge.send(cmd);
                     }
+                    if *workspace == this.workspace {
+                        this.sync_saved(cx);
+                    }
                 }
                 LaterEvent::ClearCompleted { workspace } => {
                     if let Some(bridge) = this.workspace_bridge(*workspace) {
                         bridge.send(MessagingCommand::ClearCompletedSaved);
                     }
+                    if *workspace == this.workspace {
+                        this.sync_saved(cx);
+                    }
+                    this.persist_later_todos(*workspace, cx);
                 }
-                LaterEvent::Changed => this.sync_later_count(cx),
+                LaterEvent::Changed => {
+                    this.sync_later_count(cx);
+                    this.sync_saved(cx);
+                    this.persist_later_todos(this.workspace, cx);
+                }
             },
         ),
         cx.subscribe_in(
@@ -1012,11 +1096,9 @@ fn wire_feature_view_subscriptions(
                         broadcast: false,
                         content: composer::content_of(text, &this.fixtures),
                         files: None,
-                        origin: messaging::OutgoingOrigin::External,
+                        origin: messaging::OutgoingOrigin::UnreadsReply,
                     };
                     if this.submit(msg, window, cx) {
-                        this.unreads
-                            .update(cx, |view, cx| view.mark_read(channel, cx));
                         actions::notify("Reply sent", this.label(channel), window, cx);
                     }
                 }
@@ -1111,6 +1193,45 @@ fn wire_feature_view_subscriptions(
                         cx.background_executor().spawn(write).detach();
                     }
                 }
+                ActivityEvent::SaveForLater {
+                    channel,
+                    ts,
+                    author,
+                    text,
+                } => {
+                    let saved = !this
+                        .later
+                        .read(cx)
+                        .saved_in(this.workspace)
+                        .iter()
+                        .any(|(_, s_ts)| s_ts == ts);
+                    let request = SaveRequest {
+                        channel: channel.clone(),
+                        ts: ts.clone(),
+                        author: author.clone(),
+                        text: text.clone(),
+                        saved,
+                        due: None,
+                    };
+                    this.save_for_later(&request, cx);
+                    actions::notify_saved_toggled(saved, String::new(), window, cx);
+                }
+                ActivityEvent::CopyLink {
+                    channel,
+                    thread_ts,
+                    ts,
+                } => {
+                    if let Some(root_ts) = thread_ts {
+                        let team = this.fixtures.own_team().unwrap_or_else(|| this.team());
+                        let link = actions::thread_permalink(team, channel, root_ts, ts);
+                        actions::copy_url(&link, window, cx);
+                    } else {
+                        actions::copy_link(&this.fixtures, channel, ts, window, cx);
+                    }
+                }
+                ActivityEvent::OpenInNewWindow { channel } => {
+                    this.pop_out_conversation(channel.clone(), window, cx);
+                }
             },
         ),
         cx.observe(&views.activity, |this: &mut App, _, cx| {
@@ -1136,11 +1257,41 @@ fn wire_feature_view_subscriptions(
                     this.bridge.send(CollabCommand::LoadFilesExtras);
                 }
                 FilesPageEvent::SaveFile { file_id, name } => {
+                    let file = this.files_page.read(cx).file_by_id(file_id);
+                    let owner_label = file
+                        .as_ref()
+                        .and_then(|f| f.user.as_ref())
+                        .map(|u| format!("File · {}", this.fixtures.user_name(u)))
+                        .unwrap_or_else(|| "File".to_owned());
+                    let ws = this.workspace;
+                    this.later.update(cx, |later, cx| {
+                        later.add_saved_file(
+                            ws,
+                            file_id.clone(),
+                            name.clone(),
+                            owner_label,
+                            file,
+                            cx,
+                        );
+                    });
+                    this.sync_saved(cx);
                     this.bridge.send(MessagingCommand::SaveFile {
                         file_id: file_id.clone(),
                         date_due: None,
                     });
                     notify("Saved for later", name.clone(), window, cx);
+                }
+                FilesPageEvent::UnsaveFile { file_id, name } => {
+                    let ws = this.workspace;
+                    this.later.update(cx, |later, cx| {
+                        later.remove_saved_file(ws, file_id, cx);
+                    });
+                    this.sync_saved(cx);
+                    this.bridge.send(MessagingCommand::DeleteSavedItem {
+                        channel: ChannelId::from(file_id.clone()),
+                        ts: Ts::from(""),
+                    });
+                    notify("Removed from saved", name.clone(), window, cx);
                 }
                 FilesPageEvent::DeleteFile { file_id, name } => {
                     this.confirm_delete_file(file_id.clone(), name.clone(), window, cx);
@@ -2027,6 +2178,12 @@ impl App {
                 drafts.update(cx, |view, cx| view.load_drafts(entries, cx));
             }
             let later = LaterView::new(cx);
+            later.update(cx, |later, cx| {
+                later.mark_todos_hydrated(0);
+                if let Some(raw) = local.get(crate::later::LATER_TODOS_LOCAL_KEY) {
+                    later.import_local_todos(0, raw, cx);
+                }
+            });
             let threads = ThreadsView::new(fixtures.clone(), window, cx);
             let unreads = UnreadsView::new(fixtures.clone(), cx);
             let catchup = CatchUpView::new(cx);

@@ -9,7 +9,7 @@ use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     AnyElement, Context, FontWeight, Hsla, ImageSource, InteractiveElement as _, IntoElement as _,
     ObjectFit, ParentElement as _, ScrollStrategy, SharedString, StatefulInteractiveElement as _,
-    Styled as _, StyledImage as _, Window, div, image_cache, img, px, rgb, uniform_list,
+    Styled as _, StyledImage as _, Window, div, img, px, rgb, uniform_list,
 };
 use slackless_core::api::GifItem;
 
@@ -248,7 +248,8 @@ impl EmojiPicker {
 
         if !self.gif_results.is_empty() {
             let row_count = self.gif_results.len().div_ceil(3);
-            return image_cache(self.gif_cache.clone())
+            return div()
+                .image_cache(self.gif_cache.clone())
                 .w_full()
                 .h(body_h)
                 .child(

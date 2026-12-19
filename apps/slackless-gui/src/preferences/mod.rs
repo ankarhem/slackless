@@ -32,9 +32,25 @@ pub(crate) use crate::ui::forms::{form_button_for, text_input_box_for};
 #[cfg(test)]
 pub use prefs_globals::applied_net_log_enabled;
 pub use prefs_globals::{
-    active_quick_reactions, display_prefs, matches_highlight_keyword, set_display_prefs,
-    sync_net_log_enabled,
+    DisplayPrefs, active_quick_reactions, display_prefs, matches_highlight_keyword,
+    set_display_prefs, sync_net_log_enabled,
 };
+
+pub(crate) struct EnterSendsPref(bool);
+
+impl gpui_kit::gpui::Global for EnterSendsPref {}
+
+/// Whether pressing Enter submits messages / inline edits (defaults to `true`).
+pub(crate) fn enter_sends_pref(cx: &App) -> bool {
+    cx.try_global::<EnterSendsPref>().is_none_or(|pref| pref.0)
+}
+
+/// Cache `enter_sends` as a GPUI global so popout windows honor the live preference.
+pub(crate) fn set_enter_sends_pref(enter_sends: bool, cx: &mut App) {
+    if cx.try_global::<EnterSendsPref>().map(|p| p.0) != Some(enter_sends) {
+        cx.set_global(EnterSendsPref(enter_sends));
+    }
+}
 #[cfg(test)]
 pub(crate) use settings::AiSummarySettings;
 pub use settings::{
@@ -322,7 +338,12 @@ pub struct Preferences {
     pub(super) camera_probe: Option<slackless_core::huddle::CameraPreviewProbe>,
     pub(super) camera_frame: Option<std::sync::Arc<gpui_kit::gpui::RenderImage>>,
     pub(super) stt_downloading: Option<slackless_core::huddle::TranscriptionProvider>,
+    pub(super) stt_deleting: bool,
     pub(super) stt_download_status: Option<String>,
+    pub(super) stt_setup_snapshot: Option<slackless_core::huddle::ProviderSetupStatus>,
+    pub(super) stt_onnx_err: Option<String>,
+    pub(super) stt_probed_provider: Option<slackless_core::huddle::TranscriptionProvider>,
+    pub(super) stt_setup_gen: u64,
     pub(super) semantic_downloading: bool,
     pub(super) semantic_indexing: bool,
     pub(super) semantic_status_note: Option<String>,
@@ -335,6 +356,8 @@ pub struct Preferences {
     pub(super) ai_key_status_note: Option<String>,
     /// Monotonic generation guarding async Keychain probe/save/clear tasks against out-of-order writes.
     pub(super) ai_key_gen: u64,
+    /// Monotonic generation guarding async AI connection tests against stale completions.
+    pub(super) ai_test_gen: u64,
     pub(super) ai_test_running: bool,
     pub(super) ai_test_status: Option<(bool, String)>,
     /// Result of the most recent "Verify integrity" run, keyed by workspace `TeamId`.
@@ -353,6 +376,7 @@ impl Preferences {
     pub fn new(window: &mut Window, cx: &mut App) -> Entity<Preferences> {
         cx.new(|cx| {
             let settings = Settings::default();
+            set_enter_sends_pref(settings.enter_sends, cx);
             let keywords = cx.new(|cx| {
                 let mut state = TextareaState::new(window, cx)
                     .placeholder("Add keywords, separated by commas")
@@ -595,8 +619,9 @@ impl Preferences {
                         if let InputEvent::Change = event {
                             this.settings.ai_summary.base_url =
                                 field.read(cx).value().trim().to_owned();
-                            this.ai_test_status = None;
+                            this.invalidate_ai_connection_test();
                             cx.emit(PreferencesEvent::Changed);
+                            cx.notify();
                         }
                     },
                 ),
@@ -607,12 +632,24 @@ impl Preferences {
                         if let InputEvent::Change = event {
                             this.settings.ai_summary.model =
                                 field.read(cx).value().trim().to_owned();
-                            this.ai_test_status = None;
+                            this.invalidate_ai_connection_test();
                             cx.emit(PreferencesEvent::Changed);
+                            cx.notify();
                         }
                     },
                 ),
             ];
+            for hex_field in [&custom_sidebar_hex, &custom_accent_hex] {
+                subscriptions.push(cx.subscribe_in(
+                    hex_field,
+                    window,
+                    |_this: &mut Preferences, _, event: &InputEvent, _, cx| {
+                        if let InputEvent::Change = event {
+                            cx.notify();
+                        }
+                    },
+                ));
+            }
             for (ix, input) in quick_reaction_inputs.iter().enumerate() {
                 subscriptions.push(cx.subscribe_in(
                     input,
@@ -692,7 +729,12 @@ impl Preferences {
                 camera_probe: None,
                 camera_frame: None,
                 stt_downloading: None,
+                stt_deleting: false,
                 stt_download_status: None,
+                stt_setup_snapshot: None,
+                stt_onnx_err: None,
+                stt_probed_provider: None,
+                stt_setup_gen: 0,
                 semantic_downloading: false,
                 semantic_indexing: false,
                 semantic_status_note: None,
@@ -703,6 +745,7 @@ impl Preferences {
                 ai_api_key_stored: None,
                 ai_key_status_note: None,
                 ai_key_gen: 0,
+                ai_test_gen: 0,
                 ai_test_running: false,
                 ai_test_status: None,
                 integrity_reports: std::collections::HashMap::new(),
@@ -871,8 +914,10 @@ impl Preferences {
         let quick_emojis = settings.quick_reaction_emojis.clone();
         slackless_core::api::set_proxy_url(Some(proxy.clone()));
         sync_net_log_enabled(&settings, cx);
+        set_enter_sends_pref(settings.enter_sends, cx);
         let rgb_pair = settings.palette.rgb_pair();
         self.settings = settings;
+        self.invalidate_ai_connection_test();
         self.keywords
             .update(cx, |state, cx| state.set_value(keywords, window, cx));
         self.vip_input
@@ -899,6 +944,9 @@ impl Preferences {
             self.custom_accent_hex.update(cx, |state, cx| {
                 state.set_value(theme::format_hex_rgb(ac), window, cx)
             });
+        }
+        if self.section == Section::AudioVideo {
+            self.refresh_stt_setup_snapshot(cx);
         }
         cx.notify();
     }
@@ -1078,8 +1126,17 @@ impl Preferences {
     pub fn set_transcription_provider(&mut self, index: usize, cx: &mut Context<Self>) {
         if self.settings.huddle_transcription_provider != index {
             self.settings.huddle_transcription_provider = index;
+            self.stt_download_status = None;
+            self.refresh_stt_setup_snapshot(cx);
             self.changed(cx);
         }
+    }
+
+    /// Invalidate any in-flight AI connection test so stale responses are ignored.
+    pub(super) fn invalidate_ai_connection_test(&mut self) {
+        self.ai_test_gen = self.ai_test_gen.wrapping_add(1);
+        self.ai_test_running = false;
+        self.ai_test_status = None;
     }
 
     /// Jump to `section` (the DND menu opens Notifications).
@@ -1088,6 +1145,7 @@ impl Preferences {
         self.open_select = None;
         if section == Section::AudioVideo {
             self.refresh_audio_devices_and_probe(cx);
+            self.refresh_stt_setup_snapshot(cx);
         } else {
             self.stop_mic_probe(cx);
         }
@@ -1156,6 +1214,14 @@ impl Preferences {
     }
 
     pub(super) fn changed(&mut self, cx: &mut Context<Self>) {
+        set_enter_sends_pref(self.settings.enter_sends, cx);
+        if self.section == Section::AudioVideo {
+            let provider = self.settings.transcription_provider();
+            if self.stt_probed_provider != Some(provider) {
+                self.stt_download_status = None;
+                self.refresh_stt_setup_snapshot(cx);
+            }
+        }
         cx.emit(PreferencesEvent::Changed);
         cx.notify();
     }

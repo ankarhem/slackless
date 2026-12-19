@@ -8,8 +8,11 @@ impl Preferences {
     /// Called when the Preferences window is re-opened on its remembered section: resumes the
     /// background audio probe only if currently viewing Audio & video.
     pub fn on_reopen(&mut self, cx: &mut Context<Self>) {
-        if self.section == Section::AudioVideo && self.mic_probe.is_none() && !self.audio_loading {
-            self.refresh_audio_devices_and_probe(cx);
+        if self.section == Section::AudioVideo {
+            if self.mic_probe.is_none() && !self.audio_loading {
+                self.refresh_audio_devices_and_probe(cx);
+            }
+            self.refresh_stt_setup_snapshot(cx);
         }
         if matches!(self.section, Section::Advanced | Section::Notifications) {
             self.refresh_semantic_snapshot(cx);
@@ -17,6 +20,55 @@ impl Preferences {
         if self.section == Section::Advanced {
             self.refresh_ai_api_key_status(cx);
         }
+    }
+
+    /// Probe local STT model and runtime availability off the UI thread, guarded by a monotonic
+    /// generation token so rapid provider switches never apply stale results.
+    pub(super) fn refresh_stt_setup_snapshot(&mut self, cx: &mut Context<Self>) {
+        let provider = self.settings.transcription_provider();
+        self.stt_setup_gen = self.stt_setup_gen.wrapping_add(1);
+        let generation = self.stt_setup_gen;
+        self.stt_probed_provider = Some(provider);
+        if !provider.is_local() {
+            self.stt_setup_snapshot = None;
+            self.stt_onnx_err = None;
+            return;
+        }
+        if self
+            .stt_setup_snapshot
+            .as_ref()
+            .is_some_and(|snap| snap.provider != provider)
+        {
+            self.stt_setup_snapshot = None;
+            self.stt_onnx_err = None;
+        }
+        cx.spawn(async move |this, cx| {
+            let (setup, onnx_err) = cx
+                .background_executor()
+                .spawn(async move {
+                    let setup = slackless_core::huddle::detect_provider_setup(provider);
+                    let onnx_err = if provider
+                        == slackless_core::huddle::TranscriptionProvider::ParakeetV3
+                        && setup.model_ready
+                        && !setup.binary_ready
+                    {
+                        slackless_core::huddle::onnx_runtime::locate().err()
+                    } else {
+                        None
+                    };
+                    (setup, onnx_err)
+                })
+                .await;
+            let _ = this.update(cx, |prefs, cx| {
+                if prefs.stt_setup_gen != generation {
+                    return;
+                }
+                prefs.stt_setup_snapshot = Some(setup);
+                prefs.stt_onnx_err = onnx_err;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Release the live microphone & camera preview probes off the UI thread (called when leaving

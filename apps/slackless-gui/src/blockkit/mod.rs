@@ -43,7 +43,8 @@ use gpui_kit::gpui::{
 use slackless_core::api::ActionContainer;
 use slackless_core::domain::mrkdwn::unescape_mrkdwn;
 use slackless_core::types::{
-    Attachment, Block, BotId, ChannelId, ConversationKind, Message, TeamId, Ts, UserId,
+    Attachment, Block, BotId, ChannelId, ConversationKind, Message, RichTextBlock, TeamId, Ts,
+    UserId,
 };
 
 use crate::actions;
@@ -231,8 +232,13 @@ pub struct KitCx<'a> {
     pub on_call_refresh: Option<CallRefreshHandler>,
     /// The legacy attachment these blocks sit in, by its `id` (a button's container names it).
     attachment: Option<i64>,
-    /// The next selection-order slice handed to a text theme (see [`messages::mrkdwn`]).
-    order: std::cell::Cell<u64>,
+    /// Base selection document order for the root message (`messages::message_order(ts)`),
+    /// preserved across [`Self::nested`] calls even when a nested `ts` carries a suffix.
+    order_base: u64,
+    /// The next selection-order offset handed to a text theme (see [`messages::mrkdwn`]),
+    /// shared across [`Self::nested`] contexts so body, table cells, and attachments claim
+    /// strictly increasing, non-colliding document order slices.
+    order: Rc<std::cell::Cell<u64>>,
     /// Keys handed to inline text renderers, so their element ids stay unique across the
     /// blocks and attachments of one message (GPUI keys a11y nodes by id alone).
     keys: std::cell::Cell<usize>,
@@ -255,7 +261,8 @@ impl<'a> KitCx<'a> {
             on_workflow_details: None,
             on_call_refresh: None,
             attachment: None,
-            order: std::cell::Cell::new(0),
+            order_base: messages::message_order(ts),
+            order: Rc::new(std::cell::Cell::new(0)),
             keys: std::cell::Cell::new(0),
         }
     }
@@ -302,8 +309,9 @@ impl<'a> KitCx<'a> {
         self
     }
 
-    /// A [`KitCx`] for a nested render (an attachment's own blocks): fresh keys, the parent's
-    /// link routing and the selection order continuing after the parent's own text.
+    /// A [`KitCx`] for a nested render (an attachment's own blocks or a table cell): fresh keys,
+    /// the parent's link routing, and a shared selection-order counter so nested blocks advance
+    /// the parent's document order instead of colliding with sibling cells or later blocks.
     pub fn nested<'b>(
         &self,
         fixtures: &'b Arc<Fixtures>,
@@ -321,7 +329,8 @@ impl<'a> KitCx<'a> {
             on_workflow_details: self.on_workflow_details.clone(),
             on_call_refresh: self.on_call_refresh.clone(),
             attachment: self.attachment,
-            order: std::cell::Cell::new(self.order.get()),
+            order_base: self.order_base,
+            order: self.order.clone(),
             keys: std::cell::Cell::new(0),
         }
     }
@@ -331,9 +340,9 @@ impl<'a> KitCx<'a> {
     /// document order, so paragraphs of different blocks never interleave.
     pub fn text_theme(&self) -> (String, u64) {
         let key = self.text_key();
-        let base = messages::message_order(self.ts) + self.order.get();
-        self.order.set(self.order.get() + THEME_ORDER_STRIDE);
-        (key, base)
+        let offset = self.order.get();
+        self.order.set(offset + THEME_ORDER_STRIDE);
+        (key, self.order_base + offset)
     }
 
     /// A fresh text-element key for this message.
@@ -627,7 +636,7 @@ pub fn block(kind: &str, raw: &Json, ix: usize, kcx: &KitCx, cx: &App) -> Option
                 .font_weight(FontWeight::BOLD)
                 .child(plain_label(text_of(&raw["text"])?, cx))
                 .into_any_element(),
-            "image" => image_block(raw, kcx, cx).into_any_element(),
+            "image" => image_block(raw, ix, kcx, cx).into_any_element(),
             "table" => table_block(raw, ix, kcx, cx).into_any_element(),
             "data_table" => data_table_block(raw, ix, kcx, cx).into_any_element(),
             // Slack's context row: 20px images, tags, citations, and 13px muted text, 4px apart.
@@ -826,7 +835,13 @@ pub(super) fn parse_cached_rich_text_block(raw: &Json) -> Option<Rc<Block>> {
             entry.last_used = now;
             return entry.parsed.clone();
         }
-        let parsed = Block::deserialize(raw).ok().map(Rc::new);
+        let parsed = if raw.get("type").and_then(Json::as_str) == Some("rich_text") {
+            RichTextBlock::deserialize(raw)
+                .ok()
+                .map(|rich| Rc::new(Block::RichText(rich)))
+        } else {
+            None
+        };
         if !cache.entries.contains_key(&key) {
             evict_lru_map(&mut cache.entries, BLOCKKIT_CACHE_CAP, |e| e.last_used);
         }
@@ -899,6 +914,25 @@ fn standard_markdown_to_mrkdwn(input: &str) -> String {
     out
 }
 
+/// Find the closing `)` of a Markdown link destination while honoring balanced inner `(...)`
+/// pairs (e.g. Wikipedia URLs like `https://en.wikipedia.org/wiki/Rust_(programming_language)`).
+fn find_closing_paren(s: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    for (idx, b) in s.bytes().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                if depth == 0 {
+                    return Some(idx);
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 fn convert_inline_markdown(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let bytes = line.as_bytes();
@@ -927,7 +961,7 @@ fn convert_inline_markdown(line: &str) -> String {
             let label = &line[i + 1..label_end];
             let url_start = label_end + 2;
             if !label.contains(['[', ']'])
-                && let Some(close_paren) = line[url_start..].find(')')
+                && let Some(close_paren) = find_closing_paren(&line[url_start..])
             {
                 let url = &line[url_start..url_start + close_paren];
                 if !url.is_empty() && !url.contains(char::is_whitespace) {
@@ -1087,6 +1121,23 @@ pub fn collect_modal_state_errors(
                 continue;
             }
             serde_json::json!({ "type": kind, "selected_date": val })
+        } else if kind == "datetimepicker" {
+            let val = state
+                .choices
+                .get(&key)
+                .and_then(|s| s.parse::<i64>().ok())
+                .or_else(|| {
+                    element["initial_date_time"].as_i64().or_else(|| {
+                        element["initial_date_time"]
+                            .as_str()
+                            .and_then(|s| s.parse::<i64>().ok())
+                    })
+                });
+            if !optional && val.is_none() {
+                errors.insert(block_id.clone(), format!("{label} is required."));
+                continue;
+            }
+            serde_json::json!({ "type": kind, "selected_date_time": val })
         } else if kind == "timepicker" {
             let val = state
                 .choices
@@ -1294,6 +1345,102 @@ mod suggestion_race_tests {
                 &recent_after
             ),
             "LRU eviction must retain recently used entries"
+        );
+    }
+
+    #[test]
+    fn rich_text_block_cache_evicts_lru_and_caches_malformed_json_as_none() {
+        // Clear thread-local cache so capacity measurements are deterministic.
+        RICH_TEXT_BLOCK_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            cache.entries.clear();
+            cache.tick = 0;
+        });
+
+        // Malformed JSON parses to None and caches that None entry so repeat lookups hit.
+        let malformed = serde_json::json!({
+            "type": "rich_text",
+            "elements": "not-an-array"
+        });
+        assert!(parse_cached_rich_text_block(&malformed).is_none());
+        let bad_key = json_hash(&malformed);
+        let first_tick = RICH_TEXT_BLOCK_CACHE.with(|cache| {
+            let borrowed = cache.borrow();
+            let entry = borrowed
+                .entries
+                .get(&bad_key)
+                .expect("malformed JSON must be cached as None");
+            assert!(entry.parsed.is_none());
+            entry.last_used
+        });
+        assert!(parse_cached_rich_text_block(&malformed).is_none());
+        let second_tick = RICH_TEXT_BLOCK_CACHE.with(|cache| {
+            cache
+                .borrow()
+                .entries
+                .get(&bad_key)
+                .expect("cached None entry remains present")
+                .last_used
+        });
+        assert!(
+            second_tick > first_tick,
+            "repeat lookup on cached None must refresh its LRU tick"
+        );
+        // Non-rich_text JSON must also parse to None rather than wrapping Block::Unknown.
+        let non_rich_text = serde_json::json!({
+            "type": "section",
+            "text": { "type": "mrkdwn", "text": "hello" }
+        });
+        assert!(parse_cached_rich_text_block(&non_rich_text).is_none());
+
+        // Reset and fill to exact BLOCKKIT_CACHE_CAP to verify incremental LRU eviction.
+        RICH_TEXT_BLOCK_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            cache.entries.clear();
+            cache.tick = 0;
+        });
+        let raws: Vec<Json> = (0..=BLOCKKIT_CACHE_CAP)
+            .map(|ix| {
+                serde_json::json!({
+                    "type": "rich_text",
+                    "elements": [{
+                        "type": "rich_text_section",
+                        "elements": [{ "type": "text", "text": format!("rt-cache-{ix}") }]
+                    }]
+                })
+            })
+            .collect();
+        let mut parsed = Vec::with_capacity(BLOCKKIT_CACHE_CAP);
+        for raw in &raws[..BLOCKKIT_CACHE_CAP] {
+            parsed.push(parse_cached_rich_text_block(raw).expect("valid rich_text"));
+        }
+        // Touch index 0 so index 1 becomes the oldest untouched entry.
+        assert!(Rc::ptr_eq(
+            &parsed[0],
+            &parse_cached_rich_text_block(&raws[0]).expect("hit index 0")
+        ));
+        // Insert one more past BLOCKKIT_CACHE_CAP to trigger LRU eviction.
+        let extra =
+            parse_cached_rich_text_block(&raws[BLOCKKIT_CACHE_CAP]).expect("parse extra block");
+        assert!(Rc::ptr_eq(
+            &parsed[0],
+            &parse_cached_rich_text_block(&raws[0]).expect("MRU index 0 kept")
+        ));
+        assert!(Rc::ptr_eq(
+            &parsed[BLOCKKIT_CACHE_CAP - 1],
+            &parse_cached_rich_text_block(&raws[BLOCKKIT_CACHE_CAP - 1])
+                .expect("newest prior entry kept")
+        ));
+        assert!(Rc::ptr_eq(
+            &extra,
+            &parse_cached_rich_text_block(&raws[BLOCKKIT_CACHE_CAP]).expect("extra entry kept")
+        ));
+        assert!(
+            !Rc::ptr_eq(
+                &parsed[1],
+                &parse_cached_rich_text_block(&raws[1]).expect("re-parse evicted index 1")
+            ),
+            "oldest untouched rich_text entry must be evicted past BLOCKKIT_CACHE_CAP"
         );
     }
 }

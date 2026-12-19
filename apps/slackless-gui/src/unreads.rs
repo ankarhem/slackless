@@ -25,14 +25,15 @@ use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::TextareaState;
+use gpui_kit::component::input::{Enter, InputEvent, TextareaState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     Anchor, AnyElement, App, AppContext as _, Context, Entity, EventEmitter, Focusable as _,
-    FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _,
+    Render, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    Window, div, px,
 };
 use slackless_core::NotifyLevel;
 use slackless_core::store::Store;
@@ -309,6 +310,12 @@ impl UnreadsSort {
     }
 }
 
+struct QuickReply {
+    channel: ChannelId,
+    input: Entity<TextareaState>,
+    _subscription: Subscription,
+}
+
 pub struct UnreadsView {
     fixtures: Arc<Fixtures>,
     groups: Vec<UnreadGroup>,
@@ -320,10 +327,12 @@ pub struct UnreadsView {
     collapsed: HashSet<ChannelId>,
     /// The keyboard-focused group (Up/Down move it, Left/Right fold it, Esc marks it read).
     focused: Option<usize>,
+    /// Scroll handle for `"unreads-scroll"` so keyboard Up/Down keeps the focused card in view.
+    scroll: ScrollHandle,
     /// Active sort order for unread sections.
     sort: UnreadsSort,
     /// Active inline reply composer on one unread card (`F-CORE-031`).
-    replying: Option<(ChannelId, Entity<TextareaState>)>,
+    replying: Option<QuickReply>,
     /// Thread currently open in the right-hand panel so its root row carries Slack's tint.
     open_thread: Option<(ChannelId, Ts)>,
     /// Message timestamps currently saved for later (mirrored from `LaterView`).
@@ -341,6 +350,7 @@ impl UnreadsView {
             loading: false,
             collapsed: HashSet::new(),
             focused: None,
+            scroll: ScrollHandle::new(),
             sort: UnreadsSort::Recommended,
             replying: None,
             open_thread: None,
@@ -419,7 +429,11 @@ impl UnreadsView {
         if group.messages.is_empty() {
             self.groups.remove(ix);
             self.collapsed.remove(channel);
-            if self.replying.as_ref().is_some_and(|(ch, _)| ch == channel) {
+            if self
+                .replying
+                .as_ref()
+                .is_some_and(|r| r.channel == *channel)
+            {
                 self.replying = None;
             }
             self.focused = self.focused.and_then(|focused| {
@@ -545,7 +559,7 @@ impl UnreadsView {
         if self
             .replying
             .as_ref()
-            .is_some_and(|(ch, _)| !self.groups.iter().any(|group| &group.channel == ch))
+            .is_some_and(|r| !self.groups.iter().any(|group| group.channel == r.channel))
         {
             self.replying = None;
         }
@@ -634,11 +648,13 @@ impl UnreadsView {
     pub fn handle_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
         match key {
             "up" | "down" if !self.groups.is_empty() => {
-                self.focused = match self.focused {
-                    None => Some(0),
-                    Some(ix) if key == "down" => Some((ix + 1).min(self.groups.len() - 1)),
-                    Some(ix) => Some(ix.saturating_sub(1)),
+                let next = match self.focused {
+                    None => 0,
+                    Some(ix) if key == "down" => (ix + 1).min(self.groups.len() - 1),
+                    Some(ix) => ix.saturating_sub(1),
                 };
+                self.focused = Some(next);
+                self.scroll.scroll_to_item(next);
                 cx.notify();
                 true
             }
@@ -689,15 +705,34 @@ impl UnreadsView {
             .iter()
             .position(|group| &group.channel == channel)
         else {
+            if self
+                .replying
+                .as_ref()
+                .is_some_and(|r| r.channel == *channel)
+            {
+                self.replying = None;
+                cx.notify();
+            }
             return;
         };
         let group = self.groups.remove(ix);
         self.collapsed.remove(channel);
-        if self.replying.as_ref().is_some_and(|(ch, _)| ch == channel) {
+        if self
+            .replying
+            .as_ref()
+            .is_some_and(|r| r.channel == *channel)
+        {
             self.replying = None;
         }
-        self.focused = (!self.groups.is_empty() && self.focused.is_some())
-            .then(|| ix.min(self.groups.len() - 1));
+        self.focused = self.focused.and_then(|focused| {
+            if self.groups.is_empty() {
+                None
+            } else if focused > ix {
+                Some(focused - 1)
+            } else {
+                Some(focused.min(self.groups.len() - 1))
+            }
+        });
         cx.emit(UnreadsEvent::MarkRead {
             channel: group.channel,
             ts: group.newest_ts,
@@ -711,10 +746,30 @@ impl UnreadsView {
             TextareaState::new(window, cx)
                 .placeholder("Write a quick reply…")
                 .auto_grow(1, 4)
+                .submit_on_enter(true)
+        });
+        let subscription = cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
+            if let InputEvent::PressEnter {
+                secondary: false,
+                shift: false,
+            } = event
+            {
+                this.submit_reply(cx);
+            }
         });
         input.read(cx).focus_handle(cx).focus(window, cx);
-        self.replying = Some((channel, input));
+        self.replying = Some(QuickReply {
+            channel,
+            input,
+            _subscription: subscription,
+        });
         cx.notify();
+    }
+
+    fn cancel_reply(&mut self, cx: &mut Context<Self>) {
+        if self.replying.take().is_some() {
+            cx.notify();
+        }
     }
 
     /// The message `ts` of `channel` the list shows.
@@ -728,18 +783,15 @@ impl UnreadsView {
     }
 
     fn submit_reply(&mut self, cx: &mut Context<Self>) {
-        let Some((channel, input)) = self.replying.take() else {
+        let Some(reply) = &self.replying else {
             return;
         };
-        let text = input.read(cx).value().trim().to_owned();
+        let text = reply.input.read(cx).value().trim().to_owned();
         if text.is_empty() {
-            cx.notify();
             return;
         }
-        cx.emit(UnreadsEvent::Reply {
-            channel: channel.clone(),
-            text,
-        });
+        let channel = reply.channel.clone();
+        cx.emit(UnreadsEvent::Reply { channel, text });
     }
 }
 
@@ -844,49 +896,46 @@ impl Render for UnreadsView {
                 })
                 .into_any_element()
         } else {
-            div()
+            v_flex()
                 .id("unreads-scroll")
+                .w_full()
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
+                .track_scroll(&self.scroll)
+                .children((0..groups.len()).map(|ix| {
+                    let reply_input = replying
+                        .as_ref()
+                        .filter(|r| r.channel == groups[ix].channel)
+                        .map(|r| r.input.clone());
+                    let show_esc_hint = focused == Some(ix) || (focused.is_none() && ix == 0);
+                    card_view(
+                        UnreadCardArgs {
+                            fixtures,
+                            ix,
+                            group: &groups[ix],
+                            collapsed: collapsed.contains(&groups[ix].channel),
+                            focused: focused == Some(ix),
+                            show_esc_hint,
+                            reply_input,
+                            open_thread: open_thread.as_ref(),
+                            saved_set: saved,
+                            quick_reactions: &quick_reactions,
+                            background,
+                        },
+                        cx,
+                    )
+                }))
                 .child(
-                    v_flex()
-                        .w_full()
-                        .children((0..groups.len()).map(|ix| {
-                            let reply_input = replying
-                                .as_ref()
-                                .filter(|(ch, _)| *ch == groups[ix].channel)
-                                .map(|(_, input)| input.clone());
-                            let show_esc_hint =
-                                focused == Some(ix) || (focused.is_none() && ix == 0);
-                            card_view(
-                                UnreadCardArgs {
-                                    fixtures,
-                                    ix,
-                                    group: &groups[ix],
-                                    collapsed: collapsed.contains(&groups[ix].channel),
-                                    focused: focused == Some(ix),
-                                    show_esc_hint,
-                                    reply_input,
-                                    open_thread: open_thread.as_ref(),
-                                    saved_set: saved,
-                                    quick_reactions: &quick_reactions,
-                                    background,
-                                },
-                                cx,
-                            )
-                        }))
-                        .child(
-                            h_flex().flex_none().justify_center().py_6().child(
-                                Button::new("unreads-mark-all-bottom")
-                                    .outline()
-                                    .with_size(Size::Small)
-                                    .label("Mark All Messages Read")
-                                    .on_click(cx.listener(|_, _, _, cx| {
-                                        cx.emit(UnreadsEvent::MarkAllRead)
-                                    })),
+                    h_flex().flex_none().justify_center().py_6().child(
+                        Button::new("unreads-mark-all-bottom")
+                            .outline()
+                            .with_size(Size::Small)
+                            .label("Mark All Messages Read")
+                            .on_click(
+                                cx.listener(|_, _, _, cx| cx.emit(UnreadsEvent::MarkAllRead)),
                             ),
-                        ),
+                    ),
                 )
                 .into_any_element()
         };
@@ -1307,6 +1356,24 @@ fn card_view(args: UnreadCardArgs<'_>, cx: &mut Context<UnreadsView>) -> AnyElem
                 .py_2()
                 .border_t_1()
                 .border_color(border)
+                // Consume plain Enter once the submit-on-enter textarea propagates it so GPUI
+                // does not fall back to IME text insertion (`"\n"`) when a draft stays open.
+                .on_action(cx.listener(|this, action: &Enter, _, cx| {
+                    if !action.secondary && !action.shift && this.replying.is_some() {
+                        cx.stop_propagation();
+                    } else {
+                        cx.propagate();
+                    }
+                }))
+                .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    if event.keystroke.key == "escape"
+                        && !event.keystroke.modifiers.modified()
+                        && this.replying.is_some()
+                    {
+                        this.cancel_reply(cx);
+                        cx.stop_propagation();
+                    }
+                }))
                 .child(
                     crate::preferences::text_input_box(&input, true, cx)
                         .flex_1()
@@ -1320,10 +1387,7 @@ fn card_view(args: UnreadCardArgs<'_>, cx: &mut Context<UnreadsView>) -> AnyElem
                             .label("Cancel"),
                         cx,
                     )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.replying = None;
-                        cx.notify();
-                    })),
+                    .on_click(cx.listener(|this, _, _, cx| this.cancel_reply(cx))),
                 )
                 .child(
                     crate::preferences::form_button(
@@ -1353,7 +1417,7 @@ fn card_view(args: UnreadCardArgs<'_>, cx: &mut Context<UnreadsView>) -> AnyElem
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::gpui::{Subscription, TestAppContext};
+    use gpui_kit::gpui::TestAppContext;
 
     use super::*;
     use crate::fixtures;
@@ -1814,7 +1878,7 @@ mod tests {
                     cx,
                 );
                 view.start_reply(c2.clone(), window, cx);
-                let input = view.replying.as_ref().unwrap().1.clone();
+                let input = view.replying.as_ref().expect("reply input").input.clone();
                 input.update(cx, |input, cx| input.set_value("ok", window, cx));
                 // C2's Send button captured position 1; a refresh lands meanwhile: C1 was read
                 // elsewhere and C3 is new, so C2 now sits first and C3 at position 1.
@@ -2032,7 +2096,7 @@ mod tests {
         vcx.update(|window, cx| {
             view.update(cx, |v, cx| {
                 v.start_reply(ChannelId::from("C0ENG"), window, cx);
-                let input = v.replying.as_ref().expect("reply input").1.clone();
+                let input = v.replying.as_ref().expect("reply input").input.clone();
                 input.update(cx, |st, cx| st.set_value("On it!", window, cx));
             });
             let _ = window.draw(cx);
@@ -2284,5 +2348,164 @@ mod tests {
                 assert_eq!(v.focused, None);
             });
         });
+    }
+
+    #[gpui::test]
+    fn mark_read_preserves_keyboard_focus_when_marking_non_focused_groups(cx: &mut TestAppContext) {
+        let fixtures = Arc::new(fixtures::load());
+        let view = cx.update(|cx| UnreadsView::new(fixtures.clone(), cx));
+        let (c1, c2, c3) = (
+            ChannelId::from("C1"),
+            ChannelId::from("C2"),
+            ChannelId::from("C3"),
+        );
+
+        cx.update(|cx| {
+            view.update(cx, |v, cx| {
+                // Case 1: focused = Some(2) (C3), mark ix = 0 (C1) read -> focus shifts to Some(1) (still C3).
+                v.show_local(
+                    fixtures.clone(),
+                    vec![
+                        group("C1", &["100.000001"]),
+                        group("C2", &["200.000001"]),
+                        group("C3", &["300.000001"]),
+                    ],
+                    cx,
+                );
+                v.focused = Some(2);
+                v.mark_read(&c1, cx);
+                assert_eq!(v.focused, Some(1));
+                assert_eq!(v.groups[1].channel, c3);
+
+                // Case 2: focused = Some(0) (C1), mark ix = 2 (C3) read -> focus stays Some(0) (still C1).
+                v.show_local(
+                    fixtures.clone(),
+                    vec![
+                        group("C1", &["100.000001"]),
+                        group("C2", &["200.000001"]),
+                        group("C3", &["300.000001"]),
+                    ],
+                    cx,
+                );
+                v.focused = Some(0);
+                v.mark_read(&c3, cx);
+                assert_eq!(v.focused, Some(0));
+                assert_eq!(v.groups[0].channel, c1);
+
+                // Case 3: marking the focused group itself clamps cleanly and clears on empty.
+                v.focused = Some(1);
+                v.mark_read(&c2, cx);
+                assert_eq!(v.focused, Some(0));
+                v.mark_read(&c1, cx);
+                assert_eq!(v.focused, None);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn quick_reply_enter_submits_escape_cancels_and_empty_or_failed_submit_keeps_draft(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let fixtures = Arc::new(fixtures::load());
+        let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = mounted.clone();
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let events_sub = events.clone();
+        let (_root, vcx) = cx.add_window_view(|window, cx| {
+            let view = UnreadsView::new(fixtures.clone(), cx);
+            cx.subscribe(&view, move |_, _, event, _| match event {
+                UnreadsEvent::Reply { channel, text } => {
+                    events_sub
+                        .borrow_mut()
+                        .push(format!("reply:{channel}:{text}"));
+                }
+                UnreadsEvent::MarkRead { channel, .. } => {
+                    events_sub.borrow_mut().push(format!("read:{channel}"));
+                }
+                _ => {}
+            })
+            .detach();
+            *slot.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let view = mounted.borrow_mut().take().expect("UnreadsView mounted");
+        let ch = ChannelId::from("C0ENG");
+
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.show_local(
+                    fixtures.clone(),
+                    vec![
+                        group("C0ENG", &["100.000001"]),
+                        group("C0GENERAL", &["200.000001"]),
+                    ],
+                    cx,
+                );
+                v.start_reply(ch.clone(), window, cx);
+            });
+            let _ = window.draw(cx);
+        });
+
+        // 1. Pressing Enter while empty keeps the quick-reply box open and emits nothing.
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        assert!(
+            events.borrow().is_empty(),
+            "empty Enter must not emit Reply"
+        );
+        assert!(
+            vcx.read(|cx| view.read(cx).replying.is_some()),
+            "empty Enter must not discard the quick-reply box"
+        );
+        assert_eq!(
+            vcx.read(|cx| {
+                view.read(cx)
+                    .replying
+                    .as_ref()
+                    .map(|r| r.input.read(cx).value().to_string())
+            }),
+            Some(String::new()),
+            "empty Enter must not insert a newline into the quick-reply box"
+        );
+
+        // 2. Typing text and pressing Enter emits UnreadsEvent::Reply; because the subscriber did
+        //    not mark_read (simulating a canceled guard / failed submit), the draft stays intact.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                let input = v.replying.as_ref().expect("reply input").input.clone();
+                input.update(cx, |st, cx| st.set_value("looks good", window, cx));
+                input.read(cx).focus_handle(cx).focus(window, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        assert_eq!(*events.borrow(), vec!["reply:C0ENG:looks good".to_owned()]);
+        assert_eq!(
+            vcx.read(|cx| {
+                view.read(cx)
+                    .replying
+                    .as_ref()
+                    .map(|r| r.input.read(cx).value().to_string())
+            }),
+            Some("looks good".to_owned()),
+            "draft must remain intact until submission succeeds"
+        );
+
+        // 3. Pressing Escape cancels quick-reply cleanly without marking the group read.
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        assert!(
+            vcx.read(|cx| view.read(cx).replying.is_none()),
+            "Escape inside quick-reply must close the reply box"
+        );
+        assert!(
+            events.borrow().iter().all(|e| !e.starts_with("read:")),
+            "Escape inside quick-reply must not mark the group read"
+        );
     }
 }

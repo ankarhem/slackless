@@ -164,6 +164,7 @@ fn sidebar_unread_counts_stepping_and_section_jumps(cx: &mut gpui::TestAppContex
             (second.clone(), false),
             (dm.clone(), true),
         ];
+        *s.section_heads.borrow_mut() = vec![first.clone(), dm.clone()];
         assert_eq!(s.step(&first, true, false), Some(second.clone()));
         assert_eq!(s.step(&first, true, true), Some(dm.clone()));
         assert_eq!(s.step(&dm, false, false), Some(second.clone()));
@@ -2527,5 +2528,503 @@ fn badge_count_sums_live_unread_dm_messages_from_dm_count(cx: &mut gpui::TestApp
             s.badge_count()
         );
         assert_eq!(s.badge_count(), 5);
+    });
+}
+
+#[gpui::test]
+fn rail_unread_dots_cache_hits_and_invalidates_on_state_changes(cx: &mut gpui::TestAppContext) {
+    use slackless_core::api::ConversationCounts;
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+    let mut fx = crate::fixtures::load();
+    fx.sample = false;
+    fx.messages.clear();
+    fx.counts.clear();
+    fx.notify_levels.clear();
+    let ch0 = fx.channels[0].id.clone();
+    let ch1 = fx.channels[1].id.clone();
+    let dm0 = fx.dms[0].id.clone();
+    fx.counts.insert(
+        ch1.clone(),
+        ConversationCounts {
+            id: ch1.clone(),
+            has_unreads: true,
+            ..Default::default()
+        },
+    );
+    fx.counts.insert(
+        dm0.clone(),
+        ConversationCounts {
+            id: dm0.clone(),
+            has_unreads: true,
+            dm_count: 1,
+            ..Default::default()
+        },
+    );
+    let fx = Arc::new(fx);
+
+    let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot = mounted.clone();
+    let init_sel = ch0.clone();
+    let (_root, vcx) = cx.add_window_view(move |window, cx| {
+        let entity = Sidebar::new(fx, init_sel, window, cx);
+        *slot.borrow_mut() = Some(entity.clone());
+        gpui_kit::component::Root::new(entity, window, cx)
+    });
+    let sidebar = mounted.borrow_mut().take().expect("mounted Sidebar");
+
+    sidebar.read_with(vcx, |s, _| {
+        assert_eq!(s.rail_unread_dots(), (true, true));
+        assert_eq!(s.rail_dots_cache.get(), Some((s.unread_rev, true, true)));
+        // Repeated calls reuse the cached entry at the same revision.
+        assert_eq!(s.rail_unread_dots(), (true, true));
+    });
+
+    // Marking the unread channel read bumps `unread_rev` and refreshes `home_dot` to false.
+    sidebar.update(vcx, |s, cx| s.mark_read(ch1.clone(), cx));
+    sidebar.read_with(vcx, |s, _| {
+        assert_eq!(s.rail_unread_dots(), (false, true));
+        assert_eq!(s.rail_dots_cache.get(), Some((s.unread_rev, false, true)));
+    });
+
+    // Marking the channel unread again restores `home_dot`.
+    sidebar.update(vcx, |s, cx| s.mark_unread(&ch1, cx));
+    sidebar.read_with(vcx, |s, _| {
+        assert_eq!(s.rail_unread_dots(), (true, true));
+    });
+
+    // Selecting the unread DM clears `dm_dot`.
+    sidebar.update(vcx, |s, cx| s.set_selected(dm0.clone(), cx));
+    sidebar.read_with(vcx, |s, _| {
+        assert_eq!(s.rail_unread_dots(), (true, false));
+    });
+}
+
+#[gpui::test]
+fn default_home_prefs_sorts_dms_by_recency_and_channels_alphabetically(
+    cx: &mut gpui::TestAppContext,
+) {
+    use slackless_core::api::ConversationCounts;
+    use slackless_core::types::{Ts, User};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+    let mut fx = crate::fixtures::load();
+    fx.sample = false;
+    fx.messages.clear();
+    fx.counts.clear();
+    fx.notify_levels.clear();
+    let me = fx.self_user.clone();
+
+    let u_alice = UserId::from("U0P19_ALICE");
+    let u_zoe = UserId::from("U0P19_ZOE");
+    fx.users_mut().extend([
+        User {
+            id: u_alice.clone(),
+            name: "alice".into(),
+            real_name: Some("Alice".into()),
+            ..Default::default()
+        },
+        User {
+            id: u_zoe.clone(),
+            name: "zoe".into(),
+            real_name: Some("Zoe".into()),
+            ..Default::default()
+        },
+    ]);
+
+    let ch_zebra = Conversation {
+        id: ChannelId::from("C0P19_ZEBRA"),
+        name: Some("zebra".into()),
+        is_channel: true,
+        ..Default::default()
+    };
+    let ch_alpha = Conversation {
+        id: ChannelId::from("C0P19_ALPHA"),
+        name: Some("alpha".into()),
+        is_channel: true,
+        ..Default::default()
+    };
+    let dm_alice_old = Conversation {
+        id: ChannelId::from("D0P19_ALICE"),
+        is_im: true,
+        is_open: true,
+        user: Some(u_alice),
+        ..Default::default()
+    };
+    let dm_zoe_new = Conversation {
+        id: ChannelId::from("D0P19_ZOE"),
+        is_im: true,
+        is_open: true,
+        user: Some(u_zoe),
+        ..Default::default()
+    };
+    let dm_own_uncounted = Conversation {
+        id: ChannelId::from("D0P19_OWN"),
+        is_im: true,
+        is_open: true,
+        user: Some(me),
+        ..Default::default()
+    };
+
+    // Give zebra a NEWER timestamp than alpha: Channels must still sort A-Z under default prefs.
+    // Give Zoe a NEWER timestamp than Alice: DMs must sort newest-first under default prefs.
+    for (id, ts) in [
+        (&ch_zebra.id, "1700000900.000000"),
+        (&ch_alpha.id, "1700000100.000000"),
+        (&dm_zoe_new.id, "1700000800.000000"),
+        (&dm_alice_old.id, "1700000200.000000"),
+    ] {
+        fx.counts.insert(
+            id.clone(),
+            ConversationCounts {
+                id: id.clone(),
+                latest: Some(Ts::from(ts)),
+                ..Default::default()
+            },
+        );
+    }
+
+    fx.channels = vec![ch_zebra.clone(), ch_alpha.clone()];
+    fx.dms = vec![
+        dm_own_uncounted.clone(),
+        dm_alice_old.clone(),
+        dm_zoe_new.clone(),
+    ];
+    fx.sections = vec![
+        ChannelSection {
+            id: "S_CHANNELS".into(),
+            name: "Channels".into(),
+            kind: SectionKind::Channels,
+            emoji: String::new(),
+            next_id: None,
+            channel_ids: Vec::new(),
+        },
+        ChannelSection {
+            id: "S_DMS".into(),
+            name: "Direct messages".into(),
+            kind: SectionKind::DirectMessages,
+            emoji: String::new(),
+            next_id: None,
+            channel_ids: Vec::new(),
+        },
+    ];
+
+    let selected = ch_alpha.id.clone();
+    let fx = Arc::new(fx);
+    let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot = mounted.clone();
+    let (_root, vcx) = cx.add_window_view(move |window, cx| {
+        let entity = Sidebar::new(fx, selected, window, cx);
+        *slot.borrow_mut() = Some(entity.clone());
+        gpui_kit::component::Root::new(entity, window, cx)
+    });
+    let sidebar = mounted.borrow_mut().take().expect("mounted Sidebar");
+
+    sidebar.read_with(vcx, |s, _| {
+        assert_eq!(s.home_prefs.sort, 0, "default HomePrefs sort is 0");
+
+        let mut ch_rows: Vec<&Conversation> = vec![&ch_zebra, &ch_alpha];
+        s.sort_section_rows(&SharedString::from("S_CHANNELS"), false, &mut ch_rows, None);
+        let ch_order: Vec<&str> = ch_rows.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(
+            ch_order,
+            ["C0P19_ALPHA", "C0P19_ZEBRA"],
+            "Channels must sort A-Z by default"
+        );
+
+        let mut dm_rows: Vec<&Conversation> = vec![&dm_own_uncounted, &dm_alice_old, &dm_zoe_new];
+        s.sort_section_rows(&SharedString::from("S_DMS"), true, &mut dm_rows, None);
+        let dm_order: Vec<&str> = dm_rows.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(
+            dm_order,
+            ["D0P19_ZOE", "D0P19_ALICE", "D0P19_OWN"],
+            "DMs must sort newest-first by default with uncounted own DM last"
+        );
+
+        let dm_menu = s.section_menu_input(
+            SharedString::from("S_DMS"),
+            Some("S_DMS"),
+            "Direct messages".into(),
+            &[dm_zoe_new.id.clone(), dm_alice_old.id.clone()],
+        );
+        assert_eq!(
+            dm_menu.sort,
+            SectionSort::Recency,
+            "server DirectMessages section menu must report Recency by default"
+        );
+
+        let fallback_dm_menu = s.section_menu_input(
+            SharedString::from("dms"),
+            None,
+            "Direct messages".into(),
+            std::slice::from_ref(&dm_zoe_new.id),
+        );
+        assert_eq!(
+            fallback_dm_menu.sort,
+            SectionSort::Recency,
+            "built-in dms section menu must report Recency by default"
+        );
+
+        let ch_menu = s.section_menu_input(
+            SharedString::from("S_CHANNELS"),
+            Some("S_CHANNELS"),
+            "Channels".into(),
+            &[ch_alpha.id.clone(), ch_zebra.id.clone()],
+        );
+        assert_eq!(
+            ch_menu.sort,
+            SectionSort::Alpha,
+            "Channels section menu must report Alpha by default"
+        );
+    });
+
+    // Global Home sort == 2 (Priority) must be reflected by `section_menu_input` unless overridden.
+    sidebar.update(vcx, |s, cx| {
+        s.set_home_prefs(
+            HomePrefs {
+                sort: 2,
+                ..Default::default()
+            },
+            cx,
+        );
+        s.set_section_sort(SharedString::from("S_DMS"), SectionSort::Alpha, cx);
+    });
+    sidebar.read_with(vcx, |s, _| {
+        let ch_menu = s.section_menu_input(
+            SharedString::from("S_CHANNELS"),
+            Some("S_CHANNELS"),
+            "Channels".into(),
+            &[],
+        );
+        assert_eq!(ch_menu.sort, SectionSort::Priority);
+        let dm_menu = s.section_menu_input(
+            SharedString::from("S_DMS"),
+            Some("S_DMS"),
+            "Direct messages".into(),
+            &[],
+        );
+        assert_eq!(
+            dm_menu.sort,
+            SectionSort::Alpha,
+            "per-section override must take precedence over global Priority"
+        );
+    });
+}
+
+#[gpui::test]
+fn step_section_follows_rendered_visual_order_across_starred_custom_private_and_dms(
+    cx: &mut gpui::TestAppContext,
+) {
+    use slackless_core::api::ConversationCounts;
+    use slackless_core::types::{Ts, User};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let mut fx = crate::fixtures::load();
+    fx.sample = false;
+    fx.messages.clear();
+    fx.counts.clear();
+    fx.notify_levels.clear();
+    fx.collapsed_sections.clear();
+
+    let u_old = UserId::from("U0P110_OLD");
+    let u_new = UserId::from("U0P110_NEW");
+    fx.users_mut().extend([
+        User {
+            id: u_old.clone(),
+            name: "amy".into(),
+            real_name: Some("Amy".into()),
+            ..Default::default()
+        },
+        User {
+            id: u_new.clone(),
+            name: "zara".into(),
+            real_name: Some("Zara".into()),
+            ..Default::default()
+        },
+    ]);
+
+    let mk_ch = |id: &str, name: &str, is_private: bool| Conversation {
+        id: ChannelId::from(id),
+        name: Some(name.into()),
+        is_channel: !is_private,
+        is_group: is_private,
+        is_private,
+        ..Default::default()
+    };
+    let c_star = mk_ch("C0STAR", "starred-top", false);
+    let c_custom_z = mk_ch("C0CUST_Z", "zulu", false);
+    let c_custom_a = mk_ch("C0CUST_A", "alpha", false);
+    let c_pub_b = mk_ch("C0PUB_B", "beta", false);
+    let c_pub_a = mk_ch("C0PUB_A", "aardvark", false);
+    let c_priv_z = mk_ch("C0PRIV_Z", "secret-z", true);
+    let c_priv_a = mk_ch("C0PRIV_A", "secret-a", true);
+    let d_old = Conversation {
+        id: ChannelId::from("D0OLD"),
+        is_im: true,
+        is_open: true,
+        user: Some(u_old),
+        ..Default::default()
+    };
+    let d_new = Conversation {
+        id: ChannelId::from("D0NEW"),
+        is_im: true,
+        is_open: true,
+        user: Some(u_new),
+        ..Default::default()
+    };
+
+    fx.counts.insert(
+        d_old.id.clone(),
+        ConversationCounts {
+            id: d_old.id.clone(),
+            latest: Some(Ts::from("1700000100.000000")),
+            ..Default::default()
+        },
+    );
+    fx.counts.insert(
+        d_new.id.clone(),
+        ConversationCounts {
+            id: d_new.id.clone(),
+            latest: Some(Ts::from("1700000900.000000")),
+            ..Default::default()
+        },
+    );
+
+    fx.channels = vec![
+        c_star.clone(),
+        c_custom_z.clone(),
+        c_custom_a.clone(),
+        c_pub_b.clone(),
+        c_pub_a.clone(),
+        c_priv_z.clone(),
+        c_priv_a.clone(),
+    ];
+    fx.dms = vec![d_old.clone(), d_new.clone()];
+    // Custom section lists `zulu` before `alpha` in raw `channel_ids`, so Alpha sorting puts
+    // `C0CUST_A` visually first!
+    fx.sections = vec![
+        ChannelSection {
+            id: "S_CUSTOM".into(),
+            name: "Team".into(),
+            kind: SectionKind::Standard,
+            emoji: String::new(),
+            next_id: None,
+            channel_ids: vec![c_custom_z.id.clone(), c_custom_a.id.clone()],
+        },
+        ChannelSection {
+            id: "S_CHANNELS".into(),
+            name: "Channels".into(),
+            kind: SectionKind::Channels,
+            emoji: String::new(),
+            next_id: None,
+            channel_ids: Vec::new(),
+        },
+        ChannelSection {
+            id: "S_DMS".into(),
+            name: "Direct messages".into(),
+            kind: SectionKind::DirectMessages,
+            emoji: String::new(),
+            next_id: None,
+            channel_ids: Vec::new(),
+        },
+    ];
+
+    let selected = c_star.id.clone();
+    let fx = Arc::new(fx);
+    let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot = mounted.clone();
+    let (_root, vcx) = cx.add_window_view(move |window, cx| {
+        let entity = Sidebar::new(fx, selected, window, cx);
+        *slot.borrow_mut() = Some(entity.clone());
+        gpui_kit::component::Root::new(entity, window, cx)
+    });
+    let sidebar = mounted.borrow_mut().take().expect("mounted Sidebar");
+
+    sidebar.update(vcx, |s, cx| {
+        s.local_starred.insert(c_star.id.clone());
+        s.set_home_prefs(
+            HomePrefs {
+                separate_private: true,
+                ..Default::default()
+            },
+            cx,
+        );
+    });
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+
+    let expected_heads = vec![
+        c_star.id.clone(),
+        c_custom_a.id.clone(),
+        c_pub_a.id.clone(),
+        c_priv_a.id.clone(),
+        d_new.id.clone(),
+    ];
+
+    sidebar.read_with(vcx, |s, _| {
+        assert_eq!(
+            *s.section_heads.borrow(),
+            expected_heads,
+            "rendered section heads must match visual order across Starred, custom, Channels, Private channels, and DMs"
+        );
+
+        // Forward stepping visits every section's visually first row and wraps cleanly.
+        let mut cur = expected_heads[0].clone();
+        let mut forward_visited = Vec::new();
+        for _ in 0..expected_heads.len() {
+            cur = s
+                .step_section(&cur, true)
+                .expect("forward step_section must find next section head");
+            forward_visited.push(cur.clone());
+        }
+        let expected_forward = vec![
+            c_custom_a.id.clone(),
+            c_pub_a.id.clone(),
+            c_priv_a.id.clone(),
+            d_new.id.clone(),
+            c_star.id.clone(),
+        ];
+        assert_eq!(forward_visited, expected_forward);
+
+        // Backward stepping visits every section's visually first row in exact reverse order.
+        let mut cur = expected_heads[0].clone();
+        let mut backward_visited = Vec::new();
+        for _ in 0..expected_heads.len() {
+            cur = s
+                .step_section(&cur, false)
+                .expect("backward step_section must find previous section head");
+            backward_visited.push(cur.clone());
+        }
+        let expected_backward = vec![
+            d_new.id.clone(),
+            c_priv_a.id.clone(),
+            c_pub_a.id.clone(),
+            c_custom_a.id.clone(),
+            c_star.id.clone(),
+        ];
+        assert_eq!(backward_visited, expected_backward);
+
+        // Stepping from a non-head row inside the custom section (`c_custom_z`).
+        assert_eq!(
+            s.step_section(&c_custom_z.id, true),
+            Some(c_pub_a.id.clone()),
+            "forward from non-head custom row jumps to next section's head"
+        );
+        assert_eq!(
+            s.step_section(&c_custom_z.id, false),
+            Some(c_custom_a.id.clone()),
+            "backward from non-head custom row jumps to current section's visually first row"
+        );
     });
 }

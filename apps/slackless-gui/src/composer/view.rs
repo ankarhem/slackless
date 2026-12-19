@@ -384,9 +384,12 @@ impl Composer {
 
 impl Render for Composer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        self.render_count.set(self.render_count.get() + 1);
         for stale in self.stale_gif_urls.drain(..) {
             crate::emoji::evict_gif_asset(&stale, window, cx);
         }
+        let had_pending_placeholder = self.pending_placeholder.is_some();
         if let Some(placeholder) = self.pending_placeholder.take() {
             let placeholder = match placeholder {
                 Placeholder::Text(text) => {
@@ -476,6 +479,7 @@ impl Render for Composer {
                         .child("\u{2715}")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.upload_warning = None;
+                            this.invalidate_layout_measure();
                             cx.notify();
                         })),
                 )
@@ -617,6 +621,7 @@ impl Render for Composer {
                     cx.defer(move |cx| {
                         let _ = entity.update(cx, |composer, cx| {
                             composer.box_width = Some(laid_out);
+                            composer.invalidate_layout_measure();
                             cx.notify();
                         });
                     });
@@ -629,11 +634,51 @@ impl Render for Composer {
         .left_0()
         .w_full()
         .h(px(0.));
+        let can_cache_this_frame = !self.is_stale
+            && !had_pending_placeholder
+            && editor_focused == self.was_focused
+            && !self.has_dynamic_overlay();
+        let height_entity = cx.entity().downgrade();
+        let layout_fingerprint = self.layout_fingerprint();
+        let height_measure = canvas(
+            move |bounds, window, cx| {
+                if !can_cache_this_frame {
+                    return;
+                }
+                let height = bounds.size.height;
+                if height > px(0.)
+                    && let Some(entity) = height_entity.upgrade()
+                {
+                    let composer = entity.read(cx);
+                    composer.cached_measure.set(Some((
+                        window.viewport_size().width,
+                        window.rem_size(),
+                        height,
+                    )));
+                    composer.cached_fingerprint.set(Some(layout_fingerprint));
+                    if let Some(mounted_h) = composer.mounted_cached_height.get()
+                        && (mounted_h - height).abs() >= px(0.5)
+                    {
+                        composer.needs_measure.set(true);
+                        let notify_entity = entity.downgrade();
+                        cx.defer(move |cx| {
+                            let _ = notify_entity.update(cx, |_, cx| cx.notify());
+                        });
+                    } else {
+                        composer.needs_measure.set(false);
+                    }
+                }
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .inset_0();
         let theme = cx.theme();
         div()
             .key_context("Composer")
             .relative()
             .w_full()
+            .child(height_measure)
             .when(!self.edit_mode, |el| el.px_4().pt_2())
             .capture_action(cx.listener(Self::on_enter))
             .capture_action(cx.listener(Self::on_up))

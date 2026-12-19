@@ -56,7 +56,7 @@ pub enum ChannelDetailsEvent {
     /// A description save: the root posts it to the core (`conversations.setPurpose`).
     SetPurpose { channel: ChannelId, purpose: String },
     /// The button row's huddle button.
-    StartHuddle,
+    StartHuddle(ChannelId),
     /// The notifications dropdown's choice, the header bell's sibling.
     SetNotifyLevel {
         channel: ChannelId,

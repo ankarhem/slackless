@@ -1521,3 +1521,399 @@ fn preferences_window_close_action_stops_mic_probe_and_removes_window(
         );
     });
 }
+
+#[gpui::test]
+fn audio_video_stt_setup_uses_cached_snapshot_and_refreshes_async_on_provider_change(
+    cx: &mut gpui::TestAppContext,
+) {
+    use slackless_core::huddle::{ProviderSetupStatus, TranscriptionProvider};
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+    use std::rc::Rc;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let prefs_slot: Rc<RefCell<Option<Entity<Preferences>>>> = Rc::new(RefCell::new(None));
+    let slot_in = prefs_slot.clone();
+    let win = cx.open_window(
+        gpui::size(gpui::px(1000.), gpui::px(1800.)),
+        move |window, cx| {
+            let p = Preferences::new(window, cx);
+            *slot_in.borrow_mut() = Some(p.clone());
+            gpui_kit::base::Root::new(p, window, cx)
+        },
+    );
+    let prefs = prefs_slot.borrow_mut().take().expect("Preferences");
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+    // 1. Seed a synthetic cached snapshot for Parakeet and render without triggering disk probing.
+    let seeded = ProviderSetupStatus {
+        provider: TranscriptionProvider::ParakeetV3,
+        model_ready: true,
+        binary_ready: true,
+        model_path: PathBuf::from("/tmp/synthetic-parakeet"),
+        disk_bytes: 123_456,
+        download_size_hint: "~640 MB",
+        binary_path: Some(PathBuf::from("/tmp/libonnxruntime.dylib")),
+    };
+    let seeded_clone = seeded.clone();
+    vcx.update(|window, cx| {
+        prefs.update(cx, |p, cx| {
+            p.section = Section::AudioVideo;
+            p.settings.huddle_transcription_provider = 1;
+            p.stt_probed_provider = Some(TranscriptionProvider::ParakeetV3);
+            p.stt_setup_snapshot = Some(seeded_clone);
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+    });
+    assert!(
+        vcx.debug_bounds("prefs-stt-status-card").is_some(),
+        "cached STT status card must render"
+    );
+    assert!(
+        vcx.debug_bounds("prefs-stt-delete").is_some(),
+        "cached model_ready snapshot must render Remove model button without re-probing disk"
+    );
+    vcx.read(|cx| {
+        assert_eq!(
+            prefs.read(cx).stt_setup_snapshot.as_ref(),
+            Some(&seeded),
+            "render must read cached stt_setup_snapshot rather than synchronously probing disk"
+        );
+    });
+
+    // 2. Switching provider bumps generation, clears mismatched cache, and refreshes asynchronously.
+    let gen_before = vcx.read(|cx| prefs.read(cx).stt_setup_gen);
+    vcx.update(|_, cx| {
+        prefs.update(cx, |p, cx| p.set_transcription_provider(2, cx));
+    });
+    vcx.read(|cx| {
+        let p = prefs.read(cx);
+        assert!(
+            p.stt_setup_gen > gen_before,
+            "provider change must advance stt_setup_gen"
+        );
+        assert!(
+            p.stt_setup_snapshot
+                .as_ref()
+                .is_none_or(|s| s.provider == TranscriptionProvider::WhisperTurbo),
+            "provider change must drop stale Parakeet snapshot immediately"
+        );
+    });
+    vcx.run_until_parked();
+    vcx.read(|cx| {
+        let p = prefs.read(cx);
+        assert_eq!(
+            p.stt_setup_snapshot.as_ref().map(|s| s.provider),
+            Some(TranscriptionProvider::WhisperTurbo),
+            "background probe must populate stt_setup_snapshot for newly selected provider"
+        );
+    });
+
+    // 3. on_reopen refreshes asynchronously when on AudioVideo; switching to SlackBuiltIn clears snapshot.
+    let gen_reopen = vcx.read(|cx| prefs.read(cx).stt_setup_gen);
+    vcx.update(|_, cx| {
+        prefs.update(cx, |p, cx| p.on_reopen(cx));
+    });
+    assert!(vcx.read(|cx| prefs.read(cx).stt_setup_gen) > gen_reopen);
+    vcx.run_until_parked();
+
+    vcx.update(|_, cx| {
+        prefs.update(cx, |p, cx| p.set_transcription_provider(0, cx));
+    });
+    vcx.run_until_parked();
+    vcx.read(|cx| {
+        assert!(
+            prefs.read(cx).stt_setup_snapshot.is_none(),
+            "SlackBuiltIn needs no local setup snapshot"
+        );
+    });
+}
+
+#[gpui::test]
+fn language_manual_timezone_pick_disables_automatic_and_updates_effective_timezone(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui_kit::gpui::{Modifiers, point};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let prefs_slot: Rc<RefCell<Option<Entity<Preferences>>>> = Rc::new(RefCell::new(None));
+    let slot_in = prefs_slot.clone();
+    let win = cx.open_window(
+        gpui::size(gpui::px(1000.), gpui::px(900.)),
+        move |window, cx| {
+            let p = Preferences::new(window, cx);
+            *slot_in.borrow_mut() = Some(p.clone());
+            gpui_kit::base::Root::new(p, window, cx)
+        },
+    );
+    let prefs = prefs_slot.borrow_mut().take().expect("Preferences");
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+    // Defaults start with timezone_auto == true (effective timezone() == None).
+    vcx.update(|window, cx| {
+        prefs.update(cx, |p, cx| {
+            assert!(p.settings().timezone_auto);
+            assert_eq!(p.settings().timezone(), None);
+            p.settings.timezone = "UTC".to_owned();
+            p.show(Section::Language, cx);
+        });
+        let _ = window.draw(cx);
+    });
+
+    // Click the time zone dropdown trigger to expand the manual options.
+    let tz_bounds = vcx
+        .debug_bounds("tz-select")
+        .expect("time zone select must render");
+    vcx.simulate_click(tz_bounds.center(), Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        assert_eq!(prefs.read(cx).open_select, Some("tz"));
+        let _ = window.draw(cx);
+    });
+
+    // Click the first manual option ("Europe/Stockholm") below the trigger.
+    let opt0_pt = point(tz_bounds.center().x, tz_bounds.bottom() + px(22.));
+    vcx.simulate_click(opt0_pt, Modifiers::default());
+    vcx.run_until_parked();
+
+    vcx.read(|cx| {
+        let p = prefs.read(cx);
+        assert_eq!(p.open_select, None, "picking a time zone closes the menu");
+        assert!(
+            !p.settings().timezone_auto,
+            "picking a manual time zone must turn off timezone_auto"
+        );
+        assert_eq!(
+            p.settings().timezone(),
+            Some("Europe/Stockholm"),
+            "effective settings.timezone() must reflect the newly picked manual zone"
+        );
+    });
+}
+
+#[gpui::test]
+fn appearance_custom_hex_inputs_notify_and_update_preview_swatches(cx: &mut gpui::TestAppContext) {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let prefs_slot: Rc<RefCell<Option<Entity<Preferences>>>> = Rc::new(RefCell::new(None));
+    let slot_in = prefs_slot.clone();
+    let notifies = Rc::new(Cell::new(0usize));
+    let notifies_obs = notifies.clone();
+    let win = cx.open_window(
+        gpui::size(gpui::px(1100.), gpui::px(2400.)),
+        move |window, cx| {
+            let p = Preferences::new(window, cx);
+            cx.observe(&p, move |_, _, _| {
+                notifies_obs.set(notifies_obs.get() + 1);
+            })
+            .detach();
+            *slot_in.borrow_mut() = Some(p.clone());
+            gpui_kit::base::Root::new(p, window, cx)
+        },
+    );
+    let prefs = prefs_slot.borrow_mut().take().expect("Preferences");
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+    let (sb_input, ac_input) = vcx.update(|window, cx| {
+        prefs.update(cx, |p, cx| p.show(Section::Appearance, cx));
+        let _ = window.draw(cx);
+        let p = prefs.read(cx);
+        (p.custom_sidebar_hex.clone(), p.custom_accent_hex.clone())
+    });
+    assert!(vcx.debug_bounds("custom-sidebar-hex-swatch").is_some());
+    assert!(vcx.debug_bounds("custom-accent-hex-swatch").is_some());
+
+    for (field, selector, bad, good) in [
+        (&sb_input, "custom-sidebar-hex-swatch", "#ZZZ", "#224466"),
+        (&ac_input, "custom-accent-hex-swatch", "nope", "#11AA55"),
+    ] {
+        let before = notifies.get();
+        vcx.update(|window, cx| {
+            field.update(cx, |s, cx| {
+                s.set_value(bad, window, cx);
+                cx.emit(InputEvent::Change);
+            });
+        });
+        vcx.run_until_parked();
+        assert!(
+            notifies.get() > before,
+            "typing in {selector} input must notify Preferences"
+        );
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds(selector).is_none(),
+            "invalid hex must hide live preview swatch {selector}"
+        );
+
+        let before_valid = notifies.get();
+        vcx.update(|window, cx| {
+            field.update(cx, |s, cx| {
+                s.set_value(good, window, cx);
+                cx.emit(InputEvent::Change);
+            });
+        });
+        vcx.run_until_parked();
+        assert!(
+            notifies.get() > before_valid,
+            "typing valid hex in {selector} input must notify Preferences"
+        );
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds(selector).is_some(),
+            "valid hex must restore live preview swatch {selector}"
+        );
+    }
+}
+
+#[gpui::test]
+fn advanced_ai_connection_test_ignores_stale_completions_after_edits_or_provider_switch(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui_kit::gpui::Modifiers;
+    use slackless_core::summarize::{AiProvider, ConnectionTestResult};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let prefs_slot: Rc<RefCell<Option<Entity<Preferences>>>> = Rc::new(RefCell::new(None));
+    let slot_in = prefs_slot.clone();
+    let win = cx.open_window(
+        gpui::size(gpui::px(1100.), gpui::px(3600.)),
+        move |window, cx| {
+            let p = Preferences::new(window, cx);
+            *slot_in.borrow_mut() = Some(p.clone());
+            gpui_kit::base::Root::new(p, window, cx)
+        },
+    );
+    let prefs = prefs_slot.borrow_mut().take().expect("Preferences");
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+    let dummy_ok = |detail: &str| ConnectionTestResult {
+        provider: AiProvider::Ollama,
+        endpoint: "http://localhost:11434/v1".into(),
+        model: "llama3.2".into(),
+        available_models_count: Some(1),
+        model_listed: Some(true),
+        latency_ms: 42,
+        detail: detail.to_owned(),
+    };
+
+    let (url_in, model_in) = vcx.update(|window, cx| {
+        prefs.update(cx, |p, cx| p.show(Section::Advanced, cx));
+        let _ = window.draw(cx);
+        let p = prefs.read(cx);
+        (p.ai_base_url_input.clone(), p.ai_model_input.clone())
+    });
+
+    // 1. Editing base_url invalidates an in-flight test generation.
+    let gen1 = vcx.update(|_, cx| {
+        prefs.update(cx, |p, _| {
+            p.ai_test_gen = p.ai_test_gen.wrapping_add(1);
+            p.ai_test_running = true;
+            p.ai_test_gen
+        })
+    });
+    vcx.update(|window, cx| {
+        url_in.update(cx, |s, cx| {
+            s.set_value("http://localhost:1234/v1", window, cx);
+            cx.emit(InputEvent::Change);
+        });
+    });
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        prefs.update(cx, |p, cx| {
+            assert_ne!(p.ai_test_gen, gen1);
+            assert!(!p.ai_test_running);
+            assert!(!p.apply_ai_connection_test_result(gen1, Ok(dummy_ok("stale url")), cx));
+            assert!(p.ai_test_status.is_none());
+        });
+    });
+
+    // 2. Editing model invalidates an in-flight test generation.
+    let gen2 = vcx.update(|_, cx| {
+        prefs.update(cx, |p, _| {
+            p.ai_test_gen = p.ai_test_gen.wrapping_add(1);
+            p.ai_test_running = true;
+            p.ai_test_gen
+        })
+    });
+    vcx.update(|window, cx| {
+        model_in.update(cx, |s, cx| {
+            s.set_value("qwen3:8b", window, cx);
+            cx.emit(InputEvent::Change);
+        });
+    });
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        prefs.update(cx, |p, cx| {
+            assert_ne!(p.ai_test_gen, gen2);
+            assert!(!p.ai_test_running);
+            assert!(!p.apply_ai_connection_test_result(gen2, Err("stale model".into()), cx));
+            assert!(p.ai_test_status.is_none());
+        });
+    });
+
+    // 3. Switching provider preset invalidates an in-flight test generation.
+    let gen3 = vcx.update(|window, cx| {
+        let g = prefs.update(cx, |p, cx| {
+            p.ai_test_gen = p.ai_test_gen.wrapping_add(1);
+            p.ai_test_running = true;
+            cx.notify();
+            p.ai_test_gen
+        });
+        let _ = window.draw(cx);
+        g
+    });
+    let openai_pt = vcx
+        .debug_bounds("adv-ai-provider-openai")
+        .expect("OpenAI provider button must render")
+        .center();
+    vcx.simulate_click(openai_pt, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        prefs.update(cx, |p, cx| {
+            assert_eq!(p.settings().ai_summary.provider, AiProvider::OpenAi);
+            assert_ne!(p.ai_test_gen, gen3);
+            assert!(!p.ai_test_running);
+            assert!(!p.apply_ai_connection_test_result(gen3, Ok(dummy_ok("stale provider")), cx));
+            assert!(p.ai_test_status.is_none());
+
+            // 4. A matching current generation applies cleanly.
+            p.ai_test_gen = p.ai_test_gen.wrapping_add(1);
+            let gen4 = p.ai_test_gen;
+            p.ai_test_running = true;
+            assert!(p.apply_ai_connection_test_result(gen4, Ok(dummy_ok("connected")), cx));
+            assert!(!p.ai_test_running);
+            assert_eq!(p.ai_test_status, Some((true, "connected".to_owned())));
+        });
+    });
+}

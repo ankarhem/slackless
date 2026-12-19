@@ -17,17 +17,44 @@ use super::meta::{
     CARD_W, download_url, external_subtitle, file_icon, file_name, human_size, pdf_thumb_url,
 };
 
+/// Pick the first clickable URL on an external file card. When no custom
+/// [`crate::messages::LinkHandler`] is attached to apply the workspace URL policy, enforce
+/// [`crate::zoom::DEFAULT_PROTOCOL_ALLOWLIST`] so unsafe schemes (`javascript:`, `file:`,
+/// `smb:`, etc.) are never opened.
+fn external_file_open_url(file: &File, has_link_router: bool) -> Option<String> {
+    [
+        file.permalink.as_deref(),
+        file.url_private.as_deref(),
+        file.permalink_public.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .find(|url| {
+        !url.is_empty()
+            && (has_link_router
+                || crate::zoom::is_protocol_allowed(url, crate::zoom::DEFAULT_PROTOCOL_ALLOWLIST))
+    })
+    .map(str::to_owned)
+}
+
 /// Compact external file title preview card (`F-COLLAB-586`): shows provider badge, clickable
-/// title, and an open-in-browser affordance.
+/// title, and an open-in-browser affordance routed through [`crate::messages::route_link`].
 pub(super) fn external_file_card(file: &File, cx: &App) -> Div {
+    external_file_card_with_links(file, None, cx)
+}
+
+/// Variant of [`external_file_card`] that routes URL clicks through `links` when provided so
+/// Slack permalinks, `slack://` deep links, `protocol_allowlist`, and `warn_external` apply.
+pub(super) fn external_file_card_with_links(
+    file: &File,
+    links: Option<&crate::messages::LinkHandler>,
+    cx: &App,
+) -> Div {
     let theme = cx.theme();
     let (icon, tile) = file_icon(file, cx);
     let subtitle = external_subtitle(file);
-    let open_url = file
-        .permalink
-        .clone()
-        .or_else(|| file.url_private.clone())
-        .or_else(|| file.permalink_public.clone());
+    let open_url = external_file_open_url(file, links.is_some());
     let mut card = h_flex()
         .id(SharedString::from(format!("ext-file-card-{}", file.id)))
         .debug_selector(|| format!("ext-file-card-{}", file.id))
@@ -80,10 +107,19 @@ pub(super) fn external_file_card(file: &File, cx: &App) -> Div {
                 .size(px(15.)),
         );
     if let Some(url) = open_url {
+        let links = links.cloned();
         card = card
             .cursor_pointer()
             .hover(|c| c.bg(theme.secondary))
-            .on_click(move |_, _, cx| cx.open_url(&url));
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                crate::messages::route_link(
+                    links.as_ref(),
+                    crate::messages::LinkTarget::Url(url.clone().into()),
+                    window,
+                    cx,
+                );
+            });
     }
     div().child(card)
 }
@@ -418,4 +454,108 @@ pub(super) fn pdf_card(
         thumb_source,
         on_open: on_open.cloned(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use slackless_core::types::FileId;
+
+    #[test]
+    fn external_file_open_url_rejects_disallowed_schemes_without_router() {
+        let unsafe_only = File {
+            id: FileId::from("F_UNSAFE"),
+            permalink: Some("javascript:alert(1)".into()),
+            url_private: Some("file:///etc/passwd".into()),
+            permalink_public: Some("   ".into()),
+            ..Default::default()
+        };
+        assert_eq!(external_file_open_url(&unsafe_only, false), None);
+
+        // Falls through from disallowed permalink to safe https url_private.
+        let fallback_safe = File {
+            id: FileId::from("F_FALLBACK"),
+            permalink: Some("smb://evil.local/share".into()),
+            url_private: Some("https://docs.google.com/document/d/123".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            external_file_open_url(&fallback_safe, false).as_deref(),
+            Some("https://docs.google.com/document/d/123")
+        );
+
+        // With a link router installed, custom schemes are passed through so the router's
+        // protocol allowlist and external-link prompt decide.
+        let custom_scheme = File {
+            id: FileId::from("F_CUSTOM"),
+            permalink: Some("figma://file/abc".into()),
+            ..Default::default()
+        };
+        assert_eq!(external_file_open_url(&custom_scheme, false), None);
+        assert_eq!(
+            external_file_open_url(&custom_scheme, true).as_deref(),
+            Some("figma://file/abc")
+        );
+    }
+
+    #[gpui_kit::gpui::test]
+    fn external_file_card_routes_clicks_through_link_handler(cx: &mut gpui_kit::TestAppContext) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use ::gpui::{Context, Modifiers, Render};
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let routed: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let routed_cb = routed.clone();
+        let links: crate::messages::LinkHandler = Rc::new(move |target, _, _| {
+            if let crate::messages::LinkTarget::Url(url) = target {
+                routed_cb.borrow_mut().push(url.to_string());
+            }
+        });
+
+        let file = File {
+            id: FileId::from("F_EXT_ROUTE"),
+            name: Some("Roadmap.gdoc".into()),
+            is_external: true,
+            external_type: Some("gdrive".into()),
+            permalink: Some("https://docs.google.com/document/d/roadmap".into()),
+            ..Default::default()
+        };
+
+        struct ExtCardHost {
+            file: File,
+            links: crate::messages::LinkHandler,
+        }
+        impl Render for ExtCardHost {
+            fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().p_2().child(external_file_card_with_links(
+                    &self.file,
+                    Some(&self.links),
+                    cx,
+                ))
+            }
+        }
+
+        let (_view, vcx) = cx.add_window_view(move |_, _| ExtCardHost { file, links });
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let pt = vcx
+            .debug_bounds("ext-file-card-F_EXT_ROUTE")
+            .expect("external file card renders")
+            .center();
+        vcx.simulate_click(pt, Modifiers::default());
+        vcx.run_until_parked();
+
+        assert_eq!(
+            routed.borrow().as_slice(),
+            &["https://docs.google.com/document/d/roadmap"]
+        );
+    }
 }

@@ -18,9 +18,9 @@ use crate::theme::{self, ViewerChrome};
 use super::item::poster_source_if_present;
 use super::pdf::{
     PDF_MINIMAP_GAP, PDF_MINIMAP_ITEM_PAD_Y, PDF_MINIMAP_LABEL_H, PDF_MINIMAP_PAD_Y,
-    PDF_MINIMAP_WIDTH, PDF_PAGE_GAP, PDF_STAGE_PAD_Y, pdf_minimap_layout, pdf_page_layout,
-    pdf_stage_viewport,
+    PDF_MINIMAP_WIDTH, PDF_PAGE_GAP, PDF_STAGE_PAD_Y, pdf_stage_viewport,
 };
+use super::playback::Playback;
 use super::video::VideoState;
 use super::{ImageViewer, ViewerMedia, ZOOM_STEPS};
 
@@ -36,25 +36,42 @@ impl ImageViewer {
     ) -> AnyElement {
         let zoom = ZOOM_STEPS[self.zoom_ix];
         match &self.current().media {
-            ViewerMedia::Image => self.image_stage(zoom),
+            ViewerMedia::Image => self.image_stage(zoom, cx),
             ViewerMedia::Video(_) => self.video_stage(chrome, video, cx),
             ViewerMedia::Pdf(_) => self.pdf_stage(chrome, zoom, window, cx),
         }
     }
 
-    /// A still image scaled to the zoom.
-    fn image_stage(&self, zoom: f32) -> AnyElement {
+    /// A still image scaled to the zoom; when zoomed past `1.0x`, left-button drag pans within
+    /// clamped overflow bounds.
+    fn image_stage(&self, zoom: f32, cx: &mut Context<Self>) -> AnyElement {
         let current = self.current();
         let source = current.source.clone();
         let download = current.download.clone();
         let name = current.name.clone();
+        let zoomed = zoom > 1.0;
+        let panning = self.is_panning_image();
+        let pan = self.pan;
         div()
             .id("viewer-image-stage")
+            .flex_none()
             .w(relative(zoom))
             .h(relative(zoom))
+            .when(zoomed, |el| el.relative().left(pan.x).top(pan.y))
+            .when(zoomed && !panning, |el| el.cursor_grab())
+            .when(zoomed && panning, |el| el.cursor_grabbing())
             .flex()
             .items_center()
             .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|viewer, event: &MouseDownEvent, _, cx| {
+                    if ZOOM_STEPS[viewer.zoom_ix] > 1.0 {
+                        cx.stop_propagation();
+                        viewer.begin_image_pan(event.position, cx);
+                    }
+                }),
+            )
             .child(
                 crate::media::Picture::new(source.clone())
                     .image_cache(self.image_cache.clone())
@@ -149,6 +166,26 @@ impl ImageViewer {
         } else {
             None
         };
+        let stage_surface = if video.surface.is_some() {
+            crate::media::render_video_surface(video.surface.clone(), None, px(8.))
+        } else {
+            let image_cache = self.image_cache.clone();
+            div()
+                .relative()
+                .size_full()
+                .rounded(px(8.))
+                .overflow_hidden()
+                .bg(theme::media_backdrop_bg())
+                .when_some(poster, move |el, poster| {
+                    el.child(
+                        crate::media::Picture::new(poster)
+                            .image_cache(image_cache)
+                            .fit(ObjectFit::Contain)
+                            .radius(px(8.)),
+                    )
+                })
+                .into_any_element()
+        };
         div()
             .id("viewer-video-stage")
             .relative()
@@ -160,11 +197,7 @@ impl ImageViewer {
             .on_click(cx.listener(|viewer, _, window, cx| {
                 viewer.toggle_video_play(window, cx);
             }))
-            .child(crate::media::render_video_surface(
-                video.surface.clone(),
-                poster,
-                px(8.),
-            ))
+            .child(stage_surface)
             .children(overlay)
             .into_any_element()
     }
@@ -265,7 +298,10 @@ impl ImageViewer {
 
         let (stage_w, stage_h) =
             pdf_stage_viewport(window, self.images.len() > 1, self.pdf_minimap_visible());
-        let layout = pdf_page_layout(&page_dims, stage_w, stage_h, zoom);
+        let layout = match self.playback.as_mut() {
+            Some(Playback::Pdf(pb)) => pb.page_layout(stage_w, stage_h, zoom),
+            _ => return div().id("viewer-pdf-stage").size_full().into_any_element(),
+        };
         let page_count = layout.len();
 
         let mut bounds_cells = Vec::with_capacity(page_count);
@@ -288,10 +324,10 @@ impl ImageViewer {
             .px(px(16.))
             .gap(px(PDF_PAGE_GAP));
 
-        for (ix, rect) in layout.into_iter().enumerate() {
+        for (ix, rect) in layout.iter().copied().enumerate() {
             let page_ix = ix as u32;
             let rendered = pb.pages.get(&page_ix).map(|(_, tex)| tex.clone());
-            let is_rendering = pb.rendering.iter().any(|&(p, _)| p == page_ix);
+            let is_rendering = pb.is_rendering_page(page_ix);
             let page_text = pb.page_texts.get(&page_ix).cloned();
             let has_text = page_text.as_ref().is_some_and(|t| !t.chars.is_empty());
             let bounds_cell = bounds_cells[ix].clone();
@@ -461,15 +497,18 @@ impl ImageViewer {
     /// Left-side PDF page minimap / thumbnail rail: scrolls automatically to keep the active
     /// page highlighted and centered as the main document scrolls, and jumps to any page on click.
     pub(super) fn render_pdf_minimap(
-        &self,
+        &mut self,
         chrome: ViewerChrome,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if !self.pdf_minimap_visible() {
             return None;
         }
+        let items = match self.playback.as_mut() {
+            Some(Playback::Pdf(pb)) => pb.minimap_layout(),
+            _ => return None,
+        };
         let pb = self.pdf_playback()?;
-        let items = pdf_minimap_layout(&pb.page_dims);
         let active_page = pb.page_index;
 
         let mut list = v_flex()
@@ -479,7 +518,7 @@ impl ImageViewer {
             .px(px(10.))
             .gap(px(PDF_MINIMAP_GAP));
 
-        for (ix, item) in items.into_iter().enumerate() {
+        for (ix, item) in items.iter().copied().enumerate() {
             let page_ix = ix as u32;
             let is_active = page_ix == active_page;
             let thumb_tex = pb

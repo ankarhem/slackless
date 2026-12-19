@@ -220,6 +220,16 @@ impl ParagraphBuilder {
                 }
             }
         }
+        let new_len = self.text.len();
+        self.links.retain_mut(|(range, _)| {
+            if range.start >= new_len {
+                return false;
+            }
+            if range.end > new_len {
+                range.end = new_len;
+            }
+            range.start < range.end
+        });
     }
 
     fn flush(&mut self) {
@@ -610,4 +620,52 @@ pub(in crate::messages) fn strip_quote_prefix(line: &str) -> Option<&str> {
         .strip_prefix("&gt;")
         .or_else(|| line.strip_prefix('>'))?;
     Some(rest.strip_prefix(' ').unwrap_or(rest))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trim_trailing_breaks_clamps_and_drops_stale_link_ranges_before_edited() {
+        let link_style = RunStyle {
+            tone: Tone::Link,
+            ..RunStyle::plain()
+        };
+        let mut builder = ParagraphBuilder::new();
+        builder.push_link(
+            "docs\n\n",
+            LinkTarget::Url("https://example.com".into()),
+            link_style,
+        );
+        // A second link composed purely of trailing line breaks must be dropped completely.
+        builder.push_link(
+            "\n\n",
+            LinkTarget::Url("https://dropped.example".into()),
+            link_style,
+        );
+        builder.trim_trailing_breaks();
+        builder.push_edited();
+
+        let segments = builder.finish();
+        assert_eq!(segments.len(), 1);
+        let Segment::Text { pieces, .. } = &segments[0] else {
+            panic!("expected single text segment");
+        };
+        assert_eq!(pieces.len(), 1);
+        let piece = &pieces[0];
+        assert_eq!(piece.text.as_ref(), "docs (edited)");
+        assert_eq!(piece.links.len(), 2);
+        assert_eq!(piece.links[0].0, 0..4, "first link must clamp to \"docs\"");
+        assert_eq!(
+            piece.links[0].1,
+            LinkTarget::Url("https://example.com".into())
+        );
+        assert_eq!(
+            piece.links[1].0,
+            5..13,
+            "edited marker range must cover \"(edited)\" without overlapping the link"
+        );
+        assert!(matches!(piece.links[1].1, LinkTarget::EditHistory { .. }));
+    }
 }

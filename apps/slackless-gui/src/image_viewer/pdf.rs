@@ -7,9 +7,10 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::gpui::{
-    Bounds, ClipboardItem, Context, Pixels, Point, ScrollHandle, Window, point, px,
+    Bounds, ClipboardItem, Context, Pixels, Point, RenderImage, ScrollHandle, Window, point, px,
 };
 
 use super::playback::{PdfPlayback, PdfTextPos, PdfTextSelection, Playback};
@@ -45,6 +46,10 @@ pub(super) const VIEWER_PDF_MAX_W: u32 = 1800;
 pub(super) const VIEWER_PDF_MAX_H: u32 = 2400;
 /// Keep full-resolution textures pinned within this many pages of the visible viewport.
 const PDF_PIN_RADIUS: usize = 6;
+/// Keep minimap thumbnail textures pinned within this many pages of the visible minimap band.
+const PDF_MINIMAP_PIN_RADIUS: usize = 16;
+/// Keep extracted page text and bounds cached within this many pages of the visible document band.
+const PDF_TEXT_PIN_RADIUS: usize = 12;
 
 /// One page sheet's laid-out rectangle inside the scrollable PDF stage.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -365,7 +370,7 @@ impl ImageViewer {
                 return;
             }
             let clamped = page_index.min(pb.page_dims.len().saturating_sub(1) as u32);
-            let layout = pdf_page_layout(&pb.page_dims, stage_w, stage_h, zoom);
+            let layout = pb.page_layout(stage_w, stage_h, zoom);
             let y = layout
                 .get(clamped as usize)
                 .map_or(0.0, |rect| (rect.y - PDF_STAGE_PAD_Y).max(0.0));
@@ -396,6 +401,8 @@ impl ImageViewer {
                     loading_doc: false,
                     doc: None,
                     page_dims: Vec::new(),
+                    cached_page_layout: None,
+                    cached_minimap_layout: None,
                     page_index: 0,
                     page_count: cached_count,
                     pages: HashMap::new(),
@@ -403,6 +410,7 @@ impl ImageViewer {
                     page_texts: HashMap::new(),
                     page_bounds: HashMap::new(),
                     selection: None,
+                    #[cfg(test)]
                     rendering: HashSet::new(),
                     rendering_thumbs: HashSet::new(),
                     extracting_text: HashSet::new(),
@@ -442,6 +450,8 @@ impl ImageViewer {
                             pb.loading_doc = false;
                             pb.doc = Some(doc);
                             pb.page_dims = page_dims;
+                            pb.cached_page_layout = None;
+                            pb.cached_minimap_layout = None;
                             pb.page_count = Some(page_count);
                             pb.error = None;
                         }
@@ -462,6 +472,8 @@ impl ImageViewer {
             loading_doc: true,
             doc: None,
             page_dims: Vec::new(),
+            cached_page_layout: None,
+            cached_minimap_layout: None,
             page_index: 0,
             page_count: cached_count,
             pages: HashMap::new(),
@@ -469,6 +481,7 @@ impl ImageViewer {
             page_texts: HashMap::new(),
             page_bounds: HashMap::new(),
             selection: None,
+            #[cfg(test)]
             rendering: HashSet::new(),
             rendering_thumbs: HashSet::new(),
             extracting_text: HashSet::new(),
@@ -497,7 +510,7 @@ impl ImageViewer {
         let (tier_w, tier_h) = pdf_render_tier(zoom, window.scale_factor());
         let generation = self.media_gen;
 
-        let (doc, page_count, prefetch_range, minimap_range) = {
+        let (doc, page_count, prefetch_range, minimap_range, images_to_evict) = {
             let Some(Playback::Pdf(pb)) = self.playback.as_mut() else {
                 return;
             };
@@ -507,7 +520,7 @@ impl ImageViewer {
             if pb.page_dims.is_empty() {
                 return;
             }
-            let layout = pdf_page_layout(&pb.page_dims, stage_w, stage_h, zoom);
+            let layout = pb.page_layout(stage_w, stage_h, zoom);
             let scroll_top = (-f32::from(pb.scroll.offset().y)).max(0.0);
             let Some((active, range)) = visible_pdf_pages(&layout, scroll_top, stage_h) else {
                 return;
@@ -518,7 +531,7 @@ impl ImageViewer {
 
             // Sync the left minimap rail scroll whenever the active page changes.
             let minimap_range = if has_minimap {
-                let minimap_items = pdf_minimap_layout(&pb.page_dims);
+                let minimap_items = pb.minimap_layout();
                 let minimap_view_h = {
                     let h = f32::from(pb.minimap_scroll.bounds().size.height);
                     if h > 1.0 { h } else { stage_h }
@@ -541,15 +554,73 @@ impl ImageViewer {
                 None
             };
 
+            let mut images_to_evict: Vec<Arc<RenderImage>> = Vec::new();
             let keep_start = range.start().saturating_sub(PDF_PIN_RADIUS);
             let keep_end = range.end().saturating_add(PDF_PIN_RADIUS);
-            pb.pages.retain(|&ix, _| {
+            pb.pages.retain(|&ix, (_, img)| {
                 let ix = ix as usize;
-                ix >= keep_start && ix <= keep_end
+                let keep = ix >= keep_start && ix <= keep_end;
+                if !keep {
+                    images_to_evict.push(img.clone());
+                }
+                keep
             });
+
+            // Prune far-away minimap thumbnails around the visible minimap band (or main document
+            // band when the minimap rail is hidden) so long PDFs never leak thumbnail GPU textures.
+            let thumb_anchor = minimap_range.as_ref().unwrap_or(&range);
+            let thumb_keep_start = thumb_anchor.start().saturating_sub(PDF_MINIMAP_PIN_RADIUS);
+            let thumb_keep_end = thumb_anchor.end().saturating_add(PDF_MINIMAP_PIN_RADIUS);
+            pb.thumbs.retain(|&ix, img| {
+                let ix = ix as usize;
+                let keep = ix >= thumb_keep_start && ix <= thumb_keep_end;
+                if !keep {
+                    images_to_evict.push(img.clone());
+                }
+                keep
+            });
+            pb.thumb_tasks.retain(|&page_ix, _| {
+                let ix = page_ix as usize;
+                let keep = ix >= thumb_keep_start && ix <= thumb_keep_end;
+                if !keep {
+                    pb.rendering_thumbs.remove(&page_ix);
+                }
+                keep
+            });
+
+            // Prune far-away extracted text and page bounds while preserving any pages covered by
+            // an active or in-progress text selection.
+            let text_keep_start = range.start().saturating_sub(PDF_TEXT_PIN_RADIUS);
+            let text_keep_end = range.end().saturating_add(PDF_TEXT_PIN_RADIUS);
+            let sel_range = pb
+                .selection
+                .filter(|sel| sel.active || sel.dragging)
+                .map(|sel| {
+                    let (start, end) = sel.ordered();
+                    (start.page as usize, end.page as usize)
+                });
+            pb.page_texts.retain(|&ix, _| {
+                let ix = ix as usize;
+                let in_window = ix >= text_keep_start && ix <= text_keep_end;
+                let in_selection = sel_range.is_some_and(|(lo, hi)| ix >= lo && ix <= hi);
+                in_window || in_selection
+            });
+            pb.page_bounds.retain(|&ix, _| {
+                let ix = ix as usize;
+                let in_window = ix >= text_keep_start && ix <= text_keep_end;
+                let in_selection = sel_range.is_some_and(|(lo, hi)| ix >= lo && ix <= hi);
+                in_window || in_selection
+            });
+
             let total = pb.page_count.unwrap_or(pb.page_dims.len() as u32);
-            (doc, total, range, minimap_range)
+            (doc, total, range, minimap_range, images_to_evict)
         };
+        for img in images_to_evict {
+            // Only drop the Metal texture when nothing else (such as `PdfRenderCache`) holds it.
+            if Arc::strong_count(&img) == 1 {
+                crate::media::evict_pdf_image(img, Some(window));
+            }
+        }
 
         // 1. Ensure visible main-stage pages are cached or rendering at the active zoom tier,
         //    and lazily extract selectable text for each visible/neighbor page.
@@ -573,14 +644,20 @@ impl ImageViewer {
             if let Some(cached) =
                 crate::media::cached_pdf_page(&pdf.file_id, page_ix, tier_w, tier_h, cx)
             {
-                if let Some(Playback::Pdf(pb)) = self.playback.as_mut() {
-                    pb.pages.insert(page_ix, (tier_w, cached.image));
+                let displaced = self.playback.as_mut().and_then(|pb| match pb {
+                    Playback::Pdf(pb) => pb.pages.insert(page_ix, (tier_w, cached.image)),
+                    Playback::Video(_) => None,
+                });
+                if let Some((_, old_img)) = displaced
+                    && Arc::strong_count(&old_img) == 1
+                {
+                    crate::media::evict_pdf_image(old_img, Some(window));
                 }
                 continue;
             }
             let in_flight = self
                 .pdf_playback()
-                .is_some_and(|pb| pb.rendering.contains(&(page_ix, tier_w)));
+                .is_some_and(|pb| pb.is_rendering_page_at_tier(page_ix, tier_w));
             if !in_flight {
                 to_spawn.push(page_ix);
             }
@@ -623,8 +700,9 @@ impl ImageViewer {
                         return;
                     }
                     if let Some(Playback::Pdf(pb)) = viewer.playback.as_mut() {
-                        pb.rendering.remove(&(page_ix, tier_w));
-                        pb.render_tasks.remove(&page_ix);
+                        if pb.is_rendering_page_at_tier(page_ix, tier_w) {
+                            pb.render_tasks.remove(&page_ix);
+                        }
                         if let Ok(rendered) = res {
                             crate::media::store_cached_pdf_page(
                                 fid,
@@ -636,15 +714,24 @@ impl ImageViewer {
                                 Some(window),
                                 cx,
                             );
-                            pb.pages.insert(page_ix, (tier_w, rendered.image));
+                            let keep_existing = pb
+                                .pages
+                                .get(&page_ix)
+                                .is_some_and(|&(existing_tier, _)| existing_tier > tier_w);
+                            if !keep_existing
+                                && let Some((_, old_img)) =
+                                    pb.pages.insert(page_ix, (tier_w, rendered.image))
+                                && Arc::strong_count(&old_img) == 1
+                            {
+                                crate::media::evict_pdf_image(old_img, Some(window));
+                            }
                         }
                     }
                     cx.notify();
                 });
             });
             if let Some(Playback::Pdf(pb)) = self.playback.as_mut() {
-                pb.rendering.insert((page_ix, tier_w));
-                pb.render_tasks.insert(page_ix, task);
+                pb.render_tasks.insert(page_ix, (tier_w, task));
             }
         }
 
@@ -671,15 +758,18 @@ impl ImageViewer {
                         bg,
                     )
                     .await;
-                    let _ = weak.update_in(cx, |viewer, _, cx| {
+                    let _ = weak.update_in(cx, |viewer, window, cx| {
                         if viewer.media_gen != generation {
                             return;
                         }
                         if let Some(Playback::Pdf(pb)) = viewer.playback.as_mut() {
                             pb.rendering_thumbs.remove(&page_ix);
                             pb.thumb_tasks.remove(&page_ix);
-                            if let Ok(rendered) = res {
-                                pb.thumbs.insert(page_ix, rendered.image);
+                            if let Ok(rendered) = res
+                                && let Some(old_thumb) = pb.thumbs.insert(page_ix, rendered.image)
+                                && Arc::strong_count(&old_thumb) == 1
+                            {
+                                crate::media::evict_pdf_image(old_thumb, Some(window));
                             }
                         }
                         cx.notify();
@@ -979,5 +1069,340 @@ impl ImageViewer {
             pb.selection = Some(sel);
         }
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use gpui::{Entity, IntoElement, Render};
+    use slackless_core::huddle::PdfPageText;
+
+    use super::*;
+    use crate::image_viewer::item::{ViewerPdf, empty_placeholder_source};
+    use crate::image_viewer::{ViewerImage, ViewerMedia};
+
+    fn write_synthetic_pdf(tag: &str, pages: u32) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "slackless-pdf-reg-{tag}-{}.pdf",
+            std::process::id()
+        ));
+        let mut out = Vec::new();
+        out.extend_from_slice(b"%PDF-1.4\n");
+        let mut offs = Vec::new();
+        offs.push(out.len());
+        out.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        offs.push(out.len());
+        let kids: String = (0..pages)
+            .map(|i| format!("{} 0 R", i + 3))
+            .collect::<Vec<_>>()
+            .join(" ");
+        out.extend_from_slice(
+            format!("2 0 obj\n<< /Type /Pages /Kids [{kids}] /Count {pages} >>\nendobj\n")
+                .as_bytes(),
+        );
+        for i in 0..pages {
+            offs.push(out.len());
+            out.extend_from_slice(
+                format!(
+                    "{} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n",
+                    i + 3
+                )
+                .as_bytes(),
+            );
+        }
+        let xref = out.len();
+        let total_objs = pages + 3;
+        out.extend_from_slice(format!("xref\n0 {total_objs}\n0000000000 65535 f \n").as_bytes());
+        for o in offs {
+            out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!("trailer\n<< /Size {total_objs} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n")
+                .as_bytes(),
+        );
+        std::fs::write(&path, out).expect("write synthetic PDF");
+        path
+    }
+
+    fn mount_pdf_viewer(
+        file_id: &str,
+        path: PathBuf,
+        cx: &mut gpui::TestAppContext,
+    ) -> (Entity<ImageViewer>, gpui::VisualTestContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let items = Rc::new(vec![ViewerImage {
+            source: empty_placeholder_source(),
+            name: "doc.pdf".into(),
+            user: None,
+            taken_at: None,
+            download: None,
+            media: ViewerMedia::Pdf(ViewerPdf {
+                file_id: file_id.to_owned(),
+                url: String::new(),
+                local_path: Some(path),
+            }),
+        }]);
+        let mut slot: Option<Entity<ImageViewer>> = None;
+        let win = cx.add_window(|window, cx| {
+            let entity = ImageViewer::new(
+                Arc::new(crate::fixtures::load()),
+                "#eng".into(),
+                items,
+                0,
+                window,
+                cx,
+            );
+            slot = Some(entity.clone());
+            struct Host(Entity<ImageViewer>);
+            impl Render for Host {
+                fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                    self.0.clone()
+                }
+            }
+            Host(entity)
+        });
+        let iv = slot.expect("mounted ImageViewer");
+        let vcx = gpui::VisualTestContext::from_window(win.into(), cx);
+        (iv, vcx)
+    }
+
+    #[gpui::test]
+    fn pdf_zoom_mid_render_does_not_wedge_previous_tier(cx: &mut gpui::TestAppContext) {
+        let path = write_synthetic_pdf("wedge", 1);
+        let (iv, mut vcx) = mount_pdf_viewer("F_PDF_WEDGE", path.clone(), cx);
+        vcx.run_until_parked();
+
+        vcx.update(|window, cx| {
+            let sf = window.scale_factor();
+            let tier_1800_ix = (0..ZOOM_STEPS.len())
+                .find(|&ix| pdf_render_tier(ZOOM_STEPS[ix], sf).0 == 1800)
+                .expect("a zoom step maps to tier 1800");
+            let tier_2800_ix = (0..ZOOM_STEPS.len())
+                .find(|&ix| pdf_render_tier(ZOOM_STEPS[ix], sf).0 == 2800)
+                .expect("a zoom step maps to tier 2800");
+
+            // Drop any previously cached page 0 textures so every tier triggers a fresh render.
+            crate::media::evict_viewer_pdf_pages(&["F_PDF_WEDGE".to_owned()], window, cx);
+            iv.update(cx, |v, _| {
+                if let Some(Playback::Pdf(pb)) = v.playback.as_mut() {
+                    pb.pages.clear();
+                    pb.render_tasks.clear();
+                }
+            });
+
+            // 1. Start tier-1800 render (do NOT park yet).
+            iv.update(cx, |v, cx| {
+                v.zoom_to(tier_1800_ix, window, cx);
+                v.ensure_visible_pdf_pages(window, cx);
+                let pb = v.pdf_playback().expect("pdf playback");
+                assert_eq!(
+                    pb.render_tasks.get(&0).map(|(tier, _)| *tier),
+                    Some(1800),
+                    "tier-1800 render must be in flight"
+                );
+            });
+
+            // 2. Zoom to tier 2800 mid-render: supersedes and cancels tier-1800 task cleanly.
+            iv.update(cx, |v, cx| {
+                v.zoom_to(tier_2800_ix, window, cx);
+                let pb = v.pdf_playback().expect("pdf playback");
+                assert_eq!(
+                    pb.render_tasks.get(&0).map(|(tier, _)| *tier),
+                    Some(2800),
+                    "tier-2800 render must replace tier-1800 task"
+                );
+            });
+
+            // 3. Zoom back to tier 1800 before tier 2800 completes: a fresh tier-1800 render MUST
+            //    spawn instead of wedging on a stale `(0, 1800)` marker.
+            iv.update(cx, |v, cx| {
+                v.zoom_to(tier_1800_ix, window, cx);
+                let pb = v.pdf_playback().expect("pdf playback");
+                assert_eq!(
+                    pb.render_tasks.get(&0).map(|(tier, _)| *tier),
+                    Some(1800),
+                    "zooming back to tier 1800 must spawn a fresh tier-1800 render"
+                );
+            });
+        });
+
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let pb = iv.read(cx).pdf_playback().expect("pdf playback");
+            assert!(
+                !pb.is_rendering_page(0),
+                "page 0 must finish rendering and clear render_tasks"
+            );
+            assert_eq!(
+                pb.pages.get(&0).map(|(tier, _)| *tier),
+                Some(1800),
+                "fresh tier-1800 render must complete and populate page 0"
+            );
+            iv.update(cx, |v, cx| v.evict_assets(window, cx));
+        });
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[gpui::test]
+    fn pdf_slider_zoom_preserves_current_page(cx: &mut gpui::TestAppContext) {
+        let path = write_synthetic_pdf("slider-zoom", 6);
+        let (iv, mut vcx) = mount_pdf_viewer("F_PDF_SLIDER", path.clone(), cx);
+        vcx.run_until_parked();
+
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            iv.update(cx, |v, cx| v.jump_to_pdf_page(3, window, cx));
+            let _ = window.draw(cx);
+            assert_eq!(iv.read(cx).pdf_page(), 3);
+
+            // Drag the zoom slider directly to 2.0x (`index 7`) and verify page 3 stays anchored.
+            let slider = iv.read(cx).slider.clone();
+            slider.update(cx, |s, cx| {
+                s.set_value(7.0, window, cx);
+                cx.emit(gpui_kit::component::slider::SliderEvent::Change(
+                    gpui_kit::component::slider::SliderValue::Single(7.0),
+                ));
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert_eq!(iv.read(cx).zoom_index(), 7);
+            assert_eq!(
+                iv.read(cx).pdf_page(),
+                3,
+                "dragging zoom slider up on a multi-page PDF must preserve pdf_page()"
+            );
+
+            // Drag the zoom slider down to 0.5x (`index 3`) and verify page 3 stays anchored.
+            let slider = iv.read(cx).slider.clone();
+            slider.update(cx, |s, cx| {
+                s.set_value(3.0, window, cx);
+                cx.emit(gpui_kit::component::slider::SliderEvent::Change(
+                    gpui_kit::component::slider::SliderValue::Single(3.0),
+                ));
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert_eq!(iv.read(cx).zoom_index(), 3);
+            assert_eq!(
+                iv.read(cx).pdf_page(),
+                3,
+                "dragging zoom slider down on a multi-page PDF must preserve pdf_page()"
+            );
+
+            iv.update(cx, |v, cx| v.evict_assets(window, cx));
+        });
+        vcx.run_until_parked();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[gpui::test]
+    fn pdf_bounded_caches_prune_far_thumbs_and_texts_and_reuse_cached_layouts(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let path = write_synthetic_pdf("bounded-40", 40);
+        let (iv, mut vcx) = mount_pdf_viewer("F_PDF_BOUNDED", path.clone(), cx);
+        vcx.run_until_parked();
+
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let dummy_tex = || {
+                let buf = image::RgbaImage::new(2, 2);
+                Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
+                    buf
+                )]))
+            };
+
+            // Seed thumbnails and extracted text across all 40 pages, plus an active text
+            // selection on page 1 so we verify selected pages are protected from pruning.
+            iv.update(cx, |v, _| {
+                if let Some(Playback::Pdf(pb)) = v.playback.as_mut() {
+                    for p in 0..40u32 {
+                        pb.thumbs.insert(p, dummy_tex());
+                        pb.page_texts.insert(
+                            p,
+                            Arc::new(PdfPageText {
+                                page_width: 612.0,
+                                page_height: 792.0,
+                                chars: Vec::new(),
+                            }),
+                        );
+                    }
+                    pb.selection = Some(PdfTextSelection {
+                        anchor: PdfTextPos {
+                            page: 1,
+                            char_ix: 0,
+                        },
+                        focus: PdfTextPos {
+                            page: 1,
+                            char_ix: 4,
+                        },
+                        dragging: false,
+                        active: true,
+                    });
+                }
+            });
+
+            // Jump to page 35: far-away page 0 thumbs/texts must be pruned while page 1's active
+            // selection text is preserved and cached layouts are reused without recomputation.
+            iv.update(cx, |v, cx| {
+                v.jump_to_pdf_page(35, window, cx);
+                let pb = match v.playback.as_mut() {
+                    Some(Playback::Pdf(pb)) => pb,
+                    _ => panic!("expected Pdf playback"),
+                };
+                assert!(
+                    !pb.thumbs.contains_key(&0),
+                    "far-away minimap thumbnail for page 0 must be pruned"
+                );
+                assert!(
+                    pb.thumbs.contains_key(&35),
+                    "active minimap thumbnail for page 35 must stay cached"
+                );
+                assert!(
+                    !pb.page_texts.contains_key(&0),
+                    "far-away unselected page 0 text must be pruned"
+                );
+                assert!(
+                    pb.page_texts.contains_key(&1),
+                    "selected page 1 text must be preserved while selection is active"
+                );
+                assert!(
+                    pb.page_texts.contains_key(&35),
+                    "visible page 35 text must stay cached"
+                );
+
+                let l1 = pb.page_layout(800.0, 600.0, 1.0);
+                let l2 = pb.page_layout(800.0, 600.0, 1.0);
+                assert!(
+                    Rc::ptr_eq(&l1, &l2),
+                    "page_layout must reuse cached Vec for identical (stage_w, stage_h, zoom)"
+                );
+                let l3 = pb.page_layout(800.0, 600.0, 2.0);
+                assert!(
+                    !Rc::ptr_eq(&l1, &l3),
+                    "changing zoom must invalidate cached page_layout"
+                );
+
+                let m1 = pb.minimap_layout();
+                let m2 = pb.minimap_layout();
+                assert!(
+                    Rc::ptr_eq(&m1, &m2),
+                    "minimap_layout must reuse cached Vec across scroll ticks"
+                );
+            });
+
+            iv.update(cx, |v, cx| v.evict_assets(window, cx));
+        });
+        vcx.run_until_parked();
+        let _ = std::fs::remove_file(&path);
     }
 }

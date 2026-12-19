@@ -436,6 +436,10 @@ fn attachment_card(attachment: &Attachment, n: usize, kcx: &KitCx, cx: &App) -> 
     let theme = cx.theme();
     let muted = theme.muted_foreground;
     let fixtures = kcx.fixtures;
+    let pretext = attachment
+        .pretext
+        .as_deref()
+        .map(|pretext| messages::mrkdwn(pretext, kcx, false, cx));
     let mut body = v_flex().flex_1().min_w_0().gap_1();
     if let Some(author) = &attachment.author_name {
         let author_text = plain_label(author, cx);
@@ -646,9 +650,7 @@ fn attachment_card(attachment: &Attachment, n: usize, kcx: &KitCx, cx: &App) -> 
     v_flex()
         .gap_1()
         .min_w_0()
-        .when_some(attachment.pretext.as_deref(), |card, pretext| {
-            card.child(messages::mrkdwn(pretext, kcx, false, cx))
-        })
+        .children(pretext)
         .child(if has_bar {
             h_flex()
                 .items_stretch()
@@ -1139,20 +1141,82 @@ fn render_legacy_external_select(
                 .flat_map(|(_, opts)| opts)
                 .collect()
         });
-    let Some(on_suggest) = kcx.on_suggest.clone() else {
+    let dropdown_disabled = cached_opts.is_empty();
+    if kcx.on_suggest.is_none() && dropdown_disabled {
         return Button::new(SharedString::from(debug_id.clone()))
             .outline()
             .with_size(Size::Small)
             .label(label)
             .dropdown_caret(true)
-            .disabled(cached_opts.is_empty())
+            .disabled(true)
             .debug_selector(|| debug_id.clone())
             .into_any_element();
-    };
-
+    }
     let selected_val = action.selected_options.first().map(|o| o.value.clone());
     let action_owned = action.clone();
     let on_action = kcx.on_action.clone();
+    let att_id_for_dropdown = attachment_id.clone();
+    let cb_id_for_dropdown = callback_id.clone();
+    let dropdown = Button::new(SharedString::from(debug_id.clone()))
+        .outline()
+        .with_size(Size::Small)
+        .label(label)
+        .dropdown_caret(true)
+        .disabled(dropdown_disabled)
+        .debug_selector(|| debug_id.clone())
+        .dropdown_menu(move |mut menu, _, _| {
+            let confirm = legacy_confirm_json(&action_owned);
+            for (text, value) in &cached_opts {
+                let is_selected = selected_val.as_deref() == Some(value.as_str());
+                let value = value.clone();
+                let on_action = on_action.clone();
+                let confirm = confirm.clone();
+                let action_owned = action_owned.clone();
+                let attachment_id = att_id_for_dropdown.clone();
+                let callback_id = cb_id_for_dropdown.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(text.clone())
+                        .checked(is_selected)
+                        .on_click(move |_, window, cx| {
+                            let value = value.clone();
+                            let on_action = on_action.clone();
+                            let action_owned = action_owned.clone();
+                            let attachment_id = attachment_id.clone();
+                            let callback_id = callback_id.clone();
+                            elements::maybe_confirm(
+                                confirm.as_ref(),
+                                window,
+                                cx,
+                                move |window, cx| {
+                                    let payload =
+                                        build_legacy_action_payload(&action_owned, Some(&value));
+                                    if let Some(on_action) = &on_action {
+                                        on_action(
+                                            actions::MessageAction::AttachmentAction(
+                                                actions::AttachmentActionClick {
+                                                    action: payload,
+                                                    attachment_id: attachment_id.clone(),
+                                                    callback_id: callback_id.clone(),
+                                                },
+                                            ),
+                                            window,
+                                            cx,
+                                        );
+                                    } else {
+                                        log_attachment_action(&payload, window, cx);
+                                    }
+                                },
+                            );
+                        }),
+                );
+            }
+            menu
+        });
+
+    let Some(on_suggest) = kcx.on_suggest.clone() else {
+        return dropdown.into_any_element();
+    };
+
     let min_query_length = usize::try_from(action.min_query_length.unwrap_or(0)).unwrap_or(0);
     let query_input = kcx
         .kit
@@ -1239,62 +1303,6 @@ fn render_legacy_external_select(
                 },
                 cx,
             );
-        });
-
-    let dropdown = Button::new(SharedString::from(debug_id.clone()))
-        .outline()
-        .with_size(Size::Small)
-        .label(label)
-        .dropdown_caret(true)
-        .disabled(cached_opts.is_empty())
-        .debug_selector(|| debug_id.clone())
-        .dropdown_menu(move |mut menu, _, _| {
-            let confirm = legacy_confirm_json(&action_owned);
-            for (text, value) in &cached_opts {
-                let is_selected = selected_val.as_deref() == Some(value.as_str());
-                let value = value.clone();
-                let on_action = on_action.clone();
-                let confirm = confirm.clone();
-                let action_owned = action_owned.clone();
-                let attachment_id = attachment_id.clone();
-                let callback_id = callback_id.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(text.clone())
-                        .checked(is_selected)
-                        .on_click(move |_, window, cx| {
-                            let value = value.clone();
-                            let on_action = on_action.clone();
-                            let action_owned = action_owned.clone();
-                            let attachment_id = attachment_id.clone();
-                            let callback_id = callback_id.clone();
-                            elements::maybe_confirm(
-                                confirm.as_ref(),
-                                window,
-                                cx,
-                                move |window, cx| {
-                                    let payload =
-                                        build_legacy_action_payload(&action_owned, Some(&value));
-                                    if let Some(on_action) = &on_action {
-                                        on_action(
-                                            actions::MessageAction::AttachmentAction(
-                                                actions::AttachmentActionClick {
-                                                    action: payload,
-                                                    attachment_id: attachment_id.clone(),
-                                                    callback_id: callback_id.clone(),
-                                                },
-                                            ),
-                                            window,
-                                            cx,
-                                        );
-                                    } else {
-                                        log_attachment_action(&payload, window, cx);
-                                    }
-                                },
-                            );
-                        }),
-                );
-            }
-            menu
         });
 
     if let Some(query) = query_input {

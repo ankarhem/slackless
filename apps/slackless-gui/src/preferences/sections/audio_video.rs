@@ -283,8 +283,13 @@ impl Preferences {
 
     fn audio_video_transcripts(&mut self, cx: &mut Context<Self>) -> Div {
         let provider = self.settings.transcription_provider();
-        let setup = slackless_core::huddle::detect_provider_setup(provider);
+        let setup_opt = self
+            .stt_setup_snapshot
+            .as_ref()
+            .filter(|s| s.provider == provider)
+            .cloned();
         let downloading = self.stt_downloading == Some(provider);
+        let deleting = self.stt_deleting;
         let provider_select = self.select(
             "prefs-huddle-stt-provider",
             &TRANSCRIPTION_PROVIDERS,
@@ -297,128 +302,165 @@ impl Preferences {
             |s| &mut s.huddle_save_transcripts,
             cx,
         );
-        let (link_color, success_color, warn_color) = {
+        let (link_color, success_color, warn_color, muted_color) = {
             let theme = cx.theme();
-            (theme.link, theme.success, theme.warning)
+            (
+                theme.link,
+                theme.success,
+                theme.warning,
+                theme.muted_foreground,
+            )
         };
 
         let status_card = if provider.is_local() {
             // Parakeet's only binary is the ONNX Runtime library; Whisper needs whisper-cpp.
             let is_parakeet = provider == slackless_core::huddle::TranscriptionProvider::ParakeetV3;
-            let dot_color = if downloading {
-                link_color
-            } else if setup.is_ready() {
-                success_color
-            } else {
-                warn_color
-            };
-            let (title, badge, note): (String, Option<&'static str>, String) = if downloading {
-                (
-                    format!("Downloading {}…", provider.label()),
-                    Some("Downloading"),
-                    self.stt_download_status
-                        .clone()
-                        .unwrap_or_else(|| "Fetching model weights from Hugging Face…".to_owned()),
-                )
-            } else if setup.is_ready() {
-                (
-                    provider.label().to_owned(),
-                    None,
-                    format!(
-                        "{} on disk · loads into RAM only during active huddles (0 MB idle).",
-                        format_bytes(setup.disk_bytes)
-                    ),
-                )
-            } else if !setup.model_ready {
-                let extra = if !setup.binary_ready && !is_parakeet {
-                    " Also install brew install whisper-cpp for local Whisper."
+            let (dot_color, title, badge, note, actions) = if let Some(setup) = setup_opt {
+                let dot_color = if downloading || deleting {
+                    link_color
+                } else if setup.is_ready() {
+                    success_color
                 } else {
-                    " Runs natively in-process (no external tools required)."
+                    warn_color
                 };
-                (
-                    format!("Model not downloaded ({})", setup.download_size_hint),
-                    Some("Opt-in"),
-                    self.stt_download_status.clone().unwrap_or_else(|| {
+                let (title, badge, note): (String, Option<&'static str>, String) = if downloading {
+                    (
+                        format!("Downloading {}…", provider.label()),
+                        Some("Downloading"),
+                        self.stt_download_status.clone().unwrap_or_else(|| {
+                            "Fetching model weights from Hugging Face…".to_owned()
+                        }),
+                    )
+                } else if deleting {
+                    (
+                        format!("Removing {}…", provider.label()),
+                        Some("Removing"),
+                        self.stt_download_status
+                            .clone()
+                            .unwrap_or_else(|| "Removing local model files…".to_owned()),
+                    )
+                } else if setup.is_ready() {
+                    (
+                        provider.label().to_owned(),
+                        None,
                         format!(
-                            "0 MB on disk until you click Download.{extra} Stored in {}.",
-                            setup.model_path.display()
+                            "{} on disk · loads into RAM only during active huddles (0 MB idle).",
+                            format_bytes(setup.disk_bytes)
+                        ),
+                    )
+                } else if !setup.model_ready {
+                    let extra = if !setup.binary_ready && !is_parakeet {
+                        " Also install brew install whisper-cpp for local Whisper."
+                    } else {
+                        " Runs natively in-process (no external tools required)."
+                    };
+                    (
+                        format!("Model not downloaded ({})", setup.download_size_hint),
+                        Some("Opt-in"),
+                        self.stt_download_status.clone().unwrap_or_else(|| {
+                            format!(
+                                "0 MB on disk until you click Download.{extra} Stored in {}.",
+                                setup.model_path.display()
+                            )
+                        }),
+                    )
+                } else if is_parakeet {
+                    (
+                        "ONNX Runtime missing".to_owned(),
+                        Some("Runtime missing"),
+                        self.stt_onnx_err.clone().unwrap_or_default(),
+                    )
+                } else {
+                    (
+                        "Whisper runtime missing".to_owned(),
+                        Some("Install whisper-cpp"),
+                        "Model weights found, but whisper-server / whisper-cli was not detected. Run: brew install whisper-cpp".to_owned(),
+                    )
+                };
+
+                let actions = h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .when(!setup.model_ready, |row| {
+                        row.child(
+                            self.btn(
+                                Button::new("prefs-stt-download")
+                                    .debug_selector(|| "prefs-stt-download".to_owned())
+                                    .primary()
+                                    .icon(IconName::Download)
+                                    .disabled(self.stt_downloading.is_some() || deleting)
+                                    .label(if downloading {
+                                        "Downloading…".to_owned()
+                                    } else {
+                                        format!("Download ({})", setup.download_size_hint)
+                                    }),
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.start_stt_model_download(provider, cx);
+                                },
+                            )),
                         )
-                    }),
-                )
-            } else if is_parakeet {
-                (
-                    "ONNX Runtime missing".to_owned(),
-                    Some("Runtime missing"),
-                    slackless_core::huddle::onnx_runtime::locate()
-                        .err()
-                        .unwrap_or_default(),
-                )
+                    })
+                    .when(setup.model_ready && !downloading, |row| {
+                        row.child(
+                            self.btn(
+                                Button::new("prefs-stt-delete")
+                                    .debug_selector(|| "prefs-stt-delete".to_owned())
+                                    .ghost()
+                                    .icon(IconName::Trash)
+                                    .disabled(deleting)
+                                    .label(if deleting {
+                                        "Removing…"
+                                    } else {
+                                        "Remove model"
+                                    }),
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.start_stt_model_delete(provider, cx);
+                                },
+                            )),
+                        )
+                    });
+                (dot_color, title, badge, note, actions)
             } else {
-                (
-                    "Whisper runtime missing".to_owned(),
-                    Some("Install whisper-cpp"),
-                    "Model weights found, but whisper-server / whisper-cli was not detected. Run: brew install whisper-cpp".to_owned(),
-                )
+                let (dot_color, title, badge, note) = if downloading {
+                    (
+                        link_color,
+                        format!("Downloading {}…", provider.label()),
+                        Some("Downloading"),
+                        self.stt_download_status.clone().unwrap_or_else(|| {
+                            "Fetching model weights from Hugging Face…".to_owned()
+                        }),
+                    )
+                } else {
+                    (
+                        muted_color,
+                        format!("Checking {}…", provider.label()),
+                        Some("Checking"),
+                        self.stt_download_status.clone().unwrap_or_else(|| {
+                            "Inspecting local model and runtime availability…".to_owned()
+                        }),
+                    )
+                };
+                (dot_color, title, badge, note, h_flex())
             };
 
-            let actions = h_flex()
-                .items_center()
-                .gap_1p5()
-                .when(!setup.model_ready, |row| {
-                    row.child(
-                        self.btn(
-                            Button::new("prefs-stt-download")
-                                .primary()
-                                .icon(IconName::Download)
-                                .disabled(self.stt_downloading.is_some())
-                                .label(if downloading {
-                                    "Downloading…".to_owned()
-                                } else {
-                                    format!("Download ({})", setup.download_size_hint)
-                                }),
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.start_stt_model_download(provider, cx);
-                        })),
-                    )
-                })
-                .when(setup.model_ready && !downloading, |row| {
-                    row.child(
-                        self.btn(
-                            Button::new("prefs-stt-delete")
-                                .ghost()
-                                .icon(IconName::Trash)
-                                .label("Remove model"),
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            match slackless_core::huddle::delete_provider_model(provider) {
-                                Ok(freed) => {
-                                    this.stt_download_status = Some(format!(
-                                        "Removed local model (reclaimed {}).",
-                                        format_bytes(freed)
-                                    ));
-                                }
-                                Err(err) => {
-                                    this.stt_download_status =
-                                        Some(format!("Could not remove model: {err}"));
-                                }
-                            }
-                            cx.notify();
-                        })),
-                    )
-                });
-
-            Some(self.status_card(
-                super::StatusCard {
-                    dot_color,
-                    title: title.into(),
-                    chip: badge.map(SharedString::from),
-                    detail: note.into(),
-                    detail_is_err: false,
-                    actions,
-                },
-                cx,
-            ))
+            Some(
+                self.status_card(
+                    super::StatusCard {
+                        dot_color,
+                        title: title.into(),
+                        chip: badge.map(SharedString::from),
+                        detail: note.into(),
+                        detail_is_err: false,
+                        actions,
+                    },
+                    cx,
+                )
+                .debug_selector(|| "prefs-stt-status-card".to_owned()),
+            )
         } else {
             None
         };
@@ -462,7 +504,7 @@ impl Preferences {
                 })
             },
             cx,
-            |prefs, update, _cx| match update {
+            |prefs, update, cx| match update {
                 ModelUpdate::Progress(line) => {
                     if prefs.stt_download_status.as_deref() != Some(line.as_str()) {
                         prefs.stt_download_status = Some(line);
@@ -474,6 +516,7 @@ impl Preferences {
                         Ok(_) => None,
                         Err(err) => Some(format!("Download failed: {err}")),
                     };
+                    prefs.refresh_stt_setup_snapshot(cx);
                 }
             },
         );
@@ -482,6 +525,42 @@ impl Preferences {
             self.stt_download_status = Some(format!("Failed to start download thread: {err}"));
             cx.notify();
         }
+    }
+
+    fn start_stt_model_delete(
+        &mut self,
+        provider: slackless_core::huddle::TranscriptionProvider,
+        cx: &mut Context<Self>,
+    ) {
+        if self.stt_deleting || self.stt_downloading.is_some() || !provider.is_local() {
+            return;
+        }
+        self.stt_deleting = true;
+        self.stt_download_status = Some("Removing local model…".to_owned());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { slackless_core::huddle::delete_provider_model(provider) })
+                .await;
+            let _ = this.update(cx, |prefs, cx| {
+                prefs.stt_deleting = false;
+                match outcome {
+                    Ok(freed) => {
+                        prefs.stt_download_status = Some(format!(
+                            "Removed local model (reclaimed {}).",
+                            format_bytes(freed)
+                        ));
+                    }
+                    Err(err) => {
+                        prefs.stt_download_status = Some(format!("Could not remove model: {err}"));
+                    }
+                }
+                prefs.refresh_stt_setup_snapshot(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn audio_video_camera(&mut self, cx: &mut Context<Self>) -> Div {

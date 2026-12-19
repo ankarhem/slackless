@@ -2197,3 +2197,252 @@ fn search_semantic_indexing_remote_files_and_transcript_click_work(cx: &mut gpui
         );
     });
 }
+
+#[gpui::test]
+fn search_view_thread_reply_hit_emits_thread_ts_on_click(cx: &mut TestAppContext) {
+    use super::state::SearchEvent;
+    use gpui::Modifiers;
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+    let fx = crate::fixtures::load();
+    let team_id = fx.own_team_id().cloned().expect("sample fixture team id");
+    let ch = ChannelId::from("C0ENG");
+    let root_ts = Ts::from("1700000100.000100");
+    let reply_ts = Ts::from("1700000105.000200");
+
+    let mut store = Store::open_in_memory().expect("in-memory store");
+    if let Some(conv) = fx.conversation(&ch) {
+        store
+            .upsert_conversation(&team_id, conv)
+            .expect("upsert channel");
+    }
+    store
+        .upsert_message(
+            &team_id,
+            &ch,
+            &Message {
+                ts: root_ts.clone(),
+                thread_ts: Some(root_ts.clone()),
+                user: Some(UserId::from("U0ALICE")),
+                text: "unique-root-needle discussion".into(),
+                ..Default::default()
+            },
+        )
+        .expect("upsert root");
+    store
+        .upsert_message(
+            &team_id,
+            &ch,
+            &Message {
+                ts: reply_ts.clone(),
+                thread_ts: Some(root_ts.clone()),
+                user: Some(UserId::from("U0ALICE")),
+                text: "unique-reply-needle follow up".into(),
+                ..Default::default()
+            },
+        )
+        .expect("upsert reply");
+    let archive: SharedStore = Arc::new(Mutex::new(store));
+
+    let opened = std::rc::Rc::new(std::cell::RefCell::new(
+        Vec::<(ChannelId, Option<Ts>, Ts)>::new(),
+    ));
+    let opened_sub = opened.clone();
+    let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot = mounted.clone();
+    let fx_arc = Arc::new(fx);
+    let (_root, vcx) = cx.add_window_view(|window, cx| {
+        let view = SearchView::new(fx_arc, Some(archive), cx);
+        cx.subscribe(&view, move |_, _, event, _| {
+            if let SearchEvent::Open {
+                channel,
+                thread_ts,
+                ts,
+            } = event
+            {
+                opened_sub
+                    .borrow_mut()
+                    .push((channel.clone(), thread_ts.clone(), ts.clone()));
+            }
+        })
+        .detach();
+        *slot.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+    let view = mounted.borrow_mut().take().expect("SearchView mounted");
+
+    // 1. Clicking a thread reply hit emits thread_ts: Some(root_ts).
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| v.run("unique-reply-needle".into(), cx));
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let pt = vcx
+        .debug_bounds("search-hit-0")
+        .expect("reply search hit row")
+        .center();
+    vcx.simulate_click(pt, Modifiers::default());
+    vcx.run_until_parked();
+    assert_eq!(
+        *opened.borrow(),
+        vec![(ch.clone(), Some(root_ts.clone()), reply_ts)]
+    );
+
+    // 2. Clicking a thread root (where thread_ts == ts) emits thread_ts: None.
+    opened.borrow_mut().clear();
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| v.run("unique-root-needle".into(), cx));
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let pt = vcx
+        .debug_bounds("search-hit-0")
+        .expect("root search hit row")
+        .center();
+    vcx.simulate_click(pt, Modifiers::default());
+    vcx.run_until_parked();
+    assert_eq!(*opened.borrow(), vec![(ch, None, root_ts)]);
+}
+
+#[gpui::test]
+fn search_view_filter_only_search_renders_remote_cta_and_filter_display_query(
+    cx: &mut TestAppContext,
+) {
+    use slackless_core::store::Has;
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+    let mut fx = crate::fixtures::load();
+    fx.sample = false;
+    let store = Store::open_in_memory().expect("empty in-memory store");
+    let archive: SharedStore = Arc::new(Mutex::new(store));
+
+    let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot = mounted.clone();
+    let fx_arc = Arc::new(fx);
+    let (_root, vcx) = cx.add_window_view(|window, cx| {
+        let view = SearchView::new(fx_arc, Some(archive), cx);
+        *slot.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+    let view = mounted.borrow_mut().take().expect("SearchView mounted");
+
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.run_with_filters(
+                String::new(),
+                SearchFilters {
+                    has: vec![Has::Link],
+                    ..Default::default()
+                },
+                cx,
+            );
+        });
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert_eq!(
+            view.read(cx).display_query(),
+            "has:link",
+            "filter-only search header/empty state must display active filter summary"
+        );
+    });
+    assert!(
+        vcx.debug_bounds("search-empty-remote").is_some(),
+        "filter-only search with 0 local hits on a live workspace must render search-empty-remote"
+    );
+}
+
+#[gpui::test]
+fn search_view_modifiers_stripped_for_channels_and_huddle_transcripts(cx: &mut TestAppContext) {
+    let team_id = TeamId::from("T0MODS");
+    let ch_eng = Conversation {
+        id: ChannelId::from("C0ENG"),
+        name: Some("eng".into()),
+        is_channel: true,
+        ..Default::default()
+    };
+    let ch_gen = Conversation {
+        id: ChannelId::from("C0GENERAL"),
+        name: Some("general".into()),
+        is_channel: true,
+        ..Default::default()
+    };
+
+    let mut store = Store::open_in_memory().expect("in-memory store");
+    store
+        .upsert_conversation(&team_id, &ch_eng)
+        .expect("upsert eng");
+    store
+        .upsert_conversation(&team_id, &ch_gen)
+        .expect("upsert general");
+    store
+        .insert_huddle_transcript_segment(
+            &team_id,
+            &slackless_core::store::NewHuddleTranscriptSegment {
+                channel: &ch_eng.id,
+                call_id: "R0HUDDLE_ENG",
+                thread_root_ts: None,
+                speaker_id: Some(&UserId::from("U0ALICE")),
+                lang: Some("en"),
+                source: "parakeet-v3",
+                text: "The eng roadmap review starts right after lunch.",
+                at_ms: 1_700_000_200_000,
+            },
+        )
+        .expect("insert huddle transcript");
+    let archive: SharedStore = Arc::new(Mutex::new(store));
+
+    let mut fx = crate::fixtures::load();
+    fx.sample = false;
+    let team = Team {
+        id: team_id,
+        name: "Acme".into(),
+        ..Default::default()
+    };
+    fx.teams = vec![team.clone()];
+    fx.set_rail_workspaces(vec![team]);
+    fx.channels = vec![ch_eng, ch_gen];
+    fx.directory.clear();
+
+    let view = cx.update(|cx| SearchView::new(Arc::new(fx), Some(archive), cx));
+    view.update(cx, |v, cx| {
+        v.run("in:#general eng".into(), cx);
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        let matched: Vec<&str> = v
+            .matching_channels()
+            .into_iter()
+            .map(|c| c.id.as_str())
+            .collect();
+        assert_eq!(matched, vec!["C0ENG"]);
+        let cached: Vec<&str> = v.cached_channels.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(cached, vec!["C0ENG"]);
+        assert_eq!(
+            v.transcript_results.len(),
+            1,
+            "modifier-stripped free text 'eng' must match huddle transcript"
+        );
+        assert_eq!(v.transcript_results[0].segment.call_id, "R0HUDDLE_ENG");
+    });
+
+    // Quoted phrase terms also strip quotes before matching channels.
+    view.update(cx, |v, cx| {
+        v.run("\"eng\"".into(), cx);
+    });
+    view.read_with(cx, |v, _| {
+        let cached: Vec<&str> = v.cached_channels.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(cached, vec!["C0ENG"]);
+    });
+}

@@ -279,11 +279,14 @@ impl PopoutWindow {
         let view = cx.entity();
         let saved_bg = cx.theme().warning.opacity(0.08);
         let quick = crate::preferences::active_quick_reactions(&self.fixtures.quick_reactions, cx);
-        let editing = self.editing.clone();
+        let editing = self
+            .editing
+            .as_ref()
+            .map(|(_, ts, input, _)| (ts.clone(), input.clone()));
         let mut rows: Vec<gpui_kit::gpui::AnyElement> = Vec::with_capacity(messages.len());
         let mut prev_msg: Option<&Message> = None;
         for (ix, msg) in messages.iter().enumerate() {
-            if let Some((_, edit_ts, edit_input)) = &editing
+            if let Some((edit_ts, edit_input)) = &editing
                 && *edit_ts == msg.ts
             {
                 let edit_row = v_flex()

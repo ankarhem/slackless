@@ -80,10 +80,16 @@ fn mrkdwn_lines(
     edited: bool,
 ) {
     let lines: Vec<&str> = text.split('\n').collect();
-    let last_text_line = lines.iter().rposition(|line| !line.is_empty());
+    let last_text_line = lines
+        .iter()
+        .rposition(|line| match strip_quote_prefix(line) {
+            Some(inner) => !inner.is_empty(),
+            None => !line.is_empty(),
+        });
     let line =
         |line: &str, edited: bool| line_segments(&parse_mrkdwn_spans(line), fixtures, opts, edited);
     let mut blank = false;
+    let mut placed_edited = false;
     let mut i = 0;
     while i < lines.len() {
         if lines[i].is_empty() {
@@ -100,7 +106,13 @@ fn mrkdwn_lines(
             while i < lines.len() {
                 let line = match strip_quote_prefix(lines[i]) {
                     Some("") => None,
-                    Some(inner) => Some(line(inner, edited && Some(i) == last_text_line)),
+                    Some(inner) => {
+                        let mark = edited && Some(i) == last_text_line;
+                        if mark {
+                            placed_edited = true;
+                        }
+                        Some(line(inner, mark))
+                    }
                     None => break,
                 };
                 quoted.push(line);
@@ -109,11 +121,15 @@ fn mrkdwn_lines(
             blocks.push(MrkdwnBlock::Quote(quoted));
             continue;
         }
-        blocks.push(MrkdwnBlock::Line(line(
-            lines[i],
-            edited && Some(i) == last_text_line,
-        )));
+        let mark = edited && Some(i) == last_text_line;
+        if mark {
+            placed_edited = true;
+        }
+        blocks.push(MrkdwnBlock::Line(line(lines[i], mark)));
         i += 1;
+    }
+    if edited && !placed_edited {
+        blocks.push(MrkdwnBlock::Edited);
     }
 }
 
@@ -1237,5 +1253,156 @@ mod tests {
         let first = memoized_containers(&elems, &fixtures, false, false);
         let second = memoized_containers(&elems, &fixtures, false, false);
         assert!(Rc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn mrkdwn_quote_ending_in_empty_prefix_preserves_edited_marker() {
+        let fixtures = crate::fixtures::load();
+        let opts = TextOpts {
+            emoji_text: false,
+            verbatim: false,
+        };
+
+        for input in ["> foo\n>", "> foo\n&gt; "] {
+            let blocks = mrkdwn_blocks(input, &fixtures, opts, true);
+            assert_eq!(
+                blocks.len(),
+                1,
+                "input {input:?} should stay one quote block"
+            );
+            let MrkdwnBlock::Quote(lines) = &blocks[0] else {
+                panic!("expected Quote block for {input:?}");
+            };
+            assert_eq!(lines.len(), 2);
+            let Some(first_segs) = &lines[0] else {
+                panic!("expected first quoted line for {input:?}");
+            };
+            assert!(
+                lines[1].is_none(),
+                "trailing empty quote prefix renders as gap"
+            );
+            let Segment::Text { pieces, .. } = &first_segs[0] else {
+                panic!("expected text segment on first quoted line");
+            };
+            assert_eq!(pieces[0].text.as_ref(), "foo (edited)");
+            assert!(
+                pieces[0]
+                    .links
+                    .iter()
+                    .any(|(_, target)| matches!(target, LinkTarget::EditHistory { .. })),
+                "inline (edited) link must ride on last non-empty quoted line for {input:?}"
+            );
+        }
+
+        // A quote containing only empty `>` lines falls back to a standalone Edited block.
+        let bare_quote = mrkdwn_blocks(">\n>", &fixtures, opts, true);
+        assert!(
+            matches!(bare_quote.last(), Some(MrkdwnBlock::Edited)),
+            "all-empty quote with edited=true must emit fallback Edited block"
+        );
+    }
+
+    #[test]
+    fn evict_lru_handles_below_cap_small_cap_and_tied_timestamps() {
+        // Below cap: no-op.
+        let mut below: HashMap<usize, u64> = HashMap::from([(1, 10), (2, 20)]);
+        evict_lru(&mut below, 4, |&t| t);
+        assert_eq!(below.len(), 2);
+
+        // Small-cap fallback: evict_count >= len clears the map.
+        let mut tiny: HashMap<usize, u64> = HashMap::from([(1, 10)]);
+        evict_lru(&mut tiny, 1, |&t| t);
+        assert!(tiny.is_empty());
+
+        // Tie-breaker branch: cutoff equals the tied minimum so >= cutoff keeps all entries,
+        // triggering the strict > cutoff pass that preserves only the strictly newer entry.
+        let mut tied: HashMap<usize, u64> = HashMap::from([(1, 10), (2, 10), (3, 10), (4, 20)]);
+        evict_lru(&mut tied, 4, |&t| t);
+        assert_eq!(tied.len(), 1);
+        assert_eq!(tied.get(&4), Some(&20));
+
+        // All entries tied at the same tick: strict > cutoff clears the map to make room.
+        let mut all_tied: HashMap<usize, u64> = HashMap::from([(1, 5), (2, 5), (3, 5), (4, 5)]);
+        evict_lru(&mut all_tied, 4, |&t| t);
+        assert!(all_tied.is_empty());
+    }
+
+    #[test]
+    fn memoized_containers_evicts_lru_and_invalidates_on_edited_emoji_and_workspace() {
+        let fixtures = Arc::new(crate::fixtures::load());
+        let make_section = |label: String| {
+            vec![RichTextContainer::Section(RichTextSection {
+                elements: vec![RichTextElement::Text(TextElement {
+                    text: label,
+                    style: None,
+                })],
+            })]
+        };
+
+        let sample = make_section("invalidation-probe".to_owned());
+        let unedited = memoized_containers(&sample, &fixtures, false, false);
+        let edited = memoized_containers(&sample, &fixtures, false, true);
+        assert!(
+            !Rc::ptr_eq(&unedited, &edited),
+            "edited=false and edited=true must occupy separate cache tables"
+        );
+        assert!(Rc::ptr_eq(
+            &unedited,
+            &memoized_containers(&sample, &fixtures, false, false)
+        ));
+        assert!(Rc::ptr_eq(
+            &edited,
+            &memoized_containers(&sample, &fixtures, false, true)
+        ));
+
+        // Toggling emoji_text invalidates the memoized containers.
+        let emoji_mode = memoized_containers(&sample, &fixtures, true, false);
+        assert!(!Rc::ptr_eq(&unedited, &emoji_mode));
+
+        // Switching to a fresh workspace snapshot invalidates the memoized containers.
+        let other_fixtures = Arc::new(crate::fixtures::load());
+        let rebuilt = memoized_containers(&sample, &other_fixtures, true, false);
+        assert!(!Rc::ptr_eq(&emoji_mode, &rebuilt));
+
+        // Fill past RICH_TEXT_MEMO_CAP and verify incremental LRU eviction keeps recent entries.
+        let fresh_fixtures = Arc::new(crate::fixtures::load());
+        let items: Vec<Vec<RichTextContainer>> = (0..=RICH_TEXT_MEMO_CAP)
+            .map(|ix| make_section(format!("rt-evict-{ix}")))
+            .collect();
+        let mut cached = Vec::with_capacity(RICH_TEXT_MEMO_CAP);
+        for item in &items[..RICH_TEXT_MEMO_CAP] {
+            cached.push(memoized_containers(item, &fresh_fixtures, false, false));
+        }
+        // Touch item 0 so it becomes MRU; item 1 is now the oldest untouched entry.
+        assert!(Rc::ptr_eq(
+            &cached[0],
+            &memoized_containers(&items[0], &fresh_fixtures, false, false)
+        ));
+        // Insert one more entry past RICH_TEXT_MEMO_CAP to trigger LRU eviction.
+        let extra = memoized_containers(&items[RICH_TEXT_MEMO_CAP], &fresh_fixtures, false, false);
+        assert!(Rc::ptr_eq(
+            &cached[0],
+            &memoized_containers(&items[0], &fresh_fixtures, false, false)
+        ));
+        assert!(Rc::ptr_eq(
+            &cached[RICH_TEXT_MEMO_CAP - 1],
+            &memoized_containers(
+                &items[RICH_TEXT_MEMO_CAP - 1],
+                &fresh_fixtures,
+                false,
+                false,
+            )
+        ));
+        assert!(Rc::ptr_eq(
+            &extra,
+            &memoized_containers(&items[RICH_TEXT_MEMO_CAP], &fresh_fixtures, false, false)
+        ));
+        assert!(
+            !Rc::ptr_eq(
+                &cached[1],
+                &memoized_containers(&items[1], &fresh_fixtures, false, false)
+            ),
+            "oldest untouched entry must be evicted past RICH_TEXT_MEMO_CAP"
+        );
     }
 }

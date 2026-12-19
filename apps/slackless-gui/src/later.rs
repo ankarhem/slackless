@@ -13,7 +13,7 @@
 //! emits `LaterEvent::Open { workspace, channel }` / `LaterEvent::Unsaved { workspace, ts }`
 //! / `LaterEvent::Changed` / `LaterEvent::Close`
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
@@ -30,7 +30,7 @@ use gpui_kit::gpui::{
     StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use slackless_core::api::SavedMark;
-use slackless_core::types::{ChannelId, Ts};
+use slackless_core::types::{ChannelId, File, Ts};
 
 use crate::drafts::{now_secs, when_label_with_offset};
 use crate::fixtures::Fixtures;
@@ -250,13 +250,35 @@ enum LaterFilter {
 /// Sentinel channel id used for standalone personal to-dos created directly in Later (`F-CORE-162`).
 pub const PERSONAL_TODO_CHANNEL: &str = "TODO";
 
-/// One saved message or standalone personal to-do (`F-CORE-161`..`166`).
+/// SQLite `local_state` key persisting standalone personal to-dos and moved-to-todo keys per workspace.
+pub const LATER_TODOS_LOCAL_KEY: &str = "later_todos";
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct PersistedTodoItem {
+    ts: String,
+    text: String,
+    state: u8,
+    #[serde(default)]
+    due: Option<u64>,
+    #[serde(default)]
+    fired: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct PersistedLaterTodos {
+    #[serde(default)]
+    personal: Vec<PersistedTodoItem>,
+    #[serde(default)]
+    todo_keys: Vec<(String, String)>,
+}
+
+/// One saved message, saved file, or standalone personal to-do (`F-CORE-161`..`166`).
 #[derive(Clone)]
 pub struct LaterItem {
     pub workspace: usize,
     pub channel: ChannelId,
     pub ts: Ts,
-    /// Conversation label (`# name` / peer names / `"To-dos"`).
+    /// Conversation label (`# name` / peer names / `"To-dos"` / `"File"`).
     pub label: String,
     pub author: String,
     pub text: String,
@@ -267,6 +289,8 @@ pub struct LaterItem {
     pub fired: bool,
     /// `true` when this item is a personal To-do or moved from Saved to To-dos (`F-CORE-162`, `165`).
     pub is_todo: bool,
+    /// Hydrated file metadata when this item is a saved file (`ts` is empty and not a personal to-do).
+    pub file: Option<File>,
 }
 
 impl LaterItem {
@@ -284,6 +308,11 @@ impl LaterItem {
 
     pub fn is_personal_todo(&self) -> bool {
         self.channel.as_str() == PERSONAL_TODO_CHANNEL
+    }
+
+    /// `true` when this item represents a saved Slack file (`item_type=file`, empty `ts`).
+    pub fn is_file(&self) -> bool {
+        self.ts.as_str().is_empty() && !self.is_personal_todo()
     }
 }
 
@@ -338,6 +367,10 @@ pub struct LaterView {
     items: Vec<LaterItem>,
     /// Workspaces already seeded from fixtures.
     seeded: HashSet<usize>,
+    /// Persisted `(channel, ts)` keys of saved items moved to To-dos, retained across `replace_live`.
+    persisted_todo_keys: HashMap<usize, HashSet<(ChannelId, Ts)>>,
+    /// Workspaces whose local persisted to-dos have already been hydrated from SQLite.
+    hydrated_todos: HashSet<usize>,
 }
 
 impl EventEmitter<LaterEvent> for LaterView {}
@@ -353,6 +386,8 @@ impl LaterView {
             todo_seq: 0,
             items: Vec::new(),
             seeded: HashSet::new(),
+            persisted_todo_keys: HashMap::new(),
+            hydrated_todos: HashSet::new(),
         })
     }
 
@@ -377,6 +412,7 @@ impl LaterView {
                 due: None,
                 fired: false,
                 is_todo: true,
+                file: None,
             },
         );
         self.tab = LaterState::InProgress;
@@ -389,14 +425,142 @@ impl LaterView {
 
     /// Toggle whether item `key` lives in To-dos or Saved (`F-CORE-165`).
     fn toggle_todo(&mut self, key: &LaterKey, cx: &mut Context<Self>) {
-        if let Some(item) = self.item_mut(key) {
+        let toggled = if let Some(item) = self.item_mut(key) {
             if item.is_personal_todo() {
                 return;
             }
             item.is_todo = !item.is_todo;
+            Some((
+                item.workspace,
+                item.channel.clone(),
+                item.ts.clone(),
+                item.is_todo,
+            ))
+        } else {
+            None
+        };
+        if let Some((ws, channel, ts, is_todo)) = toggled {
+            let set = self.persisted_todo_keys.entry(ws).or_default();
+            if is_todo {
+                set.insert((channel, ts));
+            } else {
+                set.remove(&(channel, ts));
+            }
             cx.emit(LaterEvent::Changed);
             cx.notify();
         }
+    }
+
+    /// Whether `workspace`'s local to-dos have already been loaded from SQLite.
+    pub fn todos_hydrated(&self, workspace: usize) -> bool {
+        self.hydrated_todos.contains(&workspace)
+    }
+
+    /// Mark `workspace` as hydrated so repeated workspace visits do not re-read SQLite.
+    pub fn mark_todos_hydrated(&mut self, workspace: usize) {
+        self.hydrated_todos.insert(workspace);
+    }
+
+    /// Serialize `workspace`'s standalone personal to-dos and moved-to-todo saved item keys as JSON
+    /// for persistence in SQLite `local_state`.
+    pub fn export_local_todos(&self, workspace: usize) -> String {
+        let personal: Vec<PersistedTodoItem> = self
+            .items
+            .iter()
+            .filter(|item| item.workspace == workspace && item.is_personal_todo())
+            .map(|item| PersistedTodoItem {
+                ts: item.ts.as_str().to_owned(),
+                text: item.text.clone(),
+                state: match item.state {
+                    LaterState::InProgress => 0,
+                    LaterState::Archived => 1,
+                    LaterState::Completed => 2,
+                },
+                due: item.due,
+                fired: item.fired,
+            })
+            .collect();
+        let mut keys: HashSet<(String, String)> = self
+            .persisted_todo_keys
+            .get(&workspace)
+            .into_iter()
+            .flatten()
+            .map(|(ch, ts)| (ch.as_str().to_owned(), ts.as_str().to_owned()))
+            .collect();
+        for item in &self.items {
+            if item.workspace == workspace && item.is_todo && !item.is_personal_todo() {
+                keys.insert((
+                    item.channel.as_str().to_owned(),
+                    item.ts.as_str().to_owned(),
+                ));
+            }
+        }
+        let mut todo_keys: Vec<(String, String)> = keys.into_iter().collect();
+        todo_keys.sort();
+        let payload = PersistedLaterTodos {
+            personal,
+            todo_keys,
+        };
+        serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned())
+    }
+
+    /// Hydrate `workspace`'s standalone personal to-dos and moved-to-todo saved item keys from JSON.
+    pub fn import_local_todos(&mut self, workspace: usize, json: &str, cx: &mut Context<Self>) {
+        let Ok(payload) = serde_json::from_str::<PersistedLaterTodos>(json) else {
+            return;
+        };
+        let keys: HashSet<(ChannelId, Ts)> = payload
+            .todo_keys
+            .into_iter()
+            .filter(|(ch, _)| !ch.is_empty() && ch != PERSONAL_TODO_CHANNEL)
+            .map(|(ch, ts)| (ChannelId::from(ch), Ts::from(ts)))
+            .collect();
+        for item in &mut self.items {
+            if item.workspace == workspace
+                && !item.is_personal_todo()
+                && keys.contains(&(item.channel.clone(), item.ts.clone()))
+            {
+                item.is_todo = true;
+            }
+        }
+        self.persisted_todo_keys
+            .entry(workspace)
+            .or_default()
+            .extend(keys);
+        let existing_personal_ts: HashSet<Ts> = self
+            .items
+            .iter()
+            .filter(|item| item.workspace == workspace && item.is_personal_todo())
+            .map(|item| item.ts.clone())
+            .collect();
+        for todo in payload.personal {
+            if todo.text.trim().is_empty() || todo.ts.is_empty() {
+                continue;
+            }
+            let ts = Ts::from(todo.ts);
+            if existing_personal_ts.contains(&ts) {
+                continue;
+            }
+            let state = match todo.state {
+                1 => LaterState::Archived,
+                2 => LaterState::Completed,
+                _ => LaterState::InProgress,
+            };
+            self.items.push(LaterItem {
+                workspace,
+                channel: ChannelId::from(PERSONAL_TODO_CHANNEL),
+                ts,
+                label: "To-dos".to_owned(),
+                author: "Personal to-do".to_owned(),
+                text: todo.text,
+                state,
+                due: todo.due,
+                fired: todo.fired,
+                is_todo: true,
+                file: None,
+            });
+        }
+        cx.notify();
     }
 
     pub fn set_workspace(&mut self, workspace: usize, cx: &mut Context<Self>) {
@@ -423,12 +587,15 @@ impl LaterView {
             .filter(|item| item.workspace == workspace && item.fired)
             .map(|item| ((item.channel.clone(), item.ts.clone()), item.due))
             .collect();
-        let moved_to_todos: HashSet<(ChannelId, Ts)> = self
+        let mut moved_to_todos: HashSet<(ChannelId, Ts)> = self
             .items
             .iter()
             .filter(|item| item.workspace == workspace && item.is_todo && !item.is_personal_todo())
             .map(|item| (item.channel.clone(), item.ts.clone()))
             .collect();
+        if let Some(persisted) = self.persisted_todo_keys.get(&workspace) {
+            moved_to_todos.extend(persisted.iter().cloned());
+        }
         for item in &mut incoming {
             item.workspace = workspace;
             let key = (item.channel.clone(), item.ts.clone());
@@ -492,6 +659,7 @@ impl LaterView {
                 // A seeded overdue reminder shows as overdue without notifying at startup.
                 fired: due.is_some_and(|due| due <= now),
                 is_todo: false,
+                file: None,
             });
         }
         cx.emit(LaterEvent::Changed);
@@ -536,6 +704,7 @@ impl LaterView {
                     due: request.due,
                     fired: false,
                     is_todo: false,
+                    file: None,
                 },
             ),
         }
@@ -543,12 +712,124 @@ impl LaterView {
         cx.notify();
     }
 
-    /// Saved message ids of `workspace`, for the message views' saved markers.
+    /// Optimistically add or restore a saved file item in `workspace` (e.g. from `FilesPage`).
+    pub fn add_saved_file(
+        &mut self,
+        workspace: usize,
+        file_id: String,
+        name: String,
+        owner_label: String,
+        file: Option<File>,
+        cx: &mut Context<Self>,
+    ) {
+        let channel = ChannelId::from(file_id);
+        let ts = Ts::from("");
+        if let Some(item) = self
+            .items
+            .iter_mut()
+            .find(|item| item.is(workspace, &channel, &ts))
+        {
+            item.state = LaterState::InProgress;
+            if file.is_some() {
+                item.file = file;
+            }
+            if !name.is_empty() {
+                item.author = name;
+            }
+            if !owner_label.is_empty() {
+                item.label = owner_label;
+            }
+        } else {
+            let display = if name.is_empty() {
+                "Saved file".to_owned()
+            } else {
+                name
+            };
+            let label = if owner_label.is_empty() {
+                "File".to_owned()
+            } else {
+                owner_label
+            };
+            let text = file
+                .as_ref()
+                .and_then(|f| {
+                    f.pretty_type
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .or(f.filetype.as_deref().filter(|s| !s.is_empty()))
+                        .map(str::to_owned)
+                })
+                .unwrap_or_default();
+            self.items.insert(
+                0,
+                LaterItem {
+                    workspace,
+                    channel,
+                    ts,
+                    label,
+                    author: display,
+                    text,
+                    state: LaterState::InProgress,
+                    due: None,
+                    fired: false,
+                    is_todo: false,
+                    file,
+                },
+            );
+        }
+        cx.emit(LaterEvent::Changed);
+        cx.notify();
+    }
+
+    /// Optimistically remove a saved file item from `workspace` (e.g. unsaved from `FilesPage`).
+    pub fn remove_saved_file(&mut self, workspace: usize, file_id: &str, cx: &mut Context<Self>) {
+        let before = self.items.len();
+        self.items.retain(|item| {
+            !(item.workspace == workspace && item.is_file() && item.channel.as_str() == file_id)
+        });
+        if let Some(set) = self.persisted_todo_keys.get_mut(&workspace) {
+            set.remove(&(ChannelId::from(file_id), Ts::from("")));
+        }
+        if self.items.len() != before {
+            cx.emit(LaterEvent::Changed);
+            cx.notify();
+        }
+    }
+
+    /// Look up cached file metadata for a saved file item in `workspace`.
+    pub fn file_for(&self, workspace: usize, file_id: &str) -> Option<File> {
+        self.items
+            .iter()
+            .find(|item| {
+                item.workspace == workspace && item.is_file() && item.channel.as_str() == file_id
+            })
+            .and_then(|item| item.file.clone())
+    }
+
+    /// Active (`InProgress`) saved message ids of `workspace`, for the message views' saved markers.
     pub fn saved_in(&self, workspace: usize) -> Vec<(ChannelId, Ts)> {
         self.items
             .iter()
-            .filter(|item| item.workspace == workspace && !item.is_personal_todo())
+            .filter(|item| {
+                item.workspace == workspace
+                    && item.state == LaterState::InProgress
+                    && !item.is_personal_todo()
+                    && !item.ts.as_str().is_empty()
+            })
             .map(|item| (item.channel.clone(), item.ts.clone()))
+            .collect()
+    }
+
+    /// Active (`InProgress`) saved file IDs of `workspace`, for `FilesPage`'s saved markers.
+    pub fn saved_files_in(&self, workspace: usize) -> HashSet<String> {
+        self.items
+            .iter()
+            .filter(|item| {
+                item.workspace == workspace
+                    && item.state == LaterState::InProgress
+                    && item.is_file()
+            })
+            .map(|item| item.channel.as_str().to_owned())
             .collect()
     }
 
@@ -644,6 +925,9 @@ impl LaterView {
             return;
         };
         let item = self.items.remove(ix);
+        if let Some(set) = self.persisted_todo_keys.get_mut(&item.workspace) {
+            set.remove(&(item.channel.clone(), item.ts.clone()));
+        }
         cx.emit(LaterEvent::Unsaved {
             workspace: item.workspace,
             channel: item.channel,
@@ -655,24 +939,52 @@ impl LaterView {
 
     fn clear_completed(&mut self, cx: &mut Context<Self>) {
         let ws = self.workspace;
+        let filter = self.filter;
         let mut removed_any = false;
-        let mut removed_remote = false;
+        let mut removed_remote: Vec<(ChannelId, Ts)> = Vec::new();
+        let mut kept_remote_completed = false;
         self.items.retain(|item| {
-            if item.workspace == ws && item.state == LaterState::Completed {
+            if item.workspace != ws || item.state != LaterState::Completed {
+                return true;
+            }
+            let in_filter = match filter {
+                LaterFilter::All => true,
+                LaterFilter::Saved => !item.is_todo,
+                LaterFilter::Todos => item.is_todo,
+            };
+            if in_filter {
                 removed_any = true;
                 if !item.is_personal_todo() {
-                    removed_remote = true;
+                    removed_remote.push((item.channel.clone(), item.ts.clone()));
                 }
                 false
             } else {
+                if !item.is_personal_todo() {
+                    kept_remote_completed = true;
+                }
                 true
             }
         });
         if !removed_any {
             return;
         }
-        if removed_remote {
-            cx.emit(LaterEvent::ClearCompleted { workspace: ws });
+        if let Some(set) = self.persisted_todo_keys.get_mut(&ws) {
+            for pair in &removed_remote {
+                set.remove(pair);
+            }
+        }
+        if !removed_remote.is_empty() {
+            if filter == LaterFilter::Todos || kept_remote_completed {
+                for (channel, ts) in removed_remote {
+                    cx.emit(LaterEvent::Unsaved {
+                        workspace: ws,
+                        channel,
+                        ts,
+                    });
+                }
+            } else {
+                cx.emit(LaterEvent::ClearCompleted { workspace: ws });
+            }
         }
         cx.emit(LaterEvent::Changed);
         cx.notify();
@@ -933,29 +1245,33 @@ impl Render for LaterView {
                         );
                     }
                 }
+                let is_personal_todo = item.is_personal_todo();
+                let is_file = item.is_file();
                 let is_todo_item = item.is_todo;
                 let todo_key = Rc::clone(&key);
                 let remove_key = Rc::clone(&key);
                 actions = actions
-                    .child(
-                        Button::new(("later-toggle-todo", ix))
-                            .debug_selector(move || format!("later-toggle-todo-{ix}"))
-                            .ghost()
-                            .with_size(Size::Small)
-                            .icon(if is_todo_item {
-                                IconName::Bookmark
-                            } else {
-                                IconName::ListChecks
-                            })
-                            .tooltip(if is_todo_item {
-                                "Move to Saved"
-                            } else {
-                                "Move to To-dos"
-                            })
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| this.toggle_todo(&todo_key, cx)),
-                            ),
-                    )
+                    .when(!is_personal_todo, |actions| {
+                        actions.child(
+                            Button::new(("later-toggle-todo", ix))
+                                .debug_selector(move || format!("later-toggle-todo-{ix}"))
+                                .ghost()
+                                .with_size(Size::Small)
+                                .icon(if is_todo_item {
+                                    IconName::Bookmark
+                                } else {
+                                    IconName::ListChecks
+                                })
+                                .tooltip(if is_todo_item {
+                                    "Move to Saved"
+                                } else {
+                                    "Move to To-dos"
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_todo(&todo_key, cx)
+                                })),
+                        )
+                    })
                     .child(
                         Button::new(("later-remove", ix))
                             .debug_selector(move || format!("later-remove-{ix}"))
@@ -967,8 +1283,45 @@ impl Render for LaterView {
                                 cx.listener(move |this, _, _, cx| this.remove(&remove_key, cx)),
                             ),
                     );
-                let is_personal_todo = item.is_personal_todo();
                 let completed = item.state == LaterState::Completed;
+                let row_icon = if is_file {
+                    item.file
+                        .as_ref()
+                        .map(|f| crate::files::file_icon(f, cx).0)
+                        .unwrap_or(IconName::File)
+                } else if completed {
+                    IconName::BookmarkCheck
+                } else {
+                    IconName::Bookmark
+                };
+                let (heading, sublabel, body_text) = if is_file {
+                    let file_title = item.file.as_ref().and_then(|f| {
+                        f.title
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .or(f.name.as_deref().filter(|s| !s.is_empty()))
+                    });
+                    let heading = file_title
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            (!item.author.is_empty() && item.author != "Saved message")
+                                .then(|| item.author.clone())
+                        })
+                        .unwrap_or_else(|| "Saved file".to_owned());
+                    let sublabel = if !item.label.is_empty() && item.label != item.channel.as_str()
+                    {
+                        item.label.clone()
+                    } else {
+                        "File".to_owned()
+                    };
+                    (heading, sublabel, item.text.replace('\n', " "))
+                } else {
+                    (
+                        item.author.clone(),
+                        format!("in {}", item.label),
+                        item.text.replace('\n', " "),
+                    )
+                };
                 let row_group = SharedString::from(format!("later-row-grp-{ix}"));
                 h_flex()
                     .id(("later-row", ix))
@@ -990,13 +1343,9 @@ impl Render for LaterView {
                             .gap_3()
                             .cursor_pointer()
                             .child(
-                                Icon::new(if completed {
-                                    IconName::BookmarkCheck
-                                } else {
-                                    IconName::Bookmark
-                                })
-                                .text_color(if completed { muted } else { link })
-                                .size(px(16.)),
+                                Icon::new(row_icon)
+                                    .text_color(if completed { muted } else { link })
+                                    .size(px(16.)),
                             )
                             .child(
                                 v_flex()
@@ -1010,25 +1359,27 @@ impl Render for LaterView {
                                             .child(
                                                 div()
                                                     .font_weight(FontWeight::SEMIBOLD)
-                                                    .child(item.author.clone()),
+                                                    .when(completed && is_file, |el| {
+                                                        el.text_color(muted).line_through()
+                                                    })
+                                                    .child(heading),
                                             )
                                             .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(muted)
-                                                    .child(format!("in {}", item.label)),
+                                                div().text_xs().text_color(muted).child(sublabel),
                                             )
                                             .children(due_chip),
                                     )
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .truncate()
-                                            .when(completed, |text| {
-                                                text.text_color(muted).line_through()
-                                            })
-                                            .child(item.text.replace('\n', " ")),
-                                    ),
+                                    .when(!is_file || !body_text.is_empty(), |col| {
+                                        col.child(
+                                            div()
+                                                .text_sm()
+                                                .truncate()
+                                                .when(completed, |text| {
+                                                    text.text_color(muted).line_through()
+                                                })
+                                                .child(body_text),
+                                        )
+                                    }),
                             )
                             .on_click(cx.listener({
                                 let key = Rc::clone(&key);
@@ -1058,6 +1409,7 @@ impl Render for LaterView {
             })
             .collect();
 
+        let show_clear_completed = tab == LaterState::Completed && !rows.is_empty();
         let empty = rows.is_empty().then(|| {
             let (icon, text) = match tab {
                 // Slack's empty Saved page.
@@ -1180,7 +1532,7 @@ impl Render for LaterView {
                                         cx.notify();
                                     })),
                             )
-                            .when(tab == LaterState::Completed && completed_count > 0, |row| {
+                            .when(show_clear_completed, |row| {
                                 row.child(
                                     Button::new("later-clear-completed")
                                         .debug_selector(|| "later-clear-completed".to_owned())
@@ -1345,6 +1697,7 @@ mod tests {
                     due: Some(1_000),
                     fired: false,
                     is_todo: false,
+                    file: None,
                 }],
                 cx,
             );
@@ -1373,6 +1726,7 @@ mod tests {
                     due: Some(u64::MAX),
                     fired: false,
                     is_todo: false,
+                    file: None,
                 }],
                 cx,
             );
@@ -1923,5 +2277,275 @@ mod tests {
                 "expected {expected} in {recorded:?}"
             );
         }
+    }
+
+    #[gpui::test]
+    fn later_view_saved_in_and_saved_files_in_only_return_in_progress_items(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let view = cx.update(LaterView::new);
+        let ch = ChannelId::from("C1");
+        let ts1 = Ts::from("100.1");
+        let ts2 = Ts::from("100.2");
+        let pdf = File {
+            id: slackless_core::types::FileId::from("F0PDF"),
+            title: Some("Q4 Plan".into()),
+            name: Some("q4-plan.pdf".into()),
+            filetype: Some("pdf".into()),
+            ..Default::default()
+        };
+
+        view.update(cx, |v, cx| {
+            v.save(
+                SaveRequest {
+                    channel: ch.clone(),
+                    ts: ts1.clone(),
+                    author: "Ada".into(),
+                    text: "Active msg".into(),
+                    saved: true,
+                    due: None,
+                },
+                0,
+                "# general".into(),
+                cx,
+            );
+            v.save(
+                SaveRequest {
+                    channel: ch.clone(),
+                    ts: ts2.clone(),
+                    author: "Lin".into(),
+                    text: "Done msg".into(),
+                    saved: true,
+                    due: None,
+                },
+                0,
+                "# general".into(),
+                cx,
+            );
+            v.add_saved_file(
+                0,
+                "F0PDF".into(),
+                "Q4 Plan".into(),
+                "File · Ada".into(),
+                Some(pdf.clone()),
+                cx,
+            );
+            v.add_todo("Personal task".into(), cx);
+
+            // Initially both messages are InProgress, and F0PDF is an active saved file.
+            assert_eq!(v.saved_in(0).len(), 2);
+            assert!(v.saved_files_in(0).contains("F0PDF"));
+            assert_eq!(v.file_for(0, "F0PDF").map(|f| f.id), Some(pdf.id.clone()));
+
+            // Completing ts2 and archiving F0PDF removes them from saved_in / saved_files_in.
+            let k_msg = LaterKey {
+                workspace: 0,
+                channel: ch.clone(),
+                ts: ts2.clone(),
+            };
+            let k_file = LaterKey {
+                workspace: 0,
+                channel: ChannelId::from("F0PDF"),
+                ts: Ts::from(""),
+            };
+            v.set_state(&k_msg, LaterState::Completed, cx);
+            v.set_state(&k_file, LaterState::Archived, cx);
+            assert_eq!(v.saved_in(0), vec![(ch.clone(), ts1.clone())]);
+            assert!(v.saved_files_in(0).is_empty());
+
+            // Restoring F0PDF brings it back into saved_files_in; removing drops it.
+            v.set_state(&k_file, LaterState::InProgress, cx);
+            assert!(v.saved_files_in(0).contains("F0PDF"));
+            v.remove_saved_file(0, "F0PDF", cx);
+            assert!(v.saved_files_in(0).is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn later_view_clear_completed_respects_active_filter_and_emits_targeted_unsaved(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let view = cx.update(LaterView::new);
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let ev_in = events.clone();
+        let _rec = cx.new(|cx| {
+            struct Rec {
+                _sub: gpui::Subscription,
+            }
+            Rec {
+                _sub: cx.subscribe(&view, move |_, _, ev: &LaterEvent, _| match ev {
+                    LaterEvent::ClearCompleted { .. } => ev_in.borrow_mut().push("clear".into()),
+                    LaterEvent::Unsaved { channel, ts, .. } => {
+                        ev_in
+                            .borrow_mut()
+                            .push(format!("unsaved:{channel}:{}", ts.as_str()));
+                    }
+                    _ => {}
+                }),
+            }
+        });
+
+        let ch = ChannelId::from("C1");
+        let ts_saved = Ts::from("200.1");
+        let ts_moved = Ts::from("200.2");
+        view.update(cx, |v, cx| {
+            // One regular saved message, one moved-to-todo saved message, one personal to-do.
+            v.save(
+                SaveRequest {
+                    channel: ch.clone(),
+                    ts: ts_saved.clone(),
+                    author: "Ada".into(),
+                    text: "Regular saved".into(),
+                    saved: true,
+                    due: None,
+                },
+                0,
+                "# eng".into(),
+                cx,
+            );
+            v.save(
+                SaveRequest {
+                    channel: ch.clone(),
+                    ts: ts_moved.clone(),
+                    author: "Bob".into(),
+                    text: "Moved to todo".into(),
+                    saved: true,
+                    due: None,
+                },
+                0,
+                "# eng".into(),
+                cx,
+            );
+            let k_moved = LaterKey {
+                workspace: 0,
+                channel: ch.clone(),
+                ts: ts_moved.clone(),
+            };
+            v.toggle_todo(&k_moved, cx);
+            v.add_todo("Local todo".into(), cx);
+            let k_todo = v.items[0].key();
+            let k_saved = LaterKey {
+                workspace: 0,
+                channel: ch.clone(),
+                ts: ts_saved.clone(),
+            };
+            v.set_state(&k_saved, LaterState::Completed, cx);
+            v.set_state(&k_moved, LaterState::Completed, cx);
+            v.set_state(&k_todo, LaterState::Completed, cx);
+
+            // Clearing completed while filtered to To-dos removes ONLY the personal to-do and
+            // moved-to-todo saved message, keeping the regular completed saved message intact
+            // and emitting Unsaved (never blanket ClearCompleted).
+            v.filter = LaterFilter::Todos;
+            v.clear_completed(cx);
+            assert_eq!(v.items.len(), 1);
+            assert_eq!(v.items[0].ts, ts_saved);
+        });
+        assert_eq!(
+            *events.borrow(),
+            vec!["unsaved:C1:200.2".to_owned()],
+            "Todos filter clear_completed must emit Unsaved for moved remote items, not ClearCompleted"
+        );
+    }
+
+    #[gpui::test]
+    fn later_view_persists_local_todos_and_hides_toggle_todo_for_personal_todos(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui_kit::VisualTestContext;
+        use std::cell::RefCell;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let slot = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let win = cx.open_window(gpui::size(px(800.), px(640.)), move |window, cx| {
+            let view = LaterView::new(cx);
+            *slot_in.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let view = slot.borrow_mut().take().expect("mounted LaterView");
+        let mut vcx = VisualTestContext::from_window(win.into(), cx);
+
+        let ch = ChannelId::from("C0ENG");
+        let ts_msg = Ts::from("1700000100.000100");
+        let exported = vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.save(
+                    SaveRequest {
+                        channel: ch.clone(),
+                        ts: ts_msg.clone(),
+                        author: "Alice".into(),
+                        text: "Review RFC".into(),
+                        saved: true,
+                        due: None,
+                    },
+                    0,
+                    "# eng".into(),
+                    cx,
+                );
+                let k_msg = LaterKey {
+                    workspace: 0,
+                    channel: ch.clone(),
+                    ts: ts_msg.clone(),
+                };
+                v.toggle_todo(&k_msg, cx);
+                v.add_todo("Buy milk".into(), cx);
+            });
+            let _ = window.draw(cx);
+            view.read(cx).export_local_todos(0)
+        });
+
+        // Personal to-do (index 0) must NOT render `later-toggle-todo-0`, while saved message
+        // (index 1) DOES render `later-toggle-todo-1`.
+        assert!(
+            vcx.debug_bounds("later-toggle-todo-0").is_none(),
+            "personal to-do must hide Move to Saved button"
+        );
+        assert!(
+            vcx.debug_bounds("later-toggle-todo-1").is_some(),
+            "saved message must still show Move to Saved/To-dos button"
+        );
+
+        // Fresh LaterView imports exported JSON and retains `is_todo` across `replace_live`.
+        let restored = vcx.update(|_, cx| {
+            let fresh = LaterView::new(cx);
+            fresh.update(cx, |v, cx| {
+                v.import_local_todos(0, &exported, cx);
+                v.replace_live(
+                    0,
+                    vec![LaterItem {
+                        workspace: 0,
+                        channel: ch.clone(),
+                        ts: ts_msg.clone(),
+                        label: "# eng".into(),
+                        author: "Alice".into(),
+                        text: "Review RFC".into(),
+                        state: LaterState::InProgress,
+                        due: None,
+                        fired: false,
+                        is_todo: false,
+                        file: None,
+                    }],
+                    cx,
+                );
+            });
+            fresh.read(cx).items.clone()
+        });
+        assert!(
+            restored
+                .iter()
+                .any(|it| it.is_personal_todo() && it.text == "Buy milk"),
+            "personal to-do must survive export/import round-trip"
+        );
+        assert!(
+            restored
+                .iter()
+                .any(|it| it.channel == ch && it.ts == ts_msg && it.is_todo),
+            "moved-to-todo key must survive export/import + replace_live"
+        );
     }
 }

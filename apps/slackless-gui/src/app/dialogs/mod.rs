@@ -13,6 +13,10 @@ pub(super) mod workflow;
 use super::*;
 use slackless_core::types::{BotId, TeamId};
 
+/// Bounded grace window before shutting down a signed-out workspace's core or quitting,
+/// giving its in-flight `auth.revoke` HTTP RPC time to complete.
+const SIGN_OUT_REVOKE_GRACE: Duration = Duration::from_millis(1500);
+
 impl App {
     /// The "+" menu's Link item and the bar's "Add a bookmark": the add-link dialog for the
     /// open conversation.
@@ -534,7 +538,7 @@ impl App {
             }
             UserMenuEvent::SignOut => {
                 self.user_menu_open = false;
-                self.sign_out(self.workspace, cx);
+                self.sign_out_in(self.workspace, window, cx);
             }
         }
         if !self.user_menu_open {
@@ -545,19 +549,142 @@ impl App {
     }
 
     /// Sign out of the workspace in slot `index`: revokes the token server-side (`auth.revoke`,
-    /// `F-CORE-009`), removes the stored session (Keychain included), and quits so the next
-    /// launch runs the sign-in helper.
+    /// `F-CORE-009`), removes the stored session (Keychain included), and either evicts the slot
+    /// and switches to a remaining workspace (when other signed-in workspaces exist) or quits
+    /// after a bounded revoke grace wait when the last workspace is signed out.
     pub(super) fn sign_out(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.sign_out_impl(index, None, cx);
+    }
+
+    /// [`Self::sign_out`] when the caller already holds `window`, switching away from an active
+    /// signed-out workspace immediately without deferring through [`Self::window_handle`].
+    pub(super) fn sign_out_in(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sign_out_impl(index, Some(window), cx);
+    }
+
+    fn sign_out_impl(&mut self, index: usize, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if index >= self.slots.len() || !self.rail.contains(&index) {
+            return;
+        }
+        let is_live = self
+            .workspace_bridge(index)
+            .is_some_and(|bridge| bridge.store().is_some());
         if let Some(bridge) = self.workspace_bridge(index) {
             bridge.send(WorkspaceCommand::SignOut);
         }
-        if let Some(team) = self.slots.get(index).map(|slot| &slot.team)
-            && let Err(e) =
-                slackless_auth::SessionStore::new().and_then(|store| store.remove(&team.id))
-        {
-            tracing::warn!(error = %e, "could not remove the stored session");
+        let team_id = self.slots[index].team.id.clone();
+        #[cfg(not(test))]
+        let session_removed = if is_live && !team_id.as_str().is_empty() {
+            Some(cx.background_executor().spawn(async move {
+                if let Err(e) =
+                    slackless_auth::SessionStore::new().and_then(|store| store.remove(&team_id))
+                {
+                    tracing::warn!(error = %e, "could not remove the stored session");
+                }
+            }))
+        } else {
+            None
+        };
+        #[cfg(test)]
+        let session_removed: Option<gpui::Task<()>> = {
+            let _ = (is_live, &team_id);
+            None
+        };
+
+        if let Some(next_ws) = self.rail.iter().copied().find(|&ix| ix != index) {
+            if let Some(task) = session_removed {
+                task.detach();
+            }
+            if index != self.workspace {
+                self.evict_signed_out_slot(index, cx);
+            } else if let Some(window) = window {
+                self.switch_workspace(next_ws, window, cx);
+                self.evict_signed_out_slot(index, cx);
+            } else {
+                let window_handle = self.window_handle;
+                cx.spawn(async move |this, cx| {
+                    let _ = window_handle.update(cx, |_, window, cx| {
+                        let _ = this.update(cx, |app, cx| {
+                            if !app.rail.contains(&index) {
+                                return;
+                            }
+                            if let Some(target) = app.rail.iter().copied().find(|&ix| ix != index) {
+                                if app.workspace == index {
+                                    app.switch_workspace(target, window, cx);
+                                }
+                                app.evict_signed_out_slot(index, cx);
+                            }
+                        });
+                    });
+                })
+                .detach();
+            }
+            return;
         }
-        cx.quit();
+
+        // Last workspace signed out: wait a bounded revoke grace window (and session removal) so
+        // the in-flight `auth.revoke` RPC is not dropped by immediate `on_app_quit` shutdown.
+        cx.spawn(async move |_, cx| {
+            let grace = cx.background_executor().timer(SIGN_OUT_REVOKE_GRACE);
+            if let Some(task) = session_removed {
+                task.await;
+            }
+            grace.await;
+            cx.update(|cx| {
+                #[cfg(test)]
+                if let Some(hook) = cx.try_global::<tests::SignOutQuitHook>() {
+                    hook.0.set(true);
+                }
+                cx.quit();
+            });
+        })
+        .detach();
+    }
+
+    /// Remove a non-active signed-out workspace slot from the rail, sidebar, menus, badges, and
+    /// search sources, shutting down its retired core bridge after the revoke grace wait.
+    fn evict_signed_out_slot(&mut self, index: usize, cx: &mut Context<Self>) {
+        debug_assert_ne!(
+            index, self.workspace,
+            "active workspace must switch before eviction"
+        );
+        self.rail.retain(|&ix| ix != index);
+        if self.huddle_owner == Some(index) {
+            self.clear_huddle_dock(cx);
+        }
+        let retired_bridge = self.slots.get_mut(index).and_then(|slot| {
+            slot.team = Team::default();
+            slot.parked = None;
+            slot.state = WorkspaceState::default();
+            slot.activity_unread = 0;
+            slot.bridge.take()
+        });
+        if let Some(retired) = retired_bridge
+            && retired.store().is_some()
+        {
+            cx.spawn(async move |_, cx| {
+                cx.background_executor().timer(SIGN_OUT_REVOKE_GRACE).await;
+                retired.send_shutdown();
+                if let Some(join) = retired.join_shutdown_task() {
+                    cx.background_executor()
+                        .spawn(async move {
+                            join();
+                        })
+                        .detach();
+                }
+            })
+            .detach();
+        }
+        self.sync_rail(cx);
+        self.sync_badge(cx);
+        self.update_menus(cx);
+        self.sync_search_workspace_sources(cx);
+        cx.notify();
     }
 
     /// Open Preferences in its own standalone native OS window (`F-CORE-011`), focusing the
@@ -635,11 +762,16 @@ impl App {
         self.switcher
             .update(cx, |switcher, cx| switcher.set_frecency(recent, visits, cx));
         let switcher = self.switcher.clone();
+        let switcher_close = self.switcher.downgrade();
         window.open_dialog(cx, move |dialog, _, _| {
+            let switcher_close = switcher_close.clone();
             dialog
                 .w(px(560.))
                 .close_button(false)
                 .overlay_closable(true)
+                .on_close(move |_, _, cx| {
+                    let _ = switcher_close.update(cx, |s, _| s.cancel_pending());
+                })
                 .child(switcher.clone())
         });
         let switcher = self.switcher.clone();
@@ -1041,5 +1173,250 @@ impl App {
                 .w(px(640.))
                 .child(browser.clone())
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::sync::Mutex;
+
+    use gpui_kit::base::Root;
+    use slackless_core::auth::Session;
+    use slackless_core::store::Store;
+
+    use super::*;
+
+    /// Observes `cx.quit()` inside headless `TestAppContext`, where `TestPlatform::quit` is a
+    /// no-op and never runs `on_app_quit` handlers.
+    pub(super) struct SignOutQuitHook(pub(super) Rc<Cell<bool>>);
+    impl gpui::Global for SignOutQuitHook {}
+
+    fn make_live_ws(
+        team_id: &str,
+        team_name: &str,
+        channel_id: &str,
+        cx: &mut gpui::App,
+    ) -> (CoreBridge, crate::bridge::TestCoreHandle) {
+        let mut store = Store::open_in_memory().expect("in-memory store");
+        let tid = TeamId::from(team_id);
+        store
+            .upsert_team(
+                &tid,
+                &Team {
+                    id: tid.clone(),
+                    name: team_name.to_owned(),
+                    domain: team_id.to_lowercase(),
+                    ..Default::default()
+                },
+            )
+            .expect("upsert team");
+        store
+            .upsert_conversation(
+                &tid,
+                &Conversation {
+                    id: ChannelId::from(channel_id),
+                    name: Some("general".into()),
+                    is_channel: true,
+                    is_member: true,
+                    ..Default::default()
+                },
+            )
+            .expect("upsert channel");
+        let session = Session {
+            team_id: tid,
+            user_id: UserId::from("U0ME"),
+            workspace_url: format!("https://{}.slack.com", team_id.to_lowercase()),
+            xoxc_token: "xoxc-test".into(),
+            d_cookie: "xoxd-test".into(),
+        };
+        CoreBridge::test_harness(session, Arc::new(Mutex::new(store)), cx)
+    }
+
+    #[::gpui::test]
+    fn sign_out_switches_to_remaining_workspace_and_waits_revoke_grace_before_quitting_last(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let quit_called = Rc::new(Cell::new(false));
+        let quit_flag = quit_called.clone();
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            cx.set_global(SignOutQuitHook(quit_flag));
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+
+        let (b0, c0) = cx.update(|cx| make_live_ws("T0ALPHA_SO", "Alpha", "C0ALPHA", cx));
+        let (b1, c1) = cx.update(|cx| make_live_ws("T0BETA_SO", "Beta", "C0BETA", cx));
+        let mut fx = b0.snapshot(&HashMap::new()).expect("snapshot");
+        fx.set_rail_workspaces(vec![
+            Team {
+                id: TeamId::from("T0ALPHA_SO"),
+                name: "Alpha".into(),
+                domain: "t0alpha_so".into(),
+                ..Default::default()
+            },
+            Team {
+                id: TeamId::from("T0BETA_SO"),
+                name: "Beta".into(),
+                domain: "t0beta_so".into(),
+                ..Default::default()
+            },
+        ]);
+
+        let slot: Rc<RefCell<Option<Entity<App>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new_multi(Arc::new(fx), vec![b0, b1], window, cx);
+            *slot_in.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = slot.borrow_mut().take().expect("App");
+        let _ = c0.drain_commands();
+        let _ = c1.drain_commands();
+
+        // 1. Multi-workspace sign-out of active workspace 0 switches to workspace 1 without quitting.
+        vcx.update(|_, cx| {
+            app.update(cx, |app, cx| app.sign_out(0, cx));
+        });
+        let cmds0_immediate = c0.drain_commands();
+        assert!(
+            cmds0_immediate
+                .iter()
+                .any(|c| matches!(c, Command::Workspace(WorkspaceCommand::SignOut))),
+            "SignOut must be dispatched immediately on workspace 0 bridge: {cmds0_immediate:?}"
+        );
+        vcx.run_until_parked();
+        assert!(
+            !quit_called.get(),
+            "signing out one of multiple workspaces must NOT quit the app"
+        );
+        vcx.update(|_, cx| {
+            let a = app.read(cx);
+            assert_eq!(
+                a.workspace, 1,
+                "active workspace must switch to remaining slot 1"
+            );
+            assert_eq!(
+                a.rail,
+                vec![1],
+                "evicted workspace 0 must be removed from rail"
+            );
+            assert!(
+                a.slots[0].bridge.is_none() && a.slots[0].parked.is_none(),
+                "evicted slot 0 must release its bridge and parked views"
+            );
+            assert_eq!(
+                a.fixtures.rail_workspaces().len(),
+                1,
+                "sidebar workspaces must only list the remaining workspace"
+            );
+            assert_eq!(
+                a.fixtures.rail_workspaces()[0].id,
+                TeamId::from("T0BETA_SO")
+            );
+        });
+        // Retired bridge is not shut down until after the revoke grace window elapses.
+        assert!(
+            !c0.drain_commands()
+                .iter()
+                .any(|c| matches!(c, Command::Shutdown)),
+            "retired bridge must stay alive during the revoke grace window"
+        );
+        vcx.executor()
+            .advance_clock(SIGN_OUT_REVOKE_GRACE + Duration::from_millis(50));
+        vcx.run_until_parked();
+        assert!(
+            c0.drain_commands()
+                .iter()
+                .any(|c| matches!(c, Command::Shutdown)),
+            "retired bridge must receive Shutdown once revoke grace elapses"
+        );
+        assert!(
+            !quit_called.get(),
+            "retiring a signed-out slot while another workspace remains must still not quit"
+        );
+
+        // 2. Signing out the LAST remaining workspace dispatches SignOut, waits grace, then quits.
+        let _ = c1.drain_commands();
+        vcx.update(|_, cx| {
+            app.update(cx, |app, cx| app.sign_out(1, cx));
+        });
+        let cmds1 = c1.drain_commands();
+        assert!(
+            cmds1
+                .iter()
+                .any(|c| matches!(c, Command::Workspace(WorkspaceCommand::SignOut))),
+            "SignOut must be dispatched on the last workspace before exit: {cmds1:?}"
+        );
+        vcx.run_until_parked();
+        assert!(
+            !quit_called.get(),
+            "cx.quit() must NOT fire immediately before the auth.revoke grace wait"
+        );
+        vcx.executor()
+            .advance_clock(SIGN_OUT_REVOKE_GRACE + Duration::from_millis(50));
+        vcx.run_until_parked();
+        assert!(
+            quit_called.get(),
+            "cx.quit() must fire after the bounded revoke grace wait on the last workspace"
+        );
+    }
+
+    #[::gpui::test]
+    fn open_switcher_overlay_close_cancels_pending_timers(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+        let (bridge, core) = cx.update(|cx| make_live_ws("T0SW_OV", "SwitchCo", "C0SW", cx));
+        let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+        let slot: Rc<RefCell<Option<Entity<App>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new(Arc::new(fx), bridge, window, cx);
+            *slot_in.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = slot.borrow_mut().take().expect("App");
+        let _ = core.drain_commands();
+
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| app.open_switcher(window, cx));
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        vcx.simulate_input("gen");
+        vcx.run_until_parked();
+        let _ = core.drain_commands();
+
+        // Dismiss the dialog via clicking the overlay backdrop below `TITLE_BAR_HEIGHT`
+        // (the top strip is reserved for window dragging by `Dialog::dismiss_below_y`).
+        let backdrop_pt = vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(
+                window.has_active_dialog(cx),
+                "QuickSwitcher dialog must be open before backdrop click"
+            );
+            point(px(4.), window.viewport_size().height - px(4.))
+        });
+        vcx.simulate_click(backdrop_pt, gpui::Modifiers::default());
+        vcx.executor().advance_clock(Duration::from_millis(300));
+        vcx.run_until_parked();
+
+        vcx.update(|window, cx| {
+            assert!(
+                !window.has_active_dialog(cx),
+                "clicking overlay backdrop must close the QuickSwitcher dialog"
+            );
+        });
+        let cmds = core.drain_commands();
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| matches!(c, Command::Collab(CollabCommand::QuickSwitchSearch { .. }))),
+            "overlay dismiss must cancel pending remote search debounce timer: {cmds:?}"
+        );
     }
 }

@@ -233,6 +233,19 @@ pub(in crate::messages) fn flags(style: Option<&TextStyle>) -> RunFlags {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static RECORDED_ORDERS: RefCell<Option<Vec<(SharedString, u64)>>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn record_paragraph_orders<R>(f: impl FnOnce() -> R) -> (R, Vec<(SharedString, u64)>) {
+    RECORDED_ORDERS.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+    let result = f();
+    let recorded = RECORDED_ORDERS.with(|slot| slot.borrow_mut().take().unwrap_or_default());
+    (result, recorded)
+}
+
 /// One text piece of a paragraph: selectable in the transcript when the theme has an order,
 /// plain (links still clickable) otherwise.
 pub(in crate::messages) fn text_element(
@@ -250,12 +263,19 @@ pub(in crate::messages) fn text_element(
         .collect();
     let id = paragraph_id(&theme.key, paragraph, n, piece.hash);
     if let Some(base) = theme.order {
+        let document_order = base + paragraph as u64;
+        #[cfg(test)]
+        RECORDED_ORDERS.with(|slot| {
+            if let Some(log) = slot.borrow_mut().as_mut() {
+                log.push((piece.text.clone(), document_order));
+            }
+        });
         return SelectableParagraph::new(
             id,
             piece.text.clone(),
             runs,
             piece.links.clone(),
-            base + paragraph as u64,
+            document_order,
             theme,
         )
         .into_any_element();
@@ -345,11 +365,9 @@ pub(in crate::messages) fn render_segments(segments: &[Segment], theme: &RunThem
                 icon,
                 icon_size,
             } => {
-                let id = SharedString::from(format!(
-                    "chip-{}-{}-{n}",
-                    theme.key,
-                    theme.paragraphs.get()
-                ));
+                let chip_ix = theme.paragraphs.get();
+                theme.paragraphs.set(chip_ix + 1);
+                let id = SharedString::from(format!("chip-{}-{chip_ix}-{n}", theme.key));
                 let target = LinkTarget::Url(url.clone());
                 let hover_key = id.clone();
                 let hover_url = url.clone();
@@ -607,4 +625,135 @@ pub(in crate::messages) fn jumbomoji_elements(
         }
     }
     (!out.is_empty()).then_some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::assets::IconName;
+    use gpui_kit::component::v_flex;
+    use gpui_kit::gpui::{self, Context, Render, Window};
+
+    #[gpui::test]
+    fn consecutive_textless_chip_paragraphs_have_distinct_element_ids(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        struct ChipHost;
+        impl Render for ChipHost {
+            fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let theme = RunTheme::body(cx, "msg-chips".into(), 100, None);
+                let first = vec![Segment::Chip {
+                    url: "https://github.com/acme/one".into(),
+                    label: "github.com/acme/one".into(),
+                    icon: IconName::Link,
+                    icon_size: 12.,
+                }];
+                let second = vec![Segment::Chip {
+                    url: "https://github.com/acme/two".into(),
+                    label: "github.com/acme/two".into(),
+                    icon: IconName::Link,
+                    icon_size: 12.,
+                }];
+                v_flex()
+                    .size_full()
+                    .gap_2()
+                    .p_2()
+                    .child(render_segments(&first, &theme))
+                    .child(render_segments(&second, &theme))
+            }
+        }
+
+        let (_view, vcx) = cx.add_window_view(|_, _| ChipHost);
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+        });
+
+        let first_bounds = vcx
+            .debug_bounds("chip-msg-chips-0-0")
+            .expect("first textless chip must render with counter 0");
+        let second_bounds = vcx
+            .debug_bounds("chip-msg-chips-1-0")
+            .expect("second textless chip must render with distinct counter 1");
+        assert!(
+            second_bounds.origin.y > first_bounds.origin.y,
+            "distinct chip paragraphs must lay out separately without colliding IDs"
+        );
+    }
+
+    #[gpui::test]
+    fn memoized_preview_hits_invalidates_and_evicts_lru(cx: &mut gpui::TestAppContext) {
+        let fixtures = Arc::new(crate::fixtures::load());
+        let other_fixtures = Arc::new(crate::fixtures::load());
+
+        cx.update(|cx| {
+            let mut settings = crate::preferences::Settings {
+                emoji_text_mode: false,
+                ..Default::default()
+            };
+            crate::preferences::set_display_prefs(&settings, cx);
+
+            let first = memoized_preview("hello :rocket:", &fixtures, cx);
+            let second = memoized_preview("hello :rocket:", &fixtures, cx);
+            assert!(Rc::ptr_eq(&first, &second), "repeat preview must hit cache");
+
+            // Changing emoji_text_mode invalidates the cache.
+            settings.emoji_text_mode = true;
+            crate::preferences::set_display_prefs(&settings, cx);
+            let emoji_text = memoized_preview("hello :rocket:", &fixtures, cx);
+            assert!(
+                !Rc::ptr_eq(&first, &emoji_text),
+                "emoji_text_mode toggle must invalidate preview cache"
+            );
+
+            // Switching workspace data invalidates the cache.
+            let other_ws = memoized_preview("hello :rocket:", &other_fixtures, cx);
+            assert!(
+                !Rc::ptr_eq(&emoji_text, &other_ws),
+                "new workspace Arc<Fixtures> must invalidate preview cache"
+            );
+
+            // Populate to PREVIEW_MEMO_CAP and verify LRU eviction keeps recently used entries.
+            let evict_fixtures = Arc::new(crate::fixtures::load());
+            let mut entries = Vec::with_capacity(PREVIEW_MEMO_CAP);
+            for ix in 0..PREVIEW_MEMO_CAP {
+                entries.push(memoized_preview(&format!("prev-{ix}"), &evict_fixtures, cx));
+            }
+            // Refresh entry 0 so entry 1 becomes oldest untouched.
+            assert!(Rc::ptr_eq(
+                &entries[0],
+                &memoized_preview("prev-0", &evict_fixtures, cx)
+            ));
+            // Trigger eviction past capacity.
+            let extra = memoized_preview("prev-extra", &evict_fixtures, cx);
+            assert!(Rc::ptr_eq(
+                &entries[0],
+                &memoized_preview("prev-0", &evict_fixtures, cx)
+            ));
+            assert!(Rc::ptr_eq(
+                &entries[PREVIEW_MEMO_CAP - 1],
+                &memoized_preview(
+                    &format!("prev-{}", PREVIEW_MEMO_CAP - 1),
+                    &evict_fixtures,
+                    cx,
+                )
+            ));
+            assert!(Rc::ptr_eq(
+                &extra,
+                &memoized_preview("prev-extra", &evict_fixtures, cx)
+            ));
+            assert!(
+                !Rc::ptr_eq(
+                    &entries[1],
+                    &memoized_preview("prev-1", &evict_fixtures, cx)
+                ),
+                "oldest untouched preview must be evicted past PREVIEW_MEMO_CAP"
+            );
+        });
+    }
 }

@@ -52,6 +52,7 @@ impl PopoutWindow {
                 } => (channel.clone(), Some(thread_ts.clone())),
                 _ => return,
             };
+            let show_deleted = crate::preferences::display_prefs(cx).show_deleted_messages;
             self.reload_gen = self.reload_gen.wrapping_add(1);
             let generation = self.reload_gen;
             cx.spawn(async move |this, cx| {
@@ -67,8 +68,16 @@ impl PopoutWindow {
                         };
                         rows.ok().map(|list| {
                             list.into_iter()
-                                .filter(|r| !r.deleted)
-                                .map(|r| r.message)
+                                .filter(|r| show_deleted || !r.deleted)
+                                .map(|mut r| {
+                                    if r.deleted {
+                                        r.message.extra.insert(
+                                            crate::bridge::DELETED_EXTRA_KEY.to_owned(),
+                                            serde_json::Value::Bool(true),
+                                        );
+                                    }
+                                    r.message
+                                })
                                 .collect::<Vec<_>>()
                         })
                     })

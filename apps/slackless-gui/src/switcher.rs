@@ -241,10 +241,21 @@ impl QuickSwitcher {
     }
 
     /// Live refresh: match the query against the conversations in `fixtures`.
+    /// When the snapshot belongs to a different workspace (or transitions between sample and live),
+    /// drop stale remote Edge results, prefetch history, and pending debounce timers.
     pub fn set_fixtures(&mut self, fixtures: Arc<Fixtures>, cx: &mut Context<Self>) {
+        let workspace_changed = self.fixtures.own_team_id() != fixtures.own_team_id()
+            || self.fixtures.sample != fixtures.sample;
         self.fixtures = fixtures;
         self.candidates = None;
         self.rows = None;
+        if workspace_changed {
+            self.remote_query.clear();
+            self.remote_channels.clear();
+            self.remote_users.clear();
+            self.last_prefetched = None;
+            self.cancel_pending();
+        }
         cx.notify();
     }
 
@@ -1897,6 +1908,133 @@ mod tests {
             events.borrow().as_slice(),
             ["open:C_ENG"],
             "confirm must emit Open and cancel pending debounced search/prefetch timers"
+        );
+    }
+
+    #[gpui::test]
+    fn quick_switcher_set_fixtures_clears_stale_remote_state_on_workspace_change(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+
+        use slackless_core::types::{Team, TeamId};
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let make_ws = |team_id: &str, ch_id: &str, ch_name: &str| {
+            let mut fx = crate::fixtures::load();
+            fx.sample = false;
+            fx.teams = vec![Team {
+                id: TeamId::from(team_id),
+                name: team_id.to_owned(),
+                ..Default::default()
+            }];
+            fx.channels = vec![Conversation {
+                id: ChannelId::from(ch_id),
+                name: Some(ch_name.to_owned()),
+                is_channel: true,
+                is_member: true,
+                ..Default::default()
+            }];
+            fx.dms.clear();
+            fx.directory.clear();
+            Arc::new(fx)
+        };
+
+        let fx_a1 = make_ws("T0ALPHA", "C_ALPHA", "deploy-alpha");
+        let fx_a2 = make_ws("T0ALPHA", "C_ALPHA", "deploy-alpha");
+        let fx_b = make_ws("T0BETA", "C_BETA", "deploy-beta");
+
+        let events: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let ev_sub = events.clone();
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let fx_init = fx_a1.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let sw = QuickSwitcher::new(fx_init, window, cx);
+            cx.subscribe(&sw, move |_, _, ev: &SwitcherEvent, _| match ev {
+                SwitcherEvent::SearchRemote(q) => ev_sub.borrow_mut().push(format!("remote:{q}")),
+                SwitcherEvent::Prefetch(ch) => ev_sub.borrow_mut().push(format!("prefetch:{ch}")),
+                _ => {}
+            })
+            .detach();
+            *slot.borrow_mut() = Some(sw);
+            let host = cx.new(|_| gpui::Empty);
+            gpui_kit::component::Root::new(host, window, cx)
+        });
+        let sw = mounted.borrow_mut().take().expect("QuickSwitcher");
+
+        // Seed remote results, last_prefetched, and pending timers in workspace A.
+        sw.update(vcx, |s, cx| {
+            s.set_query("deploy".into());
+            s.set_remote_results(
+                "deploy",
+                EdgeSearchResults {
+                    channels: vec![Conversation {
+                        id: ChannelId::from("C_ALPHA_REMOTE"),
+                        name: Some("deploy-secret-alpha".into()),
+                        is_channel: true,
+                        ..Default::default()
+                    }],
+                    users: vec![User {
+                        id: UserId::from("U_ALPHA_REMOTE"),
+                        name: "deploy-person-alpha".into(),
+                        ..Default::default()
+                    }],
+                },
+                cx,
+            );
+            s.last_prefetched = Some(ChannelId::from("C_ALPHA"));
+            s.schedule_remote_search(cx);
+            s.schedule_channel_prefetch(ChannelId::from("C_ALPHA_2"), cx);
+
+            // Same-workspace refresh preserves remote results for the active query.
+            s.set_fixtures(fx_a2, cx);
+            assert_eq!(s.remote_query, "deploy");
+            assert_eq!(s.remote_channels.len(), 1);
+            assert_eq!(s.remote_users.len(), 1);
+            assert_eq!(s.last_prefetched, Some(ChannelId::from("C_ALPHA")));
+
+            // Workspace switch clears stale remote state, last_prefetched, and pending timers.
+            s.set_fixtures(fx_b, cx);
+            assert!(
+                s.remote_query.is_empty(),
+                "workspace switch must clear remote_query"
+            );
+            assert!(
+                s.remote_channels.is_empty(),
+                "workspace switch must clear remote_channels"
+            );
+            assert!(
+                s.remote_users.is_empty(),
+                "workspace switch must clear remote_users"
+            );
+            assert!(
+                s.last_prefetched.is_none(),
+                "workspace switch must clear last_prefetched"
+            );
+            assert!(
+                s.remote_debounce.is_none() && s.prefetch_debounce.is_none(),
+                "workspace switch must cancel pending debounce timers"
+            );
+            let matches = s.matches();
+            let labels: Vec<&str> = matches.iter().map(|(_, label)| label.as_str()).collect();
+            assert!(
+                !labels.iter().any(|label| label.contains("alpha")),
+                "workspace B matches must not include stale workspace A remote results: {labels:?}"
+            );
+        });
+
+        vcx.executor().advance_clock(Duration::from_millis(250));
+        vcx.run_until_parked();
+        assert!(
+            events.borrow().is_empty(),
+            "cancelled workspace A timers must not fire after workspace switch, got {:?}",
+            events.borrow()
         );
     }
 }

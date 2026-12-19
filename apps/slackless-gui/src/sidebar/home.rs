@@ -95,6 +95,7 @@ impl Sidebar {
         let open = !self.collapsed.contains(&key);
         let filter = self.section_filter(&key);
         let mut hidden = HiddenConversations::default();
+        let mut recorded_head = false;
         let mut row_children = Vec::with_capacity(conversations.len());
         for &conversation in conversations {
             let unread = self.unread_in(conversation, watermark);
@@ -117,6 +118,12 @@ impl Sidebar {
                 continue;
             }
             if seen_rows.insert(conversation.id.clone()) {
+                if !recorded_head {
+                    self.section_heads
+                        .borrow_mut()
+                        .push(conversation.id.clone());
+                    recorded_head = true;
+                }
                 self.rows
                     .borrow_mut()
                     .push((conversation.id.clone(), unread.count > 0));
@@ -453,6 +460,7 @@ impl Sidebar {
         cx: &mut Context<Self>,
     ) -> Vec<(AnyElement, ListChild)> {
         self.rows.borrow_mut().clear();
+        self.section_heads.borrow_mut().clear();
         let mut seen_rows: HashSet<ChannelId> = HashSet::new();
         let now_secs = super::sections::now_epoch_secs();
         let sections = self.section_set();
@@ -737,33 +745,31 @@ impl Sidebar {
         rows: &mut [&Conversation],
         watermark: Option<&Ts>,
     ) {
-        let default_recent = self.home_prefs.sort == 1;
+        let default_recent = is_dm_section || self.home_prefs.sort == 1;
         let sort = if self.home_prefs.sort == 2 && !self.section_sorts.contains_key(section_key) {
             SectionSort::Priority
         } else {
             self.section_sort(section_key, default_recent)
         };
+        // Slack lists your own DM last when names/ties decide order.
+        let own =
+            |c: &Conversation| is_dm_section && c.user.as_ref() == Some(&self.fixtures.self_user);
         match sort {
             SectionSort::Recency => {
-                rows.sort_by(|a, b| {
-                    let la = self
+                rows.sort_by_cached_key(|c| {
+                    let latest = self
                         .fixtures
                         .counts
-                        .get(&a.id)
+                        .get(&c.id)
                         .and_then(|n| n.latest.as_ref());
-                    let lb = self
-                        .fixtures
-                        .counts
-                        .get(&b.id)
-                        .and_then(|n| n.latest.as_ref());
-                    lb.cmp(&la)
+                    (
+                        std::cmp::Reverse(latest),
+                        own(c),
+                        alpha_key(&self.fixtures, c),
+                    )
                 });
             }
             SectionSort::Alpha => {
-                // Slack lists your own DM last.
-                let own = |c: &Conversation| {
-                    is_dm_section && c.user.as_ref() == Some(&self.fixtures.self_user)
-                };
                 rows.sort_by_cached_key(|c| (own(c), alpha_key(&self.fixtures, c)));
             }
             SectionSort::Priority => {

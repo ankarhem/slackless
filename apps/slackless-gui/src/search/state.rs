@@ -12,7 +12,7 @@ use slackless_core::embeddings::{
 };
 use slackless_core::search::{UnifiedSearchHit, UnifiedTranscriptHit};
 use slackless_core::store::{SearchFilters, SearchMode, SearchSort, SemanticIndex};
-use slackless_core::types::{ChannelId, File, TeamId, Ts, UserId};
+use slackless_core::types::{ChannelId, Conversation, File, TeamId, Ts, User, UserId};
 
 use crate::fixtures::Fixtures;
 
@@ -55,12 +55,14 @@ pub enum SearchEvent {
     Close,
     Open {
         channel: ChannelId,
+        thread_ts: Option<Ts>,
         ts: Ts,
     },
     /// Jump to a message in another workspace (switches workspace, selects channel, reveals `ts`).
     OpenInWorkspace {
         workspace: TeamId,
         channel: ChannelId,
+        thread_ts: Option<Ts>,
         ts: Ts,
     },
     /// Open a channel or DM matched in the Channels / DMs search tabs.
@@ -154,6 +156,14 @@ pub struct SearchView {
     pub(super) excluded_channels: Vec<String>,
     /// Include locally preserved deleted messages in local FTS5 search results.
     pub(super) include_deleted: bool,
+    /// Cache key for `cached_*` tab match lists so `render()` does not rescan fixtures per frame.
+    pub(super) cached_query: String,
+    pub(super) cached_fixtures: Arc<Fixtures>,
+    /// Lowercased free-text terms parsed from `query` (Slack modifiers stripped).
+    pub(super) cached_free_terms: Vec<String>,
+    pub(super) cached_channels: Vec<Conversation>,
+    pub(super) cached_people: Vec<User>,
+    pub(super) cached_dms: Vec<Conversation>,
 }
 
 impl EventEmitter<SearchEvent> for SearchView {}
@@ -168,46 +178,57 @@ impl SearchView {
             .own_team()
             .map(|team| team.id.clone())
             .unwrap_or_default();
-        cx.new(|_| SearchView {
-            fixtures,
-            archive,
-            workspace,
-            workspace_sources: Vec::new(),
-            scope: SearchScope::CurrentWorkspace,
-            query: String::new(),
-            filters: SearchFilters::default(),
-            tab: SearchTab::Messages,
-            source: SearchSource::Local,
-            mode: SearchMode::Keyword,
-            // Slack's results open on "Most relevant".
-            sort: SearchSort::Relevant,
-            remote_auto: false,
-            local_results: Vec::new(),
-            local_error: None,
-            local_loading: false,
-            semantic_model_missing: false,
-            semantic_index_empty: false,
-            semantic_downloading: false,
-            semantic_indexing: false,
-            semantic_status_note: None,
-            semantic_embedder_override: None,
-            semantic_index_override: None,
-            local_gen: 0,
-            transcript_results: Vec::new(),
-            remote_messages: Vec::new(),
-            remote_messages_total: 0,
-            remote_messages_page: 0,
-            remote_messages_pages: 0,
-            remote_messages_loading: false,
-            remote_messages_error: None,
-            remote_files: Vec::new(),
-            remote_files_total: 0,
-            remote_files_page: 0,
-            remote_files_pages: 0,
-            remote_files_loading: false,
-            remote_files_error: None,
-            excluded_channels: Vec::new(),
-            include_deleted: false,
+        cx.new(|_| {
+            let cached_fixtures = Arc::clone(&fixtures);
+            let mut view = SearchView {
+                fixtures,
+                archive,
+                workspace,
+                workspace_sources: Vec::new(),
+                scope: SearchScope::CurrentWorkspace,
+                query: String::new(),
+                filters: SearchFilters::default(),
+                tab: SearchTab::Messages,
+                source: SearchSource::Local,
+                mode: SearchMode::Keyword,
+                // Slack's results open on "Most relevant".
+                sort: SearchSort::Relevant,
+                remote_auto: false,
+                local_results: Vec::new(),
+                local_error: None,
+                local_loading: false,
+                semantic_model_missing: false,
+                semantic_index_empty: false,
+                semantic_downloading: false,
+                semantic_indexing: false,
+                semantic_status_note: None,
+                semantic_embedder_override: None,
+                semantic_index_override: None,
+                local_gen: 0,
+                transcript_results: Vec::new(),
+                remote_messages: Vec::new(),
+                remote_messages_total: 0,
+                remote_messages_page: 0,
+                remote_messages_pages: 0,
+                remote_messages_loading: false,
+                remote_messages_error: None,
+                remote_files: Vec::new(),
+                remote_files_total: 0,
+                remote_files_page: 0,
+                remote_files_pages: 0,
+                remote_files_loading: false,
+                remote_files_error: None,
+                excluded_channels: Vec::new(),
+                include_deleted: false,
+                cached_query: String::new(),
+                cached_fixtures,
+                cached_free_terms: Vec::new(),
+                cached_channels: Vec::new(),
+                cached_people: Vec::new(),
+                cached_dms: Vec::new(),
+            };
+            view.rebuild_tab_caches();
+            view
         })
     }
 
@@ -453,6 +474,7 @@ impl SearchView {
             self.workspace = team.id.clone();
         }
         self.fixtures = fixtures;
+        self.rebuild_tab_caches();
         cx.notify();
     }
 

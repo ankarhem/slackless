@@ -84,6 +84,29 @@ pub(in crate::blockkit) fn validate_text_input(element: &Json, value: &str) -> O
     }
 }
 
+/// Record chosen `file_input` paths in [`BlockKitState`] and clear any inline validation error
+/// for the owning `block_id`.
+pub(in crate::blockkit) fn apply_file_input_selection(
+    kit: &Entity<BlockKitState>,
+    key: String,
+    paths: Vec<std::path::PathBuf>,
+    max_files: usize,
+    cx: &mut App,
+) {
+    let names: Vec<String> = paths
+        .into_iter()
+        .take(max_files)
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    kit.update(cx, |state, cx| {
+        if let Some(block_id) = key.split('/').nth(1) {
+            state.clear_block_error(block_id);
+        }
+        state.files.insert(key, names);
+        cx.notify();
+    });
+}
+
 /// Slack `file_input` element (`F-COLLAB-751`): native file chooser storing selected filenames
 /// in `BlockKitState::files` for `views.submit`.
 pub(in crate::blockkit) fn file_input_element(
@@ -130,18 +153,12 @@ pub(in crate::blockkit) fn file_input_element(
                             let kit = kit_pick.clone();
                             let key = key_pick.clone();
                             cx.spawn(async move |cx| {
-                                if let Ok(Ok(Some(paths))) = rx.await {
-                                    let names: Vec<String> = paths
-                                        .into_iter()
-                                        .take(max_files)
-                                        .map(|p| p.to_string_lossy().into_owned())
-                                        .collect();
-                                    if let Some(kit) = kit {
-                                        kit.update(cx, |state, cx| {
-                                            state.files.insert(key, names);
-                                            cx.notify();
-                                        });
-                                    }
+                                if let Ok(Ok(Some(paths))) = rx.await
+                                    && let Some(kit) = kit
+                                {
+                                    cx.update(|cx| {
+                                        apply_file_input_selection(&kit, key, paths, max_files, cx);
+                                    });
                                 }
                             })
                             .detach();
@@ -158,6 +175,9 @@ pub(in crate::blockkit) fn file_input_element(
                                 if let Some(kit) = &kit_clear {
                                     kit.update(cx, |state, cx| {
                                         state.files.remove(&key_clear);
+                                        if let Some(block_id) = key_clear.split('/').nth(1) {
+                                            state.clear_block_error(block_id);
+                                        }
                                         cx.notify();
                                     });
                                 }

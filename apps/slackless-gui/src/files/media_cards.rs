@@ -798,7 +798,7 @@ impl RenderOnce for VideoFrame {
             .filter(|s| s.width > 0 && s.height > 0)
             .map(|s| (s.width, s.height));
         let file_dims = video_dimensions(&file);
-        let poster_dims = if snap_dims.is_some() || file_dims.is_some() {
+        let poster_dims = if snap_dims.is_some() {
             None
         } else {
             self.poster_source
@@ -1112,6 +1112,7 @@ impl RenderOnce for VideoFrame {
         } else {
             let mut frame = div()
                 .id(SharedString::from(format!("video-open-{}", file.id)))
+                .debug_selector(|| format!("video-open-{}", file.id))
                 .group(group.clone())
                 .relative()
                 .w(px(w))
@@ -1322,5 +1323,82 @@ mod tests {
                 "loaded_image_dims must peek without starting a fetch or inserting a cache entry"
             );
         });
+    }
+
+    #[gpui_kit::gpui::test]
+    fn rotated_video_frame_uses_poster_orientation_when_file_dims_disagree(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use ::gpui::{Context, Render};
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let mut png_bytes = Vec::new();
+        let portrait_img = image::RgbaImage::new(108, 192);
+        portrait_img
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
+            .expect("encode portrait poster png");
+        let poster = std::sync::Arc::new(::gpui::Image::from_bytes(
+            ::gpui::ImageFormat::Png,
+            png_bytes,
+        ));
+
+        // Raw Slack video metadata reports landscape 1920x1080 for a 90°-rotated portrait video,
+        // while the decoded poster image is portrait 108x192.
+        let file = File {
+            id: FileId::from("F_ROTATED"),
+            name: Some("portrait.mp4".into()),
+            mimetype: Some("video/mp4".into()),
+            filetype: Some("mp4".into()),
+            original_w: Some(1920),
+            original_h: Some(1080),
+            ..Default::default()
+        };
+
+        struct VideoHost {
+            file: File,
+            poster: std::sync::Arc<::gpui::Image>,
+        }
+        impl Render for VideoHost {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                div().size_full().p_2().child(VideoFrame {
+                    file: self.file.clone(),
+                    ix: 0,
+                    channel: None,
+                    message_ts: None,
+                    message_user: None,
+                    message_taken_at: None,
+                    poster_source: Some(ImageSource::Image(self.poster.clone())),
+                    video_url: None,
+                    ext: "mp4".into(),
+                    meta_duration_ms: None,
+                    on_open: None,
+                })
+            }
+        }
+
+        let (_view, vcx) = cx.add_window_view(move |_, _| VideoHost { file, poster });
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let bounds = vcx
+            .debug_bounds("video-open-F_ROTATED")
+            .expect("rotated video frame must render");
+        assert!(
+            bounds.size.height > bounds.size.width,
+            "rotated video must adopt portrait poster orientation instead of landscape metadata, got {:?}",
+            bounds.size
+        );
     }
 }

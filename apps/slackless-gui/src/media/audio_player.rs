@@ -33,6 +33,10 @@ const AUDIO_STARTUP_GRACE_TICKS: u32 = 4;
 
 /// Brief settle window after a seek/mute/rate control while paused so the updated control paints.
 const AUDIO_CONTROL_SETTLE_WINDOW: Duration = Duration::from_millis(200);
+/// Interval and count for short settle ticks after seeking paused audio so `AVPlayer`'s
+/// asynchronous seek completion repaints the scrubber and timestamp before returning to 0% CPU.
+const AUDIO_SETTLE_TICK_INTERVAL: Duration = Duration::from_millis(50);
+const AUDIO_SETTLE_TICKS: u32 = 5;
 
 /// Snapshot of an audio file's inline playback state.
 #[derive(Clone, Debug)]
@@ -192,6 +196,20 @@ pub(super) fn audio_active(cx: &App) -> bool {
         .is_some_and(ActiveAudio::is_actively_rendering)
 }
 
+/// Stop any active inline audio playback silently (used when inline or viewer video starts so
+/// audio and video never overlap). Returns `true` if an audio clip was stopped.
+pub(super) fn stop_audio_for_video(cx: &mut App) -> bool {
+    if !cx.has_global::<MediaPlayer>() {
+        return false;
+    }
+    let mgr = cx.global_mut::<MediaPlayer>();
+    let had = mgr.audio.is_some();
+    if had {
+        mgr.stop_all();
+    }
+    had
+}
+
 /// Pause or resume the currently active audio clip without restarting (`F-CORE-126`).
 pub fn toggle_pause_audio(file_id: &str, window: &mut Window, cx: &mut App) {
     let kick = {
@@ -213,24 +231,42 @@ pub fn toggle_pause_audio(file_id: &str, window: &mut Window, cx: &mut App) {
             None
         }
     };
-    if kick.is_some() {
-        refresh_media_views(window, cx);
+    if let Some((generation, tick_gen)) = kick {
+        let stopped_video = super::video_player::stop_inline_video_for_audio(cx);
+        if stopped_video {
+            window.refresh();
+        } else {
+            refresh_media_views(window, cx);
+        }
+        spawn_audio_progress_loop(generation, tick_gen, window, cx);
     } else {
         window.refresh();
-    }
-    if let Some((generation, tick_gen)) = kick {
-        spawn_audio_progress_loop(generation, tick_gen, window, cx);
     }
 }
 
 /// Seek the currently active audio clip matching `file_id` to `secs`.
 pub fn seek_audio(file_id: &str, secs: f64, window: &mut Window, cx: &mut App) {
-    if cx
-        .default_global::<MediaPlayer>()
-        .seek_for(file_id, secs)
-        .is_some()
-    {
-        refresh_media_views(window, cx);
+    let settle = {
+        let mgr = cx.default_global::<MediaPlayer>();
+        if mgr.seek_for(file_id, secs).is_none() {
+            return;
+        }
+        mgr.audio
+            .as_mut()
+            .filter(|a| a.file_id == file_id)
+            .and_then(|active| {
+                let playing = active.player.as_ref().is_some_and(|p| p.state().playing);
+                if playing {
+                    None
+                } else {
+                    active.tick_gen = active.tick_gen.wrapping_add(1);
+                    Some((active.generation, active.tick_gen))
+                }
+            })
+    };
+    refresh_media_views(window, cx);
+    if let Some((generation, tick_gen)) = settle {
+        spawn_audio_settle_loop(generation, tick_gen, window, cx);
     }
 }
 
@@ -254,8 +290,58 @@ pub fn toggle_audio_mute(file_id: &str, window: &mut Window, cx: &mut App) {
 
 /// Stop any active audio playback immediately.
 pub fn stop_audio(window: &mut Window, cx: &mut App) {
-    cx.default_global::<MediaPlayer>().stop_all();
-    window.refresh();
+    if stop_audio_for_video(cx) {
+        window.refresh();
+    }
+}
+
+fn spawn_audio_settle_loop(generation: u64, tick_gen: u64, window: &mut Window, cx: &mut App) {
+    window
+        .spawn(cx, async move |cx| {
+            for _ in 0..AUDIO_SETTLE_TICKS {
+                cx.background_executor()
+                    .timer(AUDIO_SETTLE_TICK_INTERVAL)
+                    .await;
+                let keep_going = cx
+                    .update(|window, cx| {
+                        let mgr = cx.default_global::<MediaPlayer>();
+                        let Some(active) = mgr.audio.as_ref() else {
+                            return false;
+                        };
+                        if active.generation != generation || active.tick_gen != tick_gen {
+                            return false;
+                        }
+                        let Some(player) = active.player.as_ref() else {
+                            return false;
+                        };
+                        let st = player.state();
+                        if st.failed || st.ended {
+                            mgr.audio = None;
+                            window.refresh();
+                            return false;
+                        }
+                        refresh_media_views(window, cx);
+                        !st.playing
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+            let _ = cx.update(|window, cx| {
+                let is_same = cx
+                    .try_global::<MediaPlayer>()
+                    .and_then(|mgr| mgr.audio.as_ref())
+                    .is_some_and(|a| a.generation == generation && a.tick_gen == tick_gen);
+                if is_same {
+                    if let Some(active) = cx.default_global::<MediaPlayer>().audio.as_mut() {
+                        active.settle_until = None;
+                    }
+                    refresh_media_views(window, cx);
+                }
+            });
+        })
+        .detach();
 }
 
 fn spawn_audio_progress_loop(generation: u64, tick_gen: u64, window: &mut Window, cx: &mut App) {
@@ -445,6 +531,34 @@ pub(crate) async fn fetch_cached_media(
         .await)
 }
 
+/// Transition into loading a new inline audio clip, stopping any active inline video first so
+/// audio and video playback never overlap.
+fn begin_audio_loading(
+    file_id: &str,
+    duration_ms: Option<u64>,
+    window: &mut Window,
+    cx: &mut App,
+) -> u64 {
+    let stopped_video = super::video_player::stop_inline_video_for_audio(cx);
+    let mgr = cx.default_global::<MediaPlayer>();
+    let generation = mgr.next_gen();
+    mgr.audio = Some(ActiveAudio {
+        generation,
+        tick_gen: 0,
+        file_id: file_id.to_owned(),
+        player: None,
+        fallback_duration_ms: duration_ms,
+        loading: true,
+        settle_until: None,
+    });
+    if stopped_video {
+        window.refresh();
+    } else {
+        refresh_media_views(window, cx);
+    }
+    generation
+}
+
 /// Toggle inline playback of a Slack-hosted audio clip or file. Downloads authenticated bytes
 /// into `$TMPDIR/slackless-media/` once and plays natively in-app via [`NativeVideoPlayer`].
 pub fn toggle_audio(
@@ -477,18 +591,7 @@ pub fn toggle_audio(
         );
         return;
     };
-    let mgr = cx.default_global::<MediaPlayer>();
-    let generation = mgr.next_gen();
-    mgr.audio = Some(ActiveAudio {
-        generation,
-        tick_gen: 0,
-        file_id: file_id.clone(),
-        player: None,
-        fallback_duration_ms: duration_ms,
-        loading: true,
-        settle_until: None,
-    });
-    refresh_media_views(window, cx);
+    let generation = begin_audio_loading(&file_id, duration_ms, window, cx);
 
     let cache_id = file_id.clone();
     let fetch_url = url.clone();
@@ -796,5 +899,201 @@ mod tests {
             settle_until: Some(Instant::now() + AUDIO_CONTROL_SETTLE_WINDOW),
         };
         assert!(settling.is_actively_rendering());
+    }
+
+    #[gpui::test]
+    fn audio_and_video_are_mutually_exclusive(cx: &mut gpui::TestAppContext) {
+        use super::super::video_player::{
+            InlineVideoMeta, inline_video_snapshot, play_inline_video_with_meta,
+            seed_inline_video_for_test, take_inline_handoff_for_viewer,
+        };
+
+        let (_, vcx) = cx.add_window_view(|_, _| gpui::Empty);
+        vcx.update(|window, cx| {
+            // 1. Starting audio stops any active inline video.
+            seed_inline_video_for_test(
+                InlineVideoMeta {
+                    file_id: "F_VID_MUTEX".into(),
+                    url: "https://files.slack.com/hls/clip/master.m3u8".into(),
+                    ext: "mp4".into(),
+                    ..Default::default()
+                },
+                true,
+                true,
+                cx,
+            );
+            assert!(inline_video_snapshot("F_VID_MUTEX", cx).is_some());
+            begin_audio_loading("F_AUD_MUTEX", Some(5_000), window, cx);
+            assert!(
+                inline_video_snapshot("F_VID_MUTEX", cx).is_none(),
+                "starting audio must stop active inline video"
+            );
+            assert!(audio_state("F_AUD_MUTEX", cx).is_some());
+
+            // 2. Starting inline video stops active audio.
+            play_inline_video_with_meta(
+                InlineVideoMeta {
+                    file_id: "F_VID_HLS".into(),
+                    url: "https://files.slack.com/hls/clip/master.m3u8".into(),
+                    ext: "mp4".into(),
+                    ..Default::default()
+                },
+                None,
+                window,
+                cx,
+            );
+            assert!(
+                audio_state("F_AUD_MUTEX", cx).is_none(),
+                "starting inline video must stop active audio"
+            );
+            assert!(inline_video_snapshot("F_VID_HLS", cx).is_some());
+
+            // 3. Viewer handoff stops both active audio and active inline video.
+            begin_audio_loading("F_AUD_MUTEX2", Some(3_000), window, cx);
+            assert!(audio_state("F_AUD_MUTEX2", cx).is_some());
+            let _ = take_inline_handoff_for_viewer("F_VID_VIEWER", window, cx);
+            assert!(
+                audio_state("F_AUD_MUTEX2", cx).is_none(),
+                "taking viewer handoff must stop active audio"
+            );
+            assert!(inline_video_snapshot("F_VID_HLS", cx).is_none());
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn paused_seek_audio_spawns_settle_ticks_and_toggle_audio_stops_inline_video(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        use gpui::{Context, IntoElement, ParentElement as _, Render, Styled as _, canvas, div};
+
+        use super::super::video_player::{
+            InlineVideoMeta, inline_video_begin_paint, inline_video_finish_paint,
+            inline_video_snapshot, seed_inline_video_for_test,
+        };
+
+        let sample_rate = 16_000u32;
+        let num_samples = sample_rate as usize;
+        let data_bytes = (num_samples * 2) as u32;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..num_samples {
+            let t = i as f32 / sample_rate as f32;
+            let sample = ((t * 440.0 * std::f32::consts::TAU).sin() * 4000.0) as i16;
+            wav.extend_from_slice(&sample.to_le_bytes());
+        }
+        let path = std::env::temp_dir().join(format!(
+            "slackless-audio-paused-seek-{}.wav",
+            std::process::id()
+        ));
+        std::fs::write(&path, &wav).expect("write synthetic wav");
+        let player = NativeVideoPlayer::open(&path).expect("open audio wav");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while player.state().duration_secs <= 0.0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        struct MediaRootHost;
+        impl Render for MediaRootHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(
+                    canvas(
+                        |_, window, cx| inline_video_begin_paint(window, cx),
+                        |_, epoch, window, cx| inline_video_finish_paint(epoch, window, cx),
+                    )
+                    .absolute()
+                    .size_0(),
+                )
+            }
+        }
+
+        let (root, vcx) = cx.add_window_view(|_, _| MediaRootHost);
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let notified = Rc::new(Cell::new(0u32));
+        let notified_cb = Rc::clone(&notified);
+        let _watch = vcx
+            .update(|_, cx| cx.observe(&root, move |_, _| notified_cb.set(notified_cb.get() + 1)));
+
+        vcx.update(|window, cx| {
+            let mgr = cx.default_global::<MediaPlayer>();
+            let g = mgr.next_gen();
+            mgr.audio = Some(ActiveAudio {
+                generation: g,
+                tick_gen: 0,
+                file_id: "F_PAUSED_SEEK".into(),
+                player: Some(player),
+                fallback_duration_ms: Some(1_000),
+                loading: false,
+                settle_until: None,
+            });
+            seek_audio("F_PAUSED_SEEK", 0.5, window, cx);
+            let active = cx
+                .global::<MediaPlayer>()
+                .audio
+                .as_ref()
+                .expect("audio remains loaded");
+            assert_eq!(
+                active.tick_gen, 1,
+                "paused seek_audio must bump tick_gen for settle loop"
+            );
+            assert!(active.settle_until.is_some());
+        });
+        for _ in 0..AUDIO_SETTLE_TICKS {
+            vcx.executor().advance_clock(Duration::from_millis(60));
+            vcx.run_until_parked();
+        }
+        assert!(
+            notified.get() >= 2,
+            "paused seek_audio settle loop must repaint root after async seek; got {} repaints",
+            notified.get()
+        );
+
+        // Resuming paused audio via toggle_audio stops any active inline video.
+        vcx.update(|window, cx| {
+            seed_inline_video_for_test(
+                InlineVideoMeta {
+                    file_id: "F_VID_CONFLICT".into(),
+                    url: "https://files.slack.com/pri/conflict.mp4".into(),
+                    ext: "mp4".into(),
+                    ..Default::default()
+                },
+                true,
+                true,
+                cx,
+            );
+            assert!(inline_video_snapshot("F_VID_CONFLICT", cx).is_some());
+            toggle_audio(
+                "F_PAUSED_SEEK".into(),
+                String::new(),
+                "wav".into(),
+                Some(1_000),
+                window,
+                cx,
+            );
+            assert!(
+                inline_video_snapshot("F_VID_CONFLICT", cx).is_none(),
+                "resuming paused audio via toggle_audio must stop active inline video"
+            );
+            stop_audio(window, cx);
+        });
+        let _ = std::fs::remove_file(&path);
     }
 }

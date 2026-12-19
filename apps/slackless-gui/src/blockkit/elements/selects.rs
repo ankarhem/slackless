@@ -267,8 +267,12 @@ pub(in crate::blockkit) fn select(
                                     if !set.insert(value.clone()) {
                                         set.remove(&value);
                                     }
+                                    let next = set.clone();
+                                    if let Some(block_id) = key.split('/').nth(1) {
+                                        state.clear_block_error(block_id);
+                                    }
                                     cx.notify();
-                                    set.clone()
+                                    next
                                 })
                             } else {
                                 let mut set = initial.clone();
@@ -514,8 +518,12 @@ pub(in crate::blockkit) fn checkboxes(
                         } else {
                             set.remove(&value);
                         }
+                        let next = set.clone();
+                        if let Some(block_id) = key.split('/').nth(1) {
+                            state.clear_block_error(block_id);
+                        }
                         cx.notify();
-                        set.clone()
+                        next
                     })
                 } else {
                     let mut set = initial.clone();
@@ -669,9 +677,12 @@ pub(in crate::blockkit) fn filtered_conversations(
         .and_then(|f| f["exclude_bot_users"].as_bool())
         .unwrap_or(false);
 
+    let mut seen: HashSet<&ChannelId> = HashSet::new();
     fixtures
         .channels
         .iter()
+        .chain(fixtures.dms.iter())
+        .filter(|ch| seen.insert(&ch.id))
         .filter(|ch| {
             if public_only && (!ch.is_channel || ch.is_private || ch.is_im || ch.is_mpim) {
                 return false;

@@ -266,7 +266,6 @@ fn render_body(message: &Message, model: &BodyModel, kcx: &KitCx, cx: &App) -> D
     {
         return column.child(card);
     }
-    let attachments = blockkit::attachments(message, kcx, cx);
     let body_links = message_links(kcx, message);
     // Jumbomoji: when enabled (and not in plain-text emoji mode) and the message is 1..=5 emoji only, render them large (32px).
     let display = display_prefs(cx);
@@ -325,6 +324,7 @@ fn render_body(message: &Message, model: &BodyModel, kcx: &KitCx, cx: &App) -> D
             body_links,
         ));
     }
+    let attachments = blockkit::attachments(message, kcx, cx);
     column.children(attachments)
 }
 
@@ -389,4 +389,118 @@ pub(crate) fn mrkdwn_with_verbatim(
         display_prefs(cx).emoji_text_mode,
     );
     render_mrkdwn(&blocks, &theme)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::gpui;
+    use slackless_core::types::Attachment;
+    use slackless_core::types::rich_text::{
+        RichTextBlock, RichTextContainer, RichTextElement, RichTextSection, TextElement,
+    };
+
+    fn rt_block(text: &str) -> Block {
+        Block::RichText(RichTextBlock {
+            block_id: None,
+            elements: vec![RichTextContainer::Section(RichTextSection {
+                elements: vec![RichTextElement::Text(TextElement {
+                    text: text.to_owned(),
+                    style: None,
+                })],
+            })],
+        })
+    }
+
+    #[gpui::test]
+    fn render_body_assigns_strictly_increasing_document_order_across_body_tables_and_attachments(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let fixtures = Arc::new(crate::fixtures::load());
+        let ts = Ts::from("1700000123.000456");
+        let table_raw = crate::blockkit::serde_json::json!({
+            "type": "table",
+            "rows": [
+                [
+                    {
+                        "type": "rich_text",
+                        "elements": [{
+                            "type": "rich_text_section",
+                            "elements": [{ "type": "text", "text": "Cell A" }]
+                        }]
+                    },
+                    {
+                        "type": "rich_text",
+                        "elements": [{
+                            "type": "rich_text_section",
+                            "elements": [{ "type": "text", "text": "Cell B" }]
+                        }]
+                    }
+                ]
+            ]
+        });
+
+        let message = Message {
+            ts: ts.clone(),
+            blocks: vec![
+                rt_block("Body intro"),
+                Block::Unknown {
+                    r#type: "table".to_owned(),
+                    raw: table_raw,
+                },
+                rt_block("Body outro"),
+            ],
+            attachments: vec![
+                Attachment {
+                    color: Some("good".into()),
+                    pretext: Some("Att pretext".into()),
+                    blocks: vec![rt_block("Att block 1"), rt_block("Att block 2")],
+                    ..Default::default()
+                },
+                Attachment {
+                    color: Some("warning".into()),
+                    text: Some("Att 2 text".into()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let recorded = cx.update(|cx| {
+            let kcx = KitCx::new(&fixtures, None, &ts);
+            let (_, orders) =
+                super::super::inline::record_paragraph_orders(|| message_body(&message, &kcx, cx));
+            orders
+        });
+
+        let texts: Vec<&str> = recorded.iter().map(|(t, _)| t.as_ref()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "Body intro",
+                "Cell A",
+                "Cell B",
+                "Body outro",
+                "Att pretext",
+                "Att block 1",
+                "Att block 2",
+                "Att 2 text",
+            ]
+        );
+        for pair in recorded.windows(2) {
+            assert!(
+                pair[0].1 < pair[1].1,
+                "document_order must strictly increase: {:?} ({}) vs {:?} ({})",
+                pair[0].0,
+                pair[0].1,
+                pair[1].0,
+                pair[1].1,
+            );
+        }
+    }
 }

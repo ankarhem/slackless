@@ -16,7 +16,7 @@ use gpui_kit::gpui::{
     App, AppContext as _, Bounds, Context, DisplayId, Entity, EventEmitter, FocusHandle, Focusable,
     Global, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Point, Render,
     ScrollHandle, SharedString, Styled as _, Subscription, WeakEntity, Window, WindowBounds,
-    WindowOptions, div, point, px, size,
+    WindowOptions, canvas, div, point, px, size,
 };
 use gpui_kit::open_window;
 use slackless_core::types::{ChannelId, Message, TeamId, Ts};
@@ -317,7 +317,7 @@ pub struct PopoutWindow {
     huddle_draw_last_cursor_ms: u64,
     huddle_stage_bounds: Arc<Mutex<Bounds<Pixels>>>,
     huddle_focused_screen: Option<usize>,
-    huddle_topic_editing: Option<Entity<TextareaState>>,
+    huddle_topic_editing: Option<(Entity<TextareaState>, Subscription)>,
     huddle_drawer: Option<HuddleDrawer>,
     /// Live widths of the huddle drawer's resizable panel group, read when sizing tiles.
     huddle_drawer_resizable: Entity<ResizableState>,
@@ -338,7 +338,9 @@ pub struct PopoutWindow {
     /// Most recently picked GIF, preserved across canceled secret/`@channel` dialogs.
     last_staged_gif: Option<slackless_core::api::GifItem>,
     picker: Option<(PopoutPickerTarget, Point<Pixels>)>,
-    editing: Option<(ChannelId, Ts, Entity<TextareaState>)>,
+    editing: Option<(ChannelId, Ts, Entity<TextareaState>, Subscription)>,
+    show_deleted_messages: bool,
+    toggled_deleted: HashSet<Ts>,
     scroll: ScrollHandle,
     focus: FocusHandle,
     image_viewer: Option<Entity<ImageViewer>>,
@@ -386,8 +388,13 @@ impl PopoutWindow {
                 _ => String::new(),
             };
             let composer = Composer::new(placeholder.into(), fixtures.clone(), window, cx);
+            let enter_sends = crate::preferences::enter_sends_pref(cx);
+            composer.update(cx, |c, cx| c.set_enter_sends(enter_sends, cx));
             if is_huddle {
                 composer.update(cx, |c, cx| c.set_scheduling(false, cx));
+            } else if let PopoutKind::Thread { channel, .. } = &kind {
+                let target = composer::AlsoSendTarget::for_channel(&fixtures, channel);
+                composer.update(cx, |c, cx| c.set_also_send(target, cx));
             }
             let emoji_picker = EmojiPicker::new(fixtures.clone(), window, cx);
             subscriptions.push(cx.subscribe_in(
@@ -609,6 +616,30 @@ impl PopoutWindow {
             }
             PopoutKind::Canvas { .. } => {}
         }
+        let show_deleted_messages = crate::preferences::display_prefs(cx).show_deleted_messages;
+        if has_composer {
+            subscriptions.push(cx.observe_global::<crate::preferences::DisplayPrefs>(
+                |this, cx| {
+                    let show_deleted = crate::preferences::display_prefs(cx).show_deleted_messages;
+                    if this.show_deleted_messages != show_deleted {
+                        this.show_deleted_messages = show_deleted;
+                        this.toggled_deleted.clear();
+                        this.reload_from_store(cx);
+                        cx.notify();
+                    }
+                },
+            ));
+        }
+        if interactive {
+            subscriptions.push(cx.observe_global::<crate::preferences::EnterSendsPref>(
+                |this, cx| {
+                    let enter_sends = crate::preferences::enter_sends_pref(cx);
+                    if let Some(composer) = &this.composer {
+                        composer.update(cx, |c, cx| c.set_enter_sends(enter_sends, cx));
+                    }
+                },
+            ));
+        }
         // Reload when the core stores a change to what this window shows, in its workspace.
         if let Some(team) = team.clone().filter(|_| store.is_some() && interactive) {
             let hub = store_changes(cx);
@@ -679,6 +710,8 @@ impl PopoutWindow {
             last_staged_gif: None,
             picker: None,
             editing: None,
+            show_deleted_messages,
+            toggled_deleted: HashSet::new(),
             scroll,
             focus,
             image_viewer: None,
@@ -742,8 +775,24 @@ impl Render for PopoutWindow {
                         }
                     }),
                 );
-            return self
-                .render_overlays(root, px(38.), window, cx)
+            let overlayed = self.render_overlays(root, px(38.), window, cx);
+            return div()
+                .relative()
+                .size_full()
+                .when_some(crate::media::default_image_cache(cx), |el, cache| {
+                    el.image_cache(cache)
+                })
+                .child(
+                    canvas(
+                        |_, window, cx| crate::media::inline_video_begin_paint(window, cx),
+                        |_, epoch, window, cx| {
+                            crate::media::inline_video_finish_paint(epoch, window, cx)
+                        },
+                    )
+                    .absolute()
+                    .size_0(),
+                )
+                .child(overlayed)
                 .into_any_element();
         }
         let theme = cx.theme();
@@ -807,17 +856,9 @@ impl Render for PopoutWindow {
                             crate::image_viewer::ViewerKeyOutcome::Ignored => {}
                         }
                     } else if event.keystroke.key == "escape" {
-                        let mut dismissed = false;
-                        if this.picker.take().is_some() {
-                            if let Some(emoji_picker) = &this.emoji_picker {
-                                emoji_picker
-                                    .update(cx, |picker, cx| picker.release_gifs(window, cx));
-                            }
-                            dismissed = true;
+                        if this.close_picker(window, cx) {
+                            cx.stop_propagation();
                         } else if this.editing.take().is_some() {
-                            dismissed = true;
-                        }
-                        if dismissed {
                             this.focus.focus(window, cx);
                             cx.stop_propagation();
                             cx.notify();
@@ -825,12 +866,33 @@ impl Render for PopoutWindow {
                     }
                 }),
             )
+            .child(
+                canvas(
+                    |_, window, cx| crate::media::inline_video_begin_paint(window, cx),
+                    |_, epoch, window, cx| {
+                        crate::media::inline_video_finish_paint(epoch, window, cx)
+                    },
+                )
+                .absolute()
+                .size_0(),
+            )
             .child(header)
             .child(body)
             .when_some(self.composer.clone(), |root, composer| {
-                root.child(div().flex_none().p_2().child(composer))
+                root.child(
+                    div()
+                        .flex_none()
+                        .p_2()
+                        .child(crate::composer::cached_composer(composer, window, cx)),
+                )
             });
-        self.render_overlays(root, px(40.), window, cx)
+        let overlayed = self.render_overlays(root, px(40.), window, cx);
+        div()
+            .size_full()
+            .when_some(crate::media::default_image_cache(cx), |el, cache| {
+                el.image_cache(cache)
+            })
+            .child(overlayed)
             .into_any_element()
     }
 }

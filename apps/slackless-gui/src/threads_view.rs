@@ -653,6 +653,77 @@ impl ThreadsView {
         }
     }
 
+    /// Refresh a thread card (collapsed or expanded) from the local SQLite store after a
+    /// `StoreChanged` event (live replies, edits, reactions, or deletions).
+    pub fn update_card_from_store(
+        &mut self,
+        channel: &ChannelId,
+        thread_ts: &Ts,
+        root: Option<Message>,
+        replies: Vec<Message>,
+        cx: &mut Context<Self>,
+    ) {
+        let is_expanded = self
+            .expanded
+            .contains(&(channel.clone(), thread_ts.clone()));
+        let Some((ix, card)) = self
+            .cards
+            .iter_mut()
+            .enumerate()
+            .find(|(_, c)| &c.channel == channel && &c.thread_ts == thread_ts)
+        else {
+            return;
+        };
+        if root.is_none() && replies.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        let prev_visible_replies = card.replies.len() as u32;
+        if let Some(mut next_root) = root {
+            if next_root.last_read.is_none() {
+                next_root.last_read = card.root.last_read.clone();
+            }
+            let root_rc = next_root.reply_count;
+            if is_expanded {
+                card.reply_total = root_rc
+                    .map(|rc| rc.max(replies.len() as u32))
+                    .unwrap_or(replies.len() as u32);
+            } else if replies.is_empty() {
+                if root_rc == Some(0)
+                    || (root_rc.is_none() && card.reply_total <= prev_visible_replies)
+                {
+                    card.reply_total = 0;
+                } else if let Some(rc) = root_rc {
+                    card.reply_total = card.reply_total.max(rc);
+                }
+            } else {
+                card.reply_total = card
+                    .reply_total
+                    .max(replies.len() as u32)
+                    .max(root_rc.unwrap_or(0));
+            }
+            card.root = next_root;
+            changed = true;
+        } else if is_expanded {
+            card.reply_total = replies.len() as u32;
+        } else {
+            card.reply_total = card.reply_total.max(replies.len() as u32);
+        }
+
+        if is_expanded || !replies.is_empty() || card.reply_total == 0 {
+            card.replies = replies;
+            changed = true;
+        }
+
+        if changed {
+            let summary = SharedString::from(participant_summary(&self.fixtures, card));
+            if let Some(slot) = self.participant_summaries.get_mut(ix) {
+                *slot = summary;
+            }
+            cx.notify();
+        }
+    }
+
     /// Live refresh: keep the cards, draw them from `fixtures`.
     pub fn set_fixtures(&mut self, fixtures: Arc<Fixtures>, cx: &mut Context<Self>) {
         self.fixtures = fixtures.clone();
@@ -789,7 +860,18 @@ impl ThreadsView {
         }
     }
 
+    /// All message-thread root timestamps currently shown for `channel` (both collapsed and
+    /// expanded), for live store refreshes.
+    pub fn cards_in(&self, channel: &ChannelId) -> Vec<Ts> {
+        self.cards
+            .iter()
+            .filter(|card| &card.channel == channel && card.list_item.is_none())
+            .map(|card| card.thread_ts.clone())
+            .collect()
+    }
+
     /// Expanded `(channel, thread_ts)` pairs matching `channel`, for live store refreshes.
+    #[cfg(test)]
     pub fn expanded_in(&self, channel: &ChannelId) -> Vec<Ts> {
         self.expanded
             .iter()
@@ -1880,6 +1962,90 @@ mod tests {
                 v.clear_for_workspace(fixtures.clone(), cx);
                 assert!(v.drafts.is_empty());
                 assert_eq!(v.composer.read(cx).text(), "");
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn update_card_from_store_refreshes_collapsed_cards_without_clobbering_reply_total(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let fixtures = Arc::new(crate::fixtures::load());
+        let view_cell = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let cell = view_cell.clone();
+        let (_root, cx) = cx.add_window_view(|window, cx| {
+            let view = ThreadsView::new(fixtures.clone(), window, cx);
+            *cell.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let view = view_cell.borrow_mut().take().expect("mounted ThreadsView");
+
+        let eng = ChannelId::from("C0ENG");
+        let root_ts = Ts::from("1760000300.000100");
+        let r1 = Message {
+            channel: Some(eng.clone()),
+            ts: Ts::from("1760000301.000100"),
+            thread_ts: Some(root_ts.clone()),
+            user: Some(fixtures.self_user.clone()),
+            text: "first".into(),
+            ..Default::default()
+        };
+        let remote = SlackThreads {
+            threads: vec![ThreadSubscription {
+                root: Message {
+                    channel: Some(eng.clone()),
+                    ts: root_ts.clone(),
+                    text: "original root".into(),
+                    reply_count: Some(5),
+                    ..Default::default()
+                },
+                latest_replies: vec![r1.clone()],
+                unread_replies: vec![],
+            }],
+            has_more: false,
+            total_unread_replies: 0,
+        };
+
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.set_remote(remote, cx);
+                assert_eq!(v.cards_in(&eng), vec![root_ts.clone()]);
+                assert_eq!(v.cards[0].reply_total, 5);
+
+                // Collapsed card receives a live update with only 2 replies in SQLite:
+                // updates root + replies, preserves reply_total >= 5 (never clobbers to 2).
+                let mut edited_root = v.cards[0].root.clone();
+                edited_root.text = "edited root".into();
+                edited_root.reply_count = None;
+                let r2 = Message {
+                    channel: Some(eng.clone()),
+                    ts: Ts::from("1760000302.000100"),
+                    thread_ts: Some(root_ts.clone()),
+                    text: "new live reply".into(),
+                    ..Default::default()
+                };
+                v.update_card_from_store(
+                    &eng,
+                    &root_ts,
+                    Some(edited_root),
+                    vec![r1.clone(), r2],
+                    cx,
+                );
+                assert_eq!(v.cards[0].root.text, "edited root");
+                assert_eq!(v.cards[0].replies.len(), 2);
+                assert_eq!(v.cards[0].reply_total, 5);
+
+                // Sole-reply deletion clears replies when root reports 0 replies.
+                let mut empty_root = v.cards[0].root.clone();
+                empty_root.reply_count = Some(0);
+                v.update_card_from_store(&eng, &root_ts, Some(empty_root), vec![], cx);
+                assert!(v.cards[0].replies.is_empty());
+                assert_eq!(v.cards[0].reply_total, 0);
             });
         });
     }

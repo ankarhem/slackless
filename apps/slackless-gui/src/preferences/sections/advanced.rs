@@ -783,7 +783,7 @@ impl Preferences {
                         this.ai_model_input
                             .update(cx, |st, cx| st.set_value(next_model, window, cx));
                     }
-                    this.ai_test_status = None;
+                    this.invalidate_ai_connection_test();
                     this.changed(cx);
                 }))
             }),
@@ -999,7 +999,7 @@ impl Preferences {
                     Ok(()) => {
                         prefs.ai_api_key_stored = Some(true);
                         prefs.ai_key_status_note = Some(format!("API key saved in {store_name}."));
-                        prefs.ai_test_status = None;
+                        prefs.invalidate_ai_connection_test();
                     }
                     Err(err) => {
                         prefs.ai_key_status_note = Some(format!("Could not save API key: {err}"));
@@ -1037,7 +1037,7 @@ impl Preferences {
                         prefs.ai_api_key_stored = Some(false);
                         prefs.ai_key_status_note =
                             Some(format!("API key removed from {store_name}."));
-                        prefs.ai_test_status = None;
+                        prefs.invalidate_ai_connection_test();
                     }
                     Err(err) => {
                         prefs.ai_key_status_note = Some(format!("Could not remove API key: {err}"));
@@ -1049,10 +1049,30 @@ impl Preferences {
         .detach();
     }
 
+    pub(in crate::preferences) fn apply_ai_connection_test_result(
+        &mut self,
+        test_gen: u64,
+        outcome: Result<slackless_core::summarize::ConnectionTestResult, String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.ai_test_gen != test_gen {
+            return false;
+        }
+        self.ai_test_running = false;
+        self.ai_test_status = Some(match outcome {
+            Ok(res) => (true, res.detail),
+            Err(err) => (false, err),
+        });
+        cx.notify();
+        true
+    }
+
     fn start_ai_connection_test(&mut self, cx: &mut Context<Self>) {
         if self.ai_test_running {
             return;
         }
+        self.ai_test_gen = self.ai_test_gen.wrapping_add(1);
+        let test_gen = self.ai_test_gen;
         let ai_settings = self.settings.ai_summary.clone();
         self.ai_test_running = true;
         self.ai_test_status = None;
@@ -1074,12 +1094,7 @@ impl Preferences {
                 .await;
 
             let _ = this.update(cx, |prefs, cx| {
-                prefs.ai_test_running = false;
-                prefs.ai_test_status = Some(match outcome {
-                    Ok(res) => (true, res.detail),
-                    Err(err) => (false, err),
-                });
-                cx.notify();
+                prefs.apply_ai_connection_test_result(test_gen, outcome, cx);
             });
         })
         .detach();

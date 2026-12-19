@@ -30,6 +30,7 @@ mod view;
 #[cfg(test)]
 mod tests;
 
+use std::cell::Cell;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -39,8 +40,8 @@ use gpui_kit::component::input::{InputEditsEvent, InputState, TextareaState};
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::gpui::{
     AnyElement, App, AppContext as _, Context, Entity, EventEmitter, Focusable as _, Image,
-    ParentElement as _, Pixels, Point, RenderImage, ScrollHandle, SharedString, Styled as _,
-    Subscription, Task, Window, div, px,
+    IntoElement as _, ParentElement as _, Pixels, Point, RenderImage, ScrollHandle, SharedString,
+    StyleRefinement, Styled as _, Subscription, Task, Window, div, px,
 };
 use slackless_core::api::{GifItem, MessageContent};
 use slackless_core::huddle::{AudioClipRecorder, VideoClipRecorder};
@@ -539,6 +540,52 @@ pub(super) struct SelectedSlashTarget {
     pub is_builtin: bool,
 }
 
+/// Snapshot of every [`Composer`] field that can influence its laid-out height, so mutations from
+/// any submodule (toolbar toggle, attachment staging, text edits, warnings) automatically bust the
+/// clean-height cache before the next frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct LayoutFingerprint {
+    show_toolbar: bool,
+    format_markup: bool,
+    was_focused: bool,
+    edit_mode: bool,
+    has_context_bar: bool,
+    has_also_send: bool,
+    has_pending_gif: bool,
+    attachments_len: usize,
+    attachments_hash: u64,
+    upload_warning_hash: u64,
+    external_notice_hash: u64,
+    text_len: usize,
+    text_hash: u64,
+    box_width_bits: Option<u32>,
+}
+
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// Mount `composer` as a cached view at its last measured clean height when no dynamic overlay or
+/// pending layout change is active, so parent re-renders (such as transcript or thread scrolling)
+/// skip re-rendering and re-laying out the textarea and toolbars completely.
+pub(crate) fn cached_composer(composer: Entity<Composer>, window: &Window, cx: &App) -> AnyElement {
+    let height = composer.read(cx).can_use_cached_height(window);
+    if let Some(height) = height {
+        composer.read(cx).mounted_cached_height.set(Some(height));
+        composer
+            .cached(StyleRefinement::default().w_full().h(height))
+            .into_any_element()
+    } else {
+        composer.read(cx).mounted_cached_height.set(None);
+        composer.into_any_element()
+    }
+}
+
 pub struct Composer {
     /// The textarea the draft is typed in.
     input: Entity<TextareaState>,
@@ -636,6 +683,16 @@ pub struct Composer {
     /// Measured outer width of the composer frame in logical pixels, used to collapse
     /// overflowing toolbar and action-row controls into a `"More options"` menu.
     pub(super) box_width: Option<f32>,
+    /// Last clean laid-out `(viewport_width, rem_size, height)` captured in `prepaint`.
+    pub(super) cached_measure: Cell<Option<(Pixels, Pixels, Pixels)>>,
+    /// True until an uncached `Composer::render` measures a fresh clean height.
+    pub(super) needs_measure: Cell<bool>,
+    /// Layout-affecting state fingerprint captured alongside `cached_measure`.
+    pub(super) cached_fingerprint: Cell<Option<LayoutFingerprint>>,
+    /// Height passed to `Entity::cached` for the current frame (`None` when mounted uncached).
+    pub(super) mounted_cached_height: Cell<Option<Pixels>>,
+    #[cfg(test)]
+    pub(super) render_count: Cell<u32>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -689,6 +746,7 @@ impl Composer {
                     &input,
                     window,
                     |this: &mut Composer, _, event: &InputEditsEvent, window, cx| {
+                        this.invalidate_layout_measure();
                         this.on_edits(event, window, cx);
                     },
                 ),
@@ -747,9 +805,84 @@ impl Composer {
                 clip_starting: false,
                 clip_ticker: None,
                 box_width: None,
+                cached_measure: Cell::new(None),
+                needs_measure: Cell::new(true),
+                cached_fingerprint: Cell::new(None),
+                mounted_cached_height: Cell::new(None),
+                #[cfg(test)]
+                render_count: Cell::new(0),
                 _subscriptions: subscriptions,
             }
         })
+    }
+
+    pub(super) fn invalidate_layout_measure(&self) {
+        self.needs_measure.set(true);
+    }
+
+    pub(super) fn has_dynamic_overlay(&self) -> bool {
+        self.menu.is_some()
+            || self.link_open
+            || self.spell_guesses.is_some()
+            || self.plus_open
+            || self.clip_recorder.is_some()
+            || self.clip_stopping
+            || self.clip_starting
+            || self.clip_review.is_some()
+    }
+
+    pub(super) fn layout_fingerprint(&self) -> LayoutFingerprint {
+        let mut attachments_hash: u64 = 0xcbf29ce484222325;
+        for att in &self.attachments {
+            attachments_hash ^= att.id;
+            attachments_hash = attachments_hash.wrapping_mul(0x100000001b3);
+        }
+        let doc = self.editor.doc();
+        let text = doc.text();
+        LayoutFingerprint {
+            show_toolbar: self.show_toolbar,
+            format_markup: self.format_markup,
+            was_focused: self.was_focused,
+            edit_mode: self.edit_mode,
+            has_context_bar: self.context_bar.is_some(),
+            has_also_send: self.also_send.is_some(),
+            has_pending_gif: self.pending_gif.is_some(),
+            attachments_len: self.attachments.len(),
+            attachments_hash,
+            upload_warning_hash: self
+                .upload_warning
+                .as_deref()
+                .map_or(0, |s| hash_bytes(s.as_bytes()) | 1),
+            external_notice_hash: self
+                .external_file_notice
+                .as_deref()
+                .map_or(0, |s| hash_bytes(s.as_bytes()) | 1),
+            text_len: text.len(),
+            text_hash: hash_bytes(text.as_bytes()),
+            box_width_bits: self.box_width.map(f32::to_bits),
+        }
+    }
+
+    pub(crate) fn can_use_cached_height(&self, window: &Window) -> Option<Pixels> {
+        if self.needs_measure.get()
+            || self.is_stale
+            || self.pending_placeholder.is_some()
+            || !self.stale_gif_urls.is_empty()
+            || self.has_dynamic_overlay()
+        {
+            return None;
+        }
+        let (cached_vw, cached_rem, height) = self.cached_measure.get()?;
+        if height <= px(0.)
+            || cached_vw != window.viewport_size().width
+            || cached_rem != window.rem_size()
+        {
+            return None;
+        }
+        if self.cached_fingerprint.get() != Some(self.layout_fingerprint()) {
+            return None;
+        }
+        Some(height)
     }
 
     /// Show who is typing in the notification bar under the box; `None` clears it.
@@ -776,6 +909,7 @@ impl Composer {
     /// Show `bar` inside the frame above the formatting bar, or remove it.
     pub fn set_context_bar(&mut self, bar: Option<ContextBar>, cx: &mut Context<Self>) {
         self.context_bar = bar;
+        self.invalidate_layout_measure();
         cx.notify();
     }
 
@@ -797,6 +931,7 @@ impl Composer {
     ) {
         if self.external_file_notice != notice {
             self.external_file_notice = notice;
+            self.invalidate_layout_measure();
             cx.notify();
         }
     }
@@ -804,12 +939,14 @@ impl Composer {
     /// Prompt with `placeholder` while empty ("Message #general"); applied on the next frame.
     pub fn set_placeholder(&mut self, placeholder: Placeholder, cx: &mut Context<Self>) {
         self.pending_placeholder = Some(placeholder);
+        self.invalidate_layout_measure();
         cx.notify();
     }
 
     /// Offer or hide the "Schedule for later" chevron (off in the thread reply composer).
     pub fn set_scheduling(&mut self, scheduling: bool, cx: &mut Context<Self>) {
         self.scheduling = scheduling;
+        self.invalidate_layout_measure();
         cx.notify();
     }
 
@@ -818,6 +955,7 @@ impl Composer {
     pub fn set_format_markup(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if self.format_markup != enabled {
             self.format_markup = enabled;
+            self.invalidate_layout_measure();
             self.sync_presentation(cx);
             cx.notify();
         }
@@ -826,6 +964,7 @@ impl Composer {
     /// Show Slack's "Also send to…" checkbox (unticked) under the draft, or hide it.
     pub fn set_also_send(&mut self, target: Option<AlsoSendTarget>, cx: &mut Context<Self>) {
         self.also_send = target.map(|target| (target, false));
+        self.invalidate_layout_measure();
         cx.notify();
     }
 
@@ -841,6 +980,7 @@ impl Composer {
     /// Complete and name people, channels and emoji from `fixtures`.
     pub fn set_fixtures(&mut self, fixtures: Arc<Fixtures>, cx: &mut Context<Self>) {
         self.fixtures = fixtures;
+        self.invalidate_layout_measure();
         cx.notify();
     }
 
@@ -901,6 +1041,7 @@ impl Composer {
         if let Some(old) = self.pending_gif.take() {
             self.stale_gif_urls.push(old.preview_url);
         }
+        self.invalidate_layout_measure();
         self.changed(cx);
     }
 
@@ -913,6 +1054,7 @@ impl Composer {
         self.link_open = false;
         self.dismissed = None;
         self.was_focused = true;
+        self.invalidate_layout_measure();
         self.reset(window, cx);
         self.focus_input(window, cx);
         self.changed(cx);
@@ -930,6 +1072,7 @@ impl Composer {
         self.editor
             .insert_atom(self.editor.selection(), atom, &shown);
         self.was_focused = true;
+        self.invalidate_layout_measure();
         self.focus_input(window, cx);
         self.push(window, cx);
         self.changed(cx);
@@ -951,6 +1094,7 @@ impl Composer {
             self.stale_gif_urls.push(old.preview_url);
         }
         self.was_focused = true;
+        self.invalidate_layout_measure();
         self.focus_input(window, cx);
         cx.notify();
     }
@@ -958,12 +1102,18 @@ impl Composer {
     pub(super) fn remove_gif(&mut self, cx: &mut Context<Self>) {
         if let Some(old) = self.pending_gif.take() {
             self.stale_gif_urls.push(old.preview_url);
+            self.invalidate_layout_measure();
             cx.notify();
         }
     }
 
     pub(crate) fn focus_input(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.input.read(cx).focus_handle(cx).focus(window, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enter_sends_for_test(&self) -> bool {
+        self.enter_sends
     }
 
     #[cfg(test)]
@@ -984,4 +1134,200 @@ impl Composer {
 
 pub(crate) fn format_bytes(bytes: usize) -> String {
     slackless_core::types::time::format_bytes(bytes as u64)
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    use gpui_kit::component::v_flex;
+    use gpui_kit::gpui::{
+        self, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render,
+        Styled as _, TestAppContext, Window, div, px,
+    };
+
+    use super::{Composer, PendingAttachment, cached_composer};
+
+    struct CachedParent {
+        composer: Entity<Composer>,
+        ticks: u32,
+    }
+
+    impl Render for CachedParent {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            v_flex()
+                .size_full()
+                .child(div().flex_1().child(format!("tick {}", self.ticks)))
+                .child(cached_composer(self.composer.clone(), window, cx))
+        }
+    }
+
+    #[gpui::test]
+    fn cached_composer_skips_parent_rerenders_and_remeasures_on_text_or_attachments(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let fixtures = Arc::new(crate::fixtures::load());
+        let parent_slot: Rc<RefCell<Option<Entity<CachedParent>>>> = Rc::new(RefCell::new(None));
+        let composer_slot: Rc<RefCell<Option<Entity<Composer>>>> = Rc::new(RefCell::new(None));
+        let p_slot = parent_slot.clone();
+        let c_slot = composer_slot.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let composer = Composer::new("Message #general".into(), fixtures, window, cx);
+            *c_slot.borrow_mut() = Some(composer.clone());
+            let parent = cx.new(|_| CachedParent { composer, ticks: 0 });
+            *p_slot.borrow_mut() = Some(parent.clone());
+            gpui_kit::base::Root::new(parent, window, cx)
+        });
+        let parent = parent_slot
+            .borrow_mut()
+            .take()
+            .expect("parent view initialized");
+        let composer = composer_slot
+            .borrow_mut()
+            .take()
+            .expect("composer view initialized");
+
+        // Initial layout + deferred box_width measurement + GPUI ViewElementState cache warm.
+        for _ in 0..4 {
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+        }
+
+        let initial_height = cx.update(|window, cx| {
+            composer
+                .read(cx)
+                .can_use_cached_height(window)
+                .expect("composer should report a clean cached height after initial layout")
+        });
+        assert!(initial_height > px(0.));
+
+        // Parent re-renders (e.g. scrolling frames) must NOT re-run `Composer::render`.
+        let renders_before_scroll = composer.read_with(cx, |c, _| c.render_count.get());
+        for tick in 1..=5 {
+            parent.update(cx, |p, cx| {
+                p.ticks = tick;
+                cx.notify();
+            });
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+        }
+        let renders_after_scroll = composer.read_with(cx, |c, _| c.render_count.get());
+        assert_eq!(
+            renders_after_scroll, renders_before_scroll,
+            "clean cached composer must not re-render when only its parent redraws"
+        );
+
+        // Mutating draft text with multiple lines invalidates the height cache synchronously
+        // before the next frame draws, then grows and re-caches at the taller height.
+        let renders_before_draft = composer.read_with(cx, |c, _| c.render_count.get());
+        cx.update(|window, cx| {
+            composer.update(cx, |c, cx| {
+                c.load_draft("line 1\nline 2\nline 3\nline 4\nline 5", cx);
+            });
+            assert!(
+                composer.read(cx).can_use_cached_height(window).is_none(),
+                "loading a new draft must invalidate the cached height"
+            );
+        });
+        for _ in 0..4 {
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+        }
+        assert!(
+            composer.read_with(cx, |c, _| c.render_count.get()) > renders_before_draft,
+            "loading a new draft must re-render the composer"
+        );
+        let multiline_height = cx.update(|window, cx| {
+            composer
+                .read(cx)
+                .can_use_cached_height(window)
+                .expect("multiline draft should settle into a new cached height")
+        });
+        assert!(
+            multiline_height > initial_height,
+            "multiline draft must grow composer height ({multiline_height:?} > {initial_height:?})"
+        );
+
+        // Staging an attachment also busts the fingerprint and grows the measured height again.
+        let renders_before_attachment = composer.read_with(cx, |c, _| c.render_count.get());
+        cx.update(|window, cx| {
+            composer.update(cx, |c, cx| {
+                c.restore_attachments(
+                    vec![PendingAttachment::new(
+                        "report.txt".to_owned(),
+                        b"hello world".to_vec(),
+                        None,
+                    )],
+                    cx,
+                );
+            });
+            assert!(
+                composer.read(cx).can_use_cached_height(window).is_none(),
+                "staging an attachment must invalidate the cached height"
+            );
+        });
+        for _ in 0..4 {
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+        }
+        assert!(
+            composer.read_with(cx, |c, _| c.render_count.get()) > renders_before_attachment,
+            "staging an attachment must re-render the composer"
+        );
+        let attached_height = cx.update(|window, cx| {
+            composer
+                .read(cx)
+                .can_use_cached_height(window)
+                .expect("composer with attachment should re-cache at its taller height")
+        });
+        assert!(
+            attached_height > multiline_height,
+            "staging an attachment must grow composer height ({attached_height:?} > {multiline_height:?})"
+        );
+
+        // Focus transitions (`sync_focus`) change LayoutFingerprint and invalidate the height cache
+        // so Live Preview syntax reveal/collapse remeasures cleanly.
+        let fp_before_focus = composer.read_with(cx, |c, _| c.layout_fingerprint());
+        cx.update(|window, cx| {
+            composer.update(cx, |c, cx| {
+                c.sync_focus(true, cx);
+            });
+            let c = composer.read(cx);
+            assert_ne!(
+                c.layout_fingerprint(),
+                fp_before_focus,
+                "was_focused must be part of LayoutFingerprint"
+            );
+            assert!(
+                c.can_use_cached_height(window).is_none(),
+                "sync_focus must invalidate cached height so Live Preview wrap changes remeasure"
+            );
+        });
+
+        // Opening a dynamic overlay disables caching until dismissed.
+        composer.update(cx, |c, cx| {
+            c.link_open = true;
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            assert!(
+                composer.read(cx).can_use_cached_height(window).is_none(),
+                "active link overlay must disable cached height"
+            );
+        });
+    }
 }

@@ -929,7 +929,12 @@ impl PlatformWindow for ZoomWindow {
         &self,
         callback: Box<dyn FnMut(Point<Pixels>) -> Option<gpui::NativeViewId>>,
     ) {
-        self.inner.on_hit_test_native_view(callback)
+        let zoom = self.zoom.clone();
+        let mut callback = callback;
+        self.inner.on_hit_test_native_view(Box::new(move |point| {
+            let z = zoom.get();
+            callback(point.map(|v| v / z))
+        }))
     }
     fn on_native_view_focused(&self, callback: Box<dyn FnMut(gpui::NativeViewId)>) {
         self.inner.on_native_view_focused(callback)
@@ -1037,158 +1042,174 @@ mod tests {
         assert_eq!(factor_for_level(usize::MAX), 1.0);
     }
 
+    type HitTestNativeViewCb =
+        Box<dyn FnMut(gpui_kit::Point<gpui_kit::Pixels>) -> Option<gpui::NativeViewId>>;
+
+    #[derive(Default)]
+    struct StubCallbacks {
+        active: Option<Box<dyn FnMut(bool)>>,
+        visibility: Option<Box<dyn FnMut(gpui_kit::WindowVisibility)>>,
+        hover: Option<Box<dyn FnMut(bool)>>,
+        close: Option<Box<dyn FnOnce()>>,
+        hit_test_native_view: Option<HitTestNativeViewCb>,
+    }
+
+    struct StubWindow {
+        callbacks: std::rc::Rc<std::cell::RefCell<StubCallbacks>>,
+        fire_active_on_drop: bool,
+    }
+
+    impl Drop for StubWindow {
+        fn drop(&mut self) {
+            if self.fire_active_on_drop
+                && let Some(cb) = self.callbacks.borrow_mut().active.as_mut()
+            {
+                cb(false);
+            }
+        }
+    }
+
+    impl raw_window_handle::HasWindowHandle for StubWindow {
+        fn window_handle(
+            &self,
+        ) -> Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError> {
+            Err(raw_window_handle::HandleError::NotSupported)
+        }
+    }
+
+    impl raw_window_handle::HasDisplayHandle for StubWindow {
+        fn display_handle(
+            &self,
+        ) -> Result<raw_window_handle::DisplayHandle<'_>, raw_window_handle::HandleError> {
+            Err(raw_window_handle::HandleError::NotSupported)
+        }
+    }
+
+    impl gpui_kit::PlatformWindow for StubWindow {
+        fn bounds(&self) -> gpui_kit::Bounds<gpui_kit::Pixels> {
+            gpui_kit::Bounds::default()
+        }
+        fn is_maximized(&self) -> bool {
+            false
+        }
+        fn window_bounds(&self) -> gpui_kit::WindowBounds {
+            gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::default())
+        }
+        fn content_size(&self) -> gpui_kit::Size<gpui_kit::Pixels> {
+            gpui_kit::Size::default()
+        }
+        fn resize(&mut self, _: gpui_kit::Size<gpui_kit::Pixels>) {}
+        fn scale_factor(&self) -> f32 {
+            1.0
+        }
+        fn appearance(&self) -> gpui_kit::WindowAppearance {
+            gpui_kit::WindowAppearance::Light
+        }
+        fn display(&self) -> Option<std::rc::Rc<dyn gpui_kit::PlatformDisplay>> {
+            None
+        }
+        fn mouse_position(&self) -> gpui_kit::Point<gpui_kit::Pixels> {
+            gpui_kit::Point::default()
+        }
+        fn modifiers(&self) -> gpui_kit::Modifiers {
+            gpui_kit::Modifiers::default()
+        }
+        fn capslock(&self) -> gpui_kit::Capslock {
+            gpui_kit::Capslock::default()
+        }
+        fn set_input_handler(&mut self, _: gpui_kit::PlatformInputHandler) {}
+        fn take_input_handler(&mut self) -> Option<gpui_kit::PlatformInputHandler> {
+            None
+        }
+        fn prompt(
+            &self,
+            _: gpui_kit::PromptLevel,
+            _: &str,
+            _: Option<&str>,
+            _: &[gpui_kit::PromptButton],
+        ) -> Option<futures::channel::oneshot::Receiver<usize>> {
+            None
+        }
+        fn activate(&self) {}
+        fn is_active(&self) -> bool {
+            true
+        }
+        fn visibility(&self) -> gpui_kit::WindowVisibility {
+            gpui_kit::WindowVisibility::Visible
+        }
+        fn is_hovered(&self) -> bool {
+            false
+        }
+        fn background_appearance(&self) -> gpui_kit::WindowBackgroundAppearance {
+            gpui_kit::WindowBackgroundAppearance::Opaque
+        }
+        fn set_title(&mut self, _: &str) {}
+        fn set_background_appearance(&self, _: gpui_kit::WindowBackgroundAppearance) {}
+        fn minimize(&self) {}
+        fn zoom(&self) {}
+        fn toggle_fullscreen(&self) {}
+        fn is_fullscreen(&self) -> bool {
+            false
+        }
+        fn on_request_frame(&self, _: Box<dyn FnMut(gpui_kit::RequestFrameOptions)>) {}
+        fn on_input(
+            &self,
+            _: Box<dyn FnMut(gpui_kit::PlatformInput) -> gpui_kit::DispatchEventResult>,
+        ) {
+        }
+        fn on_active_status_change(&self, cb: Box<dyn FnMut(bool)>) {
+            self.callbacks.borrow_mut().active = Some(cb);
+        }
+        fn on_visibility_change(&self, cb: Box<dyn FnMut(gpui_kit::WindowVisibility)>) {
+            self.callbacks.borrow_mut().visibility = Some(cb);
+        }
+        fn on_hover_status_change(&self, cb: Box<dyn FnMut(bool)>) {
+            self.callbacks.borrow_mut().hover = Some(cb);
+        }
+        fn on_resize(&self, _: Box<dyn FnMut(gpui_kit::Size<gpui_kit::Pixels>, f32)>) {}
+        fn on_moved(&self, _: Box<dyn FnMut()>) {}
+        fn on_display_changed(&self, _: Box<dyn FnMut()>) {}
+        fn on_should_close(&self, _: Box<dyn FnMut() -> bool>) {}
+        fn on_hit_test_window_control(
+            &self,
+            _: Box<dyn FnMut() -> Option<gpui_kit::WindowControlArea>>,
+        ) {
+        }
+        fn on_hit_test_native_view(
+            &self,
+            cb: Box<dyn FnMut(gpui_kit::Point<gpui_kit::Pixels>) -> Option<gpui::NativeViewId>>,
+        ) {
+            self.callbacks.borrow_mut().hit_test_native_view = Some(cb);
+        }
+        fn on_close(&self, cb: Box<dyn FnOnce()>) {
+            self.callbacks.borrow_mut().close = Some(cb);
+        }
+        fn on_appearance_changed(&self, _: Box<dyn FnMut()>) {}
+        fn draw(&self, _: &gpui_kit::Scene) {}
+        fn sprite_atlas(&self) -> std::sync::Arc<dyn gpui_kit::PlatformAtlas> {
+            std::sync::Arc::new(gpui::HeadlessAtlas::default())
+        }
+        fn is_subpixel_rendering_supported(&self) -> bool {
+            false
+        }
+        #[cfg(target_os = "windows")]
+        fn get_raw_handle(&self) -> windows::Win32::Foundation::HWND {
+            windows::Win32::Foundation::HWND::default()
+        }
+        fn gpu_specs(&self) -> Option<gpui_kit::GpuSpecs> {
+            None
+        }
+        fn update_ime_position(&self, _: gpui_kit::Bounds<gpui_kit::Pixels>) {}
+    }
+
     #[test]
     fn teardown_suppresses_status_callbacks_during_drop_and_after_on_close() {
         use std::cell::{Cell, RefCell};
         use std::rc::Rc;
-        use std::sync::Arc;
 
-        use futures::channel::oneshot;
-        use gpui_kit::*;
-        use raw_window_handle::{
-            DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle,
-        };
+        use gpui_kit::{PlatformWindow as _, WindowVisibility};
 
         use super::ZoomWindow;
-
-        #[derive(Default)]
-        struct StubCallbacks {
-            active: Option<Box<dyn FnMut(bool)>>,
-            visibility: Option<Box<dyn FnMut(WindowVisibility)>>,
-            hover: Option<Box<dyn FnMut(bool)>>,
-            close: Option<Box<dyn FnOnce()>>,
-        }
-
-        struct StubWindow {
-            callbacks: Rc<RefCell<StubCallbacks>>,
-            fire_active_on_drop: bool,
-        }
-
-        impl Drop for StubWindow {
-            fn drop(&mut self) {
-                if self.fire_active_on_drop
-                    && let Some(cb) = self.callbacks.borrow_mut().active.as_mut()
-                {
-                    cb(false);
-                }
-            }
-        }
-
-        impl HasWindowHandle for StubWindow {
-            fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
-                Err(HandleError::NotSupported)
-            }
-        }
-
-        impl HasDisplayHandle for StubWindow {
-            fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
-                Err(HandleError::NotSupported)
-            }
-        }
-
-        impl PlatformWindow for StubWindow {
-            fn bounds(&self) -> Bounds<Pixels> {
-                Bounds::default()
-            }
-            fn is_maximized(&self) -> bool {
-                false
-            }
-            fn window_bounds(&self) -> WindowBounds {
-                WindowBounds::Windowed(Bounds::default())
-            }
-            fn content_size(&self) -> Size<Pixels> {
-                Size::default()
-            }
-            fn resize(&mut self, _: Size<Pixels>) {}
-            fn scale_factor(&self) -> f32 {
-                1.0
-            }
-            fn appearance(&self) -> WindowAppearance {
-                WindowAppearance::Light
-            }
-            fn display(&self) -> Option<Rc<dyn PlatformDisplay>> {
-                None
-            }
-            fn mouse_position(&self) -> Point<Pixels> {
-                Point::default()
-            }
-            fn modifiers(&self) -> Modifiers {
-                Modifiers::default()
-            }
-            fn capslock(&self) -> Capslock {
-                Capslock::default()
-            }
-            fn set_input_handler(&mut self, _: PlatformInputHandler) {}
-            fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
-                None
-            }
-            fn prompt(
-                &self,
-                _: PromptLevel,
-                _: &str,
-                _: Option<&str>,
-                _: &[PromptButton],
-            ) -> Option<oneshot::Receiver<usize>> {
-                None
-            }
-            fn activate(&self) {}
-            fn is_active(&self) -> bool {
-                true
-            }
-            fn visibility(&self) -> WindowVisibility {
-                WindowVisibility::Visible
-            }
-            fn is_hovered(&self) -> bool {
-                false
-            }
-            fn background_appearance(&self) -> WindowBackgroundAppearance {
-                WindowBackgroundAppearance::Opaque
-            }
-            fn set_title(&mut self, _: &str) {}
-            fn set_background_appearance(&self, _: WindowBackgroundAppearance) {}
-            fn minimize(&self) {}
-            fn zoom(&self) {}
-            fn toggle_fullscreen(&self) {}
-            fn is_fullscreen(&self) -> bool {
-                false
-            }
-            fn on_request_frame(&self, _: Box<dyn FnMut(RequestFrameOptions)>) {}
-            fn on_input(&self, _: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>) {}
-            fn on_active_status_change(&self, cb: Box<dyn FnMut(bool)>) {
-                self.callbacks.borrow_mut().active = Some(cb);
-            }
-            fn on_visibility_change(&self, cb: Box<dyn FnMut(WindowVisibility)>) {
-                self.callbacks.borrow_mut().visibility = Some(cb);
-            }
-            fn on_hover_status_change(&self, cb: Box<dyn FnMut(bool)>) {
-                self.callbacks.borrow_mut().hover = Some(cb);
-            }
-            fn on_resize(&self, _: Box<dyn FnMut(Size<Pixels>, f32)>) {}
-            fn on_moved(&self, _: Box<dyn FnMut()>) {}
-            fn on_display_changed(&self, _: Box<dyn FnMut()>) {}
-            fn on_should_close(&self, _: Box<dyn FnMut() -> bool>) {}
-            fn on_hit_test_window_control(&self, _: Box<dyn FnMut() -> Option<WindowControlArea>>) {
-            }
-            fn on_close(&self, cb: Box<dyn FnOnce()>) {
-                self.callbacks.borrow_mut().close = Some(cb);
-            }
-            fn on_appearance_changed(&self, _: Box<dyn FnMut()>) {}
-            fn draw(&self, _: &Scene) {}
-            fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
-                Arc::new(gpui::HeadlessAtlas::default())
-            }
-            fn is_subpixel_rendering_supported(&self) -> bool {
-                false
-            }
-            #[cfg(target_os = "windows")]
-            fn get_raw_handle(&self) -> windows::Win32::Foundation::HWND {
-                windows::Win32::Foundation::HWND::default()
-            }
-            fn gpu_specs(&self) -> Option<GpuSpecs> {
-                None
-            }
-            fn update_ime_position(&self, _: Bounds<Pixels>) {}
-        }
 
         let make_window = |fire_active_on_drop: bool| {
             let callbacks = Rc::new(RefCell::new(StubCallbacks::default()));
@@ -1266,6 +1287,60 @@ mod tests {
         assert_eq!(active_calls.get(), 0);
         assert_eq!(visibility_calls.get(), 0);
         assert_eq!(hover_calls.get(), 0);
+        drop(zoom_win);
+    }
+
+    #[test]
+    fn on_hit_test_native_view_scales_coordinates_by_zoom() {
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+
+        use gpui_kit::{PlatformWindow as _, point, px};
+
+        use super::ZoomWindow;
+
+        let callbacks = Rc::new(RefCell::new(StubCallbacks::default()));
+        let zoom = Rc::new(Cell::new(1.25_f32));
+        let zoom_win = ZoomWindow {
+            inner: Box::new(StubWindow {
+                callbacks: callbacks.clone(),
+                fire_active_on_drop: false,
+            }),
+            zoom: zoom.clone(),
+            restoring_state: Rc::new(Cell::new(false)),
+            closed: Rc::new(Cell::new(false)),
+        };
+
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let seen_cb = seen.clone();
+        zoom_win.on_hit_test_native_view(Box::new(move |pt| {
+            seen_cb.borrow_mut().push(pt);
+            None
+        }));
+
+        {
+            let mut cbs = callbacks.borrow_mut();
+            let hit_test = cbs
+                .hit_test_native_view
+                .as_mut()
+                .expect("on_hit_test_native_view registered");
+            assert_eq!(hit_test(point(px(250.), px(125.))), None);
+
+            zoom.set(0.8);
+            assert_eq!(hit_test(point(px(80.), px(160.))), None);
+
+            zoom.set(1.0);
+            assert_eq!(hit_test(point(px(42.), px(99.))), None);
+        }
+
+        assert_eq!(
+            *seen.borrow(),
+            vec![
+                point(px(200.), px(100.)),
+                point(px(100.), px(200.)),
+                point(px(42.), px(99.)),
+            ]
+        );
         drop(zoom_win);
     }
 }

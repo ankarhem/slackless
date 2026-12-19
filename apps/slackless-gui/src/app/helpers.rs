@@ -16,10 +16,22 @@ pub(super) struct Permalink {
 
 /// Parse a Slack permalink; `None` for anything else (or a malformed one).
 pub(super) fn parse_permalink(url: &str) -> Option<Permalink> {
-    let (base, query) = url.split_once('?').unwrap_or((url, ""));
-    let mut path = base.strip_prefix("https://")?.split('/');
+    let without_fragment = url.trim().split('#').next().unwrap_or("");
+    let (base, query) = without_fragment
+        .split_once('?')
+        .unwrap_or((without_fragment, ""));
+    let (scheme, rest) = base.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let mut path = rest.split('/');
     let host = path.next()?;
-    if !host.ends_with(".slack.com") {
+    if host.starts_with('.')
+        || host.contains('@')
+        || host.contains(':')
+        || host.eq_ignore_ascii_case("slack.com")
+        || !slackless_core::types::net::is_trusted_slack_host(host)
+    {
         return None;
     }
     if path.next()? != "archives" {
@@ -36,6 +48,10 @@ pub(super) fn parse_permalink(url: &str) -> Option<Permalink> {
         thread_ts: None,
     };
     for (key, value) in query.split('&').filter_map(|pair| pair.split_once('=')) {
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
         match key {
             "thread_ts" => permalink.thread_ts = Some(Ts::new(value)),
             // A thread link's channel rides the `cid` query parameter (DMs).
@@ -391,5 +407,54 @@ mod notification_tag_tests {
             None,
             "current minute is <= now + 30 and must be rejected"
         );
+    }
+
+    #[test]
+    fn parse_permalink_strips_fragments_ignores_empty_cid_and_rejects_malformed_hosts() {
+        use super::parse_permalink;
+
+        // Fragment after path segment and after query string must be stripped.
+        let frag_path =
+            parse_permalink("https://acme.slack.com/archives/C0ENG/p1760000000123456#section")
+                .expect("permalink with path fragment");
+        assert_eq!(frag_path.channel, ChannelId::from("C0ENG"));
+        assert_eq!(frag_path.ts, Ts::from("1760000000.123456"));
+        assert_eq!(frag_path.thread_ts, None);
+
+        let frag_query = parse_permalink(
+            "https://acme.slack.com/archives/C0ENG/p1760000000123456?thread_ts=1760000000.000100&cid=D0DM#reply",
+        )
+        .expect("permalink with query fragment");
+        assert_eq!(frag_query.channel, ChannelId::from("D0DM"));
+        assert_eq!(frag_query.ts, Ts::from("1760000000.123456"));
+        assert_eq!(frag_query.thread_ts, Some(Ts::from("1760000000.000100")));
+
+        // Empty `cid=` and `thread_ts=` must NOT clobber path channel or emit empty Ts.
+        let empty_params = parse_permalink(
+            "https://acme.slack.com/archives/C0ENG/p1760000000123456?cid=&thread_ts=",
+        )
+        .expect("permalink with empty cid and thread_ts");
+        assert_eq!(empty_params.channel, ChannelId::from("C0ENG"));
+        assert_eq!(empty_params.thread_ts, None);
+
+        // Uppercase host/scheme accepted.
+        let upper = parse_permalink("HTTPS://ACME.SLACK.COM/archives/C0ENG/p1760000000123456")
+            .expect("uppercase permalink host");
+        assert_eq!(upper.channel, ChannelId::from("C0ENG"));
+
+        // Malformed / untrusted / channel-only URLs rejected.
+        for bad in [
+            "https://.slack.com/archives/C0ENG/p1760000000123456",
+            "https://..slack.com/archives/C0ENG/p1760000000123456",
+            "https://user@acme.slack.com/archives/C0ENG/p1760000000123456",
+            "https://slack.com/archives/C0ENG/p1760000000123456",
+            "https://evilslack.com/archives/C0ENG/p1760000000123456",
+            "https://acme.slack.com/archives/C0ENG",
+        ] {
+            assert!(
+                parse_permalink(bad).is_none(),
+                "expected None for malformed/non-message permalink: {bad}"
+            );
+        }
     }
 }

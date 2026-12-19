@@ -109,7 +109,9 @@ impl Preferences {
                 .map(theme::swatch_color);
             let ac_preview = theme::parse_hex_rgb(&self.custom_accent_hex.read(cx).value())
                 .map(theme::swatch_color);
-            let hex_box = |state: &Entity<TextareaState>, preview: Option<gpui_kit::gpui::Hsla>| {
+            let hex_box = |state: &Entity<TextareaState>,
+                           preview: Option<gpui_kit::gpui::Hsla>,
+                           swatch_selector: &'static str| {
                 h_flex()
                     .items_center()
                     .gap_1()
@@ -123,6 +125,7 @@ impl Preferences {
                     .when_some(preview, |row, col| {
                         row.child(
                             div()
+                                .debug_selector(move || swatch_selector.to_owned())
                                 .flex_none()
                                 .size(px(14.))
                                 .rounded_xs()
@@ -145,8 +148,16 @@ impl Preferences {
             h_flex()
                 .items_center()
                 .gap_2()
-                .child(hex_box(&self.custom_sidebar_hex, sb_preview))
-                .child(hex_box(&self.custom_accent_hex, ac_preview))
+                .child(hex_box(
+                    &self.custom_sidebar_hex,
+                    sb_preview,
+                    "custom-sidebar-hex-swatch",
+                ))
+                .child(hex_box(
+                    &self.custom_accent_hex,
+                    ac_preview,
+                    "custom-accent-hex-swatch",
+                ))
                 .child(
                     self.btn(Button::new("custom-hex-apply").outline().label("Apply hex"))
                         .on_click(cx.listener(|this, _, _, cx| {

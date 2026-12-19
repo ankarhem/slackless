@@ -13,7 +13,7 @@ pub(super) fn transcript_row(
     this: &Entity<MessageList>,
     now: &CivilTime,
     cx: &App,
-) -> Div {
+) -> AnyElement {
     let messages = &store.messages;
     let fixtures = &store.fixtures;
     let message = &messages[ix];
@@ -25,14 +25,24 @@ pub(super) fn transcript_row(
         !prefs.show_deleted_messages && is_deleted_ghost(m) && m.reply_count.unwrap_or(0) == 0
     };
     if hidden(message) {
-        return div();
+        return div()
+            .id(SharedString::from(format!(
+                "transcript-hidden-{}",
+                message.ts.as_str()
+            )))
+            .into_any_element();
     }
     let previous = messages[..ix].iter().rev().find(|m| !hidden(m));
     // Like Slack, a run of joins (or of leaves) reads as its first line, "<name> and N others
     // left #channel."; the rest of the run keeps a row (and so its scroll position) that takes
     // no space: the row gap below rides only rows that show something.
     if previous.is_some_and(|prev| membership_run(prev, message)) {
-        return div();
+        return div()
+            .id(SharedString::from(format!(
+                "transcript-folded-{}",
+                message.ts.as_str()
+            )))
+            .into_any_element();
     }
 
     let date_break = previous.is_none_or(|prev| day_index(&prev.ts) != day_index(&message.ts));
@@ -43,6 +53,9 @@ pub(super) fn transcript_row(
         !date_break && !new_break && previous.is_some_and(|prev| same_group(prev, message));
     let editing = store.editing.as_ref() == Some(&message.ts);
     let saved = store.saved.contains(&message.ts);
+    let loading_label = (ix == 0).then_some(store.loading_jump).flatten();
+    let deleted_ghost = is_deleted_ghost(message);
+    let needs_row_wrapper = loading_label.is_some() || date_break || new_break || deleted_ghost;
 
     let author_key = author_key(message);
     // Every link in this row's text routes out as one event; the root resolves it.
@@ -63,32 +76,38 @@ pub(super) fn transcript_row(
         })
     };
 
-    let mut row = v_flex()
-        .min_w_0()
-        .pb(px(if prefs.compact { 0. } else { ROW_GAP }))
-        .when_some(
-            (ix == 0).then_some(store.loading_jump).flatten(),
-            |row, label| row.child(loading_history_row(label, cx)),
-        )
-        .when(is_deleted_ghost(message), |row| {
-            let ts = message.ts.clone();
-            row.debug_selector(move || format!("deleted-{}", ts.as_str()))
-        });
-    if date_break {
-        let label = message
-            .ts
-            .secs()
-            .map(|secs| date_label(&CivilTime::from_unix(secs), now))
-            .unwrap_or_else(|| message.ts.as_str().to_owned());
-        let key = format!("day-{}", message.ts.as_str());
-        row = row.child(
-            date_divider(label, key.clone(), Some(this.downgrade()), cx)
-                .debug_selector(move || key),
-        );
-    }
-    if new_break {
-        row = row.child(new_messages_divider(cx).debug_selector(|| "new-divider".to_owned()));
-    }
+    let build_row_wrapper = || {
+        let mut row = v_flex()
+            .id(SharedString::from(format!(
+                "transcript-row-{}",
+                message.ts.as_str()
+            )))
+            .min_w_0()
+            .pb(px(if prefs.compact { 0. } else { ROW_GAP }))
+            .when_some(loading_label, |row, label| {
+                row.child(loading_history_row(label, cx))
+            })
+            .when(deleted_ghost, |row| {
+                let ts = message.ts.clone();
+                row.debug_selector(move || format!("deleted-{}", ts.as_str()))
+            });
+        if date_break {
+            let label = message
+                .ts
+                .secs()
+                .map(|secs| date_label(&CivilTime::from_unix(secs), now))
+                .unwrap_or_else(|| message.ts.as_str().to_owned());
+            let key = format!("day-{}", message.ts.as_str());
+            row = row.child(
+                date_divider(label, key.clone(), Some(this.downgrade()), cx)
+                    .debug_selector(move || key),
+            );
+        }
+        if new_break {
+            row = row.child(new_messages_divider(cx).debug_selector(|| "new-divider".to_owned()));
+        }
+        row
+    };
     if is_membership(message) {
         let author = author_name(message, fixtures);
         let others = messages[ix + 1..]
@@ -96,7 +115,9 @@ pub(super) fn transcript_row(
             .filter(|next| !hidden(next))
             .take_while(|next| membership_run(message, next))
             .count();
-        return row.child(membership_line(message, &author, others, store, &links, cx));
+        return build_row_wrapper()
+            .child(membership_line(message, &author, others, store, &links, cx))
+            .into_any_element();
     }
 
     let key = format!("msg-{}", message.ts.as_str());
@@ -119,7 +140,6 @@ pub(super) fn transcript_row(
     let row_gap_x = if prefs.compact { px(8.) } else { px(12.) };
     let author = author_name_with(message, fixtures, prefs.display_names_only);
     let stamp = format_clock_with(&message.ts, prefs.clock_24h);
-    let deleted_ghost = is_deleted_ghost(message);
     let deleted_expanded = !deleted_ghost
         || (prefs.show_deleted_messages ^ store.toggled_deleted.contains(&message.ts));
     // "Show" and "Hide" on a deleted message toggle whether it stands expanded.
@@ -136,21 +156,23 @@ pub(super) fn transcript_row(
         .clone()
         .filter(|_| !deleted_expanded && !editing)
     {
-        return row.child(
-            deleted_row(
-                DeletedRow {
-                    key: format!("deleted-collapsed-{}", message.ts.as_str()),
-                    author,
-                    stamp,
-                    gutter: avatar_size,
-                    on_toggle,
-                },
-                cx,
+        return build_row_wrapper()
+            .child(
+                deleted_row(
+                    DeletedRow {
+                        key: format!("deleted-collapsed-{}", message.ts.as_str()),
+                        author,
+                        stamp,
+                        gutter: avatar_size,
+                        on_toggle,
+                    },
+                    cx,
+                )
+                .ml(px(-GUTTER))
+                .mr(px(-GUTTER))
+                .px(px(GUTTER)),
             )
-            .ml(px(-GUTTER))
-            .mr(px(-GUTTER))
-            .px(px(GUTTER)),
-        );
+            .into_any_element();
     }
 
     let mut body = v_flex()
@@ -417,6 +439,9 @@ pub(super) fn transcript_row(
             .ml(px(-GUTTER))
             .mr(px(-GUTTER))
             .px(px(GUTTER))
+            .when(!needs_row_wrapper && !prefs.compact, |card| {
+                card.mb(px(ROW_GAP))
+            })
             .when(editing, |card| card.py_2().bg(editing_bg))
             .when(!editing, |card| {
                 card.py(px(if prefs.compact { 1. } else { 2. }))
@@ -486,7 +511,11 @@ pub(super) fn transcript_row(
             });
         }
     });
-    row.child(card)
+    if needs_row_wrapper {
+        build_row_wrapper().child(card).into_any_element()
+    } else {
+        card.into_any_element()
+    }
 }
 
 /// Slack's thread summary bar (`.c-message__reply_bar`): the repliers' 24px faces and bold

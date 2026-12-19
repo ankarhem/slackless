@@ -36,7 +36,7 @@ use gpui_kit::base::{Disableable as _, Selectable as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
@@ -450,7 +450,9 @@ impl FilterBy {
             ActivityKind::Thread => self.threads,
             ActivityKind::Channel => self.channels,
             ActivityKind::Reaction => self.reactions,
+            ActivityKind::Invitation => self.invitations,
             ActivityKind::App => self.apps,
+            ActivityKind::Reminder => self.reminders,
             ActivityKind::Unknown => false,
         }
     }
@@ -740,6 +742,10 @@ enum RowContext {
     App,
     /// "# channel" (channel activity and reactions).
     Channel { label: String },
+    /// "Invitation to # channel" (or "Invitation").
+    Invitation { label: String },
+    /// "Reminder in # channel" (or "Reminder").
+    Reminder { label: String },
 }
 
 /// One row, live or fixture-derived; every field the page renders.
@@ -1027,6 +1033,13 @@ impl Item {
             RowContext::Channel { label } => {
                 *label = channel_label(fixtures, &self.channel);
             }
+            RowContext::Invitation { label } | RowContext::Reminder { label } => {
+                *label = if self.channel.as_str().is_empty() {
+                    String::new()
+                } else {
+                    context_destination_label(fixtures, &self.channel)
+                };
+            }
             RowContext::Dm | RowContext::App => {}
         }
         if self.kind == ActivityKind::Thread {
@@ -1147,6 +1160,21 @@ pub enum ActivityEvent {
     OpenNotificationSettings,
     /// User added or removed a view tab; root persists `added_views()` per workspace.
     ViewsChanged,
+    /// User chose "Save for later" from a row's More actions menu (`P2-1`).
+    SaveForLater {
+        channel: ChannelId,
+        ts: Ts,
+        author: String,
+        text: String,
+    },
+    /// User chose "Copy link" from a row's More actions menu (`P2-1`).
+    CopyLink {
+        channel: ChannelId,
+        thread_ts: Option<Ts>,
+        ts: Ts,
+    },
+    /// User chose "Open in new window" from a row's More actions menu (`P2-1`).
+    OpenInNewWindow { channel: ChannelId },
 }
 
 /// RAII guard tracking open Pop-out Activity windows so workspace snapshots keep the feed fresh
@@ -2868,6 +2896,102 @@ impl ActivityFeed {
         }
     }
 
+    fn save_item_by_id(&mut self, target: &ItemId, cx: &mut Context<Self>) {
+        let Some(ix) = self.item_index(target) else {
+            return;
+        };
+        let item = &self.items[ix];
+        if item.channel.as_str().is_empty() || item.ts.as_str().is_empty() {
+            return;
+        }
+        let text = item
+            .message
+            .as_ref()
+            .map(|m| self.fixtures.preview(m))
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| item.body().to_owned());
+        cx.emit(ActivityEvent::SaveForLater {
+            channel: item.channel.clone(),
+            ts: item.ts.clone(),
+            author: item.base_author.to_string(),
+            text,
+        });
+    }
+
+    fn copy_link_by_id(&mut self, target: &ItemId, cx: &mut Context<Self>) {
+        let Some(ix) = self.item_index(target) else {
+            return;
+        };
+        let item = &self.items[ix];
+        if item.channel.as_str().is_empty() || item.ts.as_str().is_empty() {
+            return;
+        }
+        cx.emit(ActivityEvent::CopyLink {
+            channel: item.channel.clone(),
+            thread_ts: item.thread_ts.clone(),
+            ts: item.ts.clone(),
+        });
+    }
+
+    fn open_in_new_window_by_id(&mut self, target: &ItemId, cx: &mut Context<Self>) {
+        let Some(ix) = self.item_index(target) else {
+            return;
+        };
+        let item = &self.items[ix];
+        if item.channel.as_str().is_empty() {
+            return;
+        }
+        cx.emit(ActivityEvent::OpenInNewWindow {
+            channel: item.channel.clone(),
+        });
+    }
+
+    /// Roll back an optimistic `"What to show in Activity"` checkbox toggle when Slack rejects
+    /// the pref write (`Event::ActivitySettingFailed`), snapping that setting back to the last
+    /// confirmed snapshot value while preserving any other in-flight toggles (`P2-2`).
+    pub fn clear_pending_setting(&mut self, pref: &str, cx: &mut Context<Self>) {
+        let cleared = match pref {
+            "activity_dms_opt_out" => self.pending_settings.show_dms.take().is_some(),
+            "global_channels_in_activity" => self
+                .pending_settings
+                .show_all_new_posts_channels
+                .take()
+                .is_some(),
+            "global_reminders_in_activity" => self.pending_settings.show_reminders.take().is_some(),
+            _ => false,
+        };
+        if !cleared {
+            return;
+        }
+        self.settings = slackless_core::ActivitySettings {
+            show_dms: self
+                .pending_settings
+                .show_dms
+                .unwrap_or(self.fixtures.activity_settings.show_dms),
+            show_all_new_posts_channels: self
+                .pending_settings
+                .show_all_new_posts_channels
+                .unwrap_or(self.fixtures.activity_settings.show_all_new_posts_channels),
+            show_reminders: self
+                .pending_settings
+                .show_reminders
+                .unwrap_or(self.fixtures.activity_settings.show_reminders),
+        };
+        cx.notify();
+    }
+
+    /// Roll back all optimistic `"What to show in Activity"` checkbox toggles (e.g. on
+    /// `Event::AuthExpired`), snapping every toggle back to the last confirmed snapshot so
+    /// checkboxes never stay stuck pending.
+    pub fn clear_all_pending_settings(&mut self, cx: &mut Context<Self>) {
+        if self.pending_settings == PendingActivitySettings::default() {
+            return;
+        }
+        self.pending_settings = PendingActivitySettings::default();
+        self.settings = self.fixtures.activity_settings;
+        cx.notify();
+    }
+
     fn clear_item(&mut self, ix: usize, cx: &mut Context<Self>) {
         if ix >= self.items.len() {
             return;
@@ -3242,6 +3366,86 @@ impl ActivityFeed {
             })
     }
 
+    fn more_actions_button(
+        &self,
+        ix: usize,
+        unread: bool,
+        row_id: ItemId,
+        feed: WeakEntity<Self>,
+    ) -> impl IntoElement + use<> {
+        let read_label = if unread {
+            "Mark as read"
+        } else {
+            "Mark as unread"
+        };
+        let read_icon = if unread {
+            IconName::Check
+        } else {
+            IconName::Dot
+        };
+        Button::new(("activity-more", ix))
+            .debug_selector(move || format!("activity-more-{ix}"))
+            .ghost()
+            .with_size(Size::XSmall)
+            .icon(IconName::EllipsisVertical)
+            .accessibility_label("More actions")
+            .tooltip("More actions")
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .dropdown_menu(move |menu, _, _| {
+                let (f_save, id_save) = (feed.clone(), row_id.clone());
+                let (f_copy, id_copy) = (feed.clone(), row_id.clone());
+                let (f_win, id_win) = (feed.clone(), row_id.clone());
+                let (f_read, id_read) = (feed.clone(), row_id.clone());
+                let (f_clear, id_clear) = (feed.clone(), row_id.clone());
+                menu.item(
+                    PopupMenuItem::new("Save for later")
+                        .icon(IconName::Bookmark)
+                        .on_click(move |_, _, cx| {
+                            if let Some(entity) = f_save.upgrade() {
+                                entity.update(cx, |this, cx| this.save_item_by_id(&id_save, cx));
+                            }
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("Copy link")
+                        .icon(IconName::Link)
+                        .on_click(move |_, _, cx| {
+                            if let Some(entity) = f_copy.upgrade() {
+                                entity.update(cx, |this, cx| this.copy_link_by_id(&id_copy, cx));
+                            }
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("Open in new window")
+                        .icon(IconName::ExternalLink)
+                        .on_click(move |_, _, cx| {
+                            if let Some(entity) = f_win.upgrade() {
+                                entity.update(cx, |this, cx| {
+                                    this.open_in_new_window_by_id(&id_win, cx)
+                                });
+                            }
+                        }),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new(read_label)
+                        .icon(read_icon)
+                        .on_click(move |_, _, cx| {
+                            if let Some(entity) = f_read.upgrade() {
+                                entity.update(cx, |this, cx| this.toggle_read_by_id(&id_read, cx));
+                            }
+                        }),
+                )
+                .item(PopupMenuItem::new("Clear").icon(IconName::Trash).on_click(
+                    move |_, _, cx| {
+                        if let Some(entity) = f_clear.upgrade() {
+                            entity.update(cx, |this, cx| this.clear_item_by_id(&id_clear, cx));
+                        }
+                    },
+                ))
+            })
+    }
+
     /// Row `ix` of the feed in [`ActivityDensity::Detailed`] mode; `is_selected` draws the
     /// keyboard selection.
     fn row(
@@ -3593,7 +3797,13 @@ impl ActivityFeed {
                                 row_id.clone(),
                                 feed.clone(),
                             ))
-                            .child(self.clear_item_button(ix, row_id.clone(), feed.clone())),
+                            .child(self.clear_item_button(ix, row_id.clone(), feed.clone()))
+                            .child(self.more_actions_button(
+                                ix,
+                                unread,
+                                row_id.clone(),
+                                feed.clone(),
+                            )),
                     ),
             )
             .on_click(move |_, _, cx| {
@@ -3659,7 +3869,8 @@ impl ActivityFeed {
                     .invisible()
                     .group_hover(group, |el| el.visible())
                     .child(self.read_toggle_button(ix, unread, row_id.clone(), feed.clone()))
-                    .child(self.clear_item_button(ix, row_id, feed)),
+                    .child(self.clear_item_button(ix, row_id.clone(), feed.clone()))
+                    .child(self.more_actions_button(ix, unread, row_id, feed)),
             )
     }
 
@@ -6032,6 +6243,26 @@ fn context_line_parts(context: &RowContext) -> ContextLineParts<'_> {
             target: label.as_str(),
             suffix: "",
         },
+        RowContext::Invitation { label } => ContextLineParts {
+            icon: Some(IconName::UserPlus),
+            prefix: if label.is_empty() {
+                "Invitation"
+            } else {
+                "Invitation to"
+            },
+            target: label.as_str(),
+            suffix: "",
+        },
+        RowContext::Reminder { label } => ContextLineParts {
+            icon: Some(IconName::AlarmClock),
+            prefix: if label.is_empty() {
+                "Reminder"
+            } else {
+                "Reminder in"
+            },
+            target: label.as_str(),
+            suffix: "",
+        },
     }
 }
 
@@ -6230,8 +6461,10 @@ fn dense_kind_icon(kind: ActivityKind) -> Option<IconName> {
         ActivityKind::Thread => Some(IconName::MessageSquareText),
         ActivityKind::Dm => Some(IconName::MessageCircle),
         ActivityKind::Reaction => Some(IconName::FaceSlightlySmiling),
+        ActivityKind::Invitation => Some(IconName::UserPlus),
         ActivityKind::App => Some(IconName::Bot),
         ActivityKind::Channel => Some(IconName::Hash),
+        ActivityKind::Reminder => Some(IconName::AlarmClock),
         ActivityKind::Unknown => None,
     }
 }
@@ -6903,6 +7136,20 @@ fn from_remote(item: ActivityItem, from_page_one: bool, fixtures: &Fixtures) -> 
         }
         ActivityKind::Dm => RowContext::Dm,
         ActivityKind::App => RowContext::App,
+        ActivityKind::Invitation => RowContext::Invitation {
+            label: if item.channel.as_str().is_empty() {
+                String::new()
+            } else {
+                context_destination_label(fixtures, &item.channel)
+            },
+        },
+        ActivityKind::Reminder => RowContext::Reminder {
+            label: if item.channel.as_str().is_empty() {
+                String::new()
+            } else {
+                context_destination_label(fixtures, &item.channel)
+            },
+        },
     };
     let reaction = item.reaction.as_ref().map(|reaction| reaction.name.clone());
     let entry = (!item.key.is_empty()).then(|| item.entry());
@@ -7657,17 +7904,20 @@ mod tests {
             assert_eq!(out.as_slice(), *expected, "case: {case}");
         }
 
-        // Invitations or Reminders alone must make `admits_kind` return false for every ActivityKind.
-        for only_unmodeled in [
-            FilterBy {
-                invitations: true,
-                ..Default::default()
-            },
-            FilterBy {
-                reminders: true,
-                ..Default::default()
-            },
-        ] {
+        // Invitations admits Invitation only; Reminders admits Reminder only.
+        let only_invitations = FilterBy {
+            invitations: true,
+            ..Default::default()
+        };
+        let only_reminders = FilterBy {
+            reminders: true,
+            ..Default::default()
+        };
+        assert!(only_invitations.admits_kind(ActivityKind::Invitation));
+        assert!(!only_invitations.admits_kind(ActivityKind::Reminder));
+        assert!(only_reminders.admits_kind(ActivityKind::Reminder));
+        assert!(!only_reminders.admits_kind(ActivityKind::Invitation));
+        for filter in [&only_invitations, &only_reminders] {
             for kind in [
                 ActivityKind::Unknown,
                 ActivityKind::Mention,
@@ -7678,8 +7928,8 @@ mod tests {
                 ActivityKind::Channel,
             ] {
                 assert!(
-                    !only_unmodeled.admits_kind(kind),
-                    "{only_unmodeled:?} must not admit {kind:?}"
+                    !filter.admits_kind(kind),
+                    "{filter:?} must not admit {kind:?}"
                 );
             }
         }
@@ -13363,8 +13613,16 @@ mod tests {
             dense_kind_icon(ActivityKind::Reaction),
             Some(IconName::FaceSlightlySmiling)
         );
+        assert_eq!(
+            dense_kind_icon(ActivityKind::Invitation),
+            Some(IconName::UserPlus)
+        );
         assert_eq!(dense_kind_icon(ActivityKind::App), Some(IconName::Bot));
         assert_eq!(dense_kind_icon(ActivityKind::Channel), Some(IconName::Hash));
+        assert_eq!(
+            dense_kind_icon(ActivityKind::Reminder),
+            Some(IconName::AlarmClock)
+        );
         assert_eq!(dense_kind_icon(ActivityKind::Unknown), None);
     }
 
@@ -14103,5 +14361,216 @@ mod tests {
                         thread: false,
                     }
         }));
+    }
+
+    #[gpui::test]
+    fn activity_invitation_reminder_row_more_actions_and_setting_rollback(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let mut fx = crate::fixtures::load();
+        fx.sample = false;
+        fx.activity_settings = slackless_core::ActivitySettings {
+            show_dms: true,
+            show_all_new_posts_channels: false,
+            show_reminders: true,
+        };
+        let eng = fx.channels[0].id.clone();
+        let fx_arc = Arc::new(fx);
+
+        let events: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let ev_sub = events.clone();
+        let slot: Rc<RefCell<Option<Entity<ActivityFeed>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let feed = ActivityFeed::new(fx_arc.clone(), cx);
+            cx.subscribe(&feed, move |_, _, ev: &ActivityEvent, _| match ev {
+                ActivityEvent::Open { channel, ts, .. } => {
+                    ev_sub
+                        .borrow_mut()
+                        .push(format!("open:{channel}:{}", ts.as_str()));
+                }
+                ActivityEvent::SaveForLater { channel, ts, .. } => {
+                    ev_sub
+                        .borrow_mut()
+                        .push(format!("save:{channel}:{}", ts.as_str()));
+                }
+                ActivityEvent::CopyLink { channel, ts, .. } => {
+                    ev_sub
+                        .borrow_mut()
+                        .push(format!("copy:{channel}:{}", ts.as_str()));
+                }
+                ActivityEvent::OpenInNewWindow { channel } => {
+                    ev_sub.borrow_mut().push(format!("window:{channel}"));
+                }
+                _ => {}
+            })
+            .detach();
+            *slot_in.borrow_mut() = Some(feed.clone());
+            gpui_kit::base::Root::new(feed, window, cx)
+        });
+        let feed = slot.borrow_mut().take().expect("mounted ActivityFeed");
+
+        // P1-1: Invitation & Reminder items map to distinct RowContexts & filter cleanly.
+        vcx.update(|window, cx| {
+            feed.update(cx, |f, cx| {
+                f.show_remote(
+                    SlackFeed {
+                        items: vec![
+                            ActivityItem {
+                                kind: ActivityKind::Invitation,
+                                unread: true,
+                                feed_ts: Ts::from("1795200020.000100"),
+                                key: "internal_channel_invite-inv-1".into(),
+                                channel: eng.clone(),
+                                ts: Ts::from("1795200020.000100"),
+                                message: Some(Message {
+                                    ts: Ts::from("1795200020.000100"),
+                                    text: "Invited you".into(),
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            },
+                            ActivityItem {
+                                kind: ActivityKind::Reminder,
+                                unread: true,
+                                feed_ts: Ts::from("1795200010.000100"),
+                                key: "saved_reminder-rem-1".into(),
+                                channel: eng.clone(),
+                                ts: Ts::from("1795200010.000100"),
+                                message: Some(Message {
+                                    ts: Ts::from("1795200010.000100"),
+                                    text: "Standup in 5m".into(),
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            },
+                        ],
+                        next_cursor: None,
+                    },
+                    cx,
+                );
+                assert!(matches!(f.items[0].context, RowContext::Invitation { .. }));
+                assert!(matches!(f.items[1].context, RowContext::Reminder { .. }));
+                let parts_inv = context_line_parts(&f.items[0].context);
+                assert_eq!(parts_inv.icon, Some(IconName::UserPlus));
+                let parts_rem = context_line_parts(&f.items[1].context);
+                assert_eq!(parts_rem.icon, Some(IconName::AlarmClock));
+
+                f.filters.invitations = true;
+                f.rebuild_visible(false);
+                assert_eq!(f.visible_cache, vec![0]);
+
+                f.filters.invitations = false;
+                f.filters.reminders = true;
+                f.rebuild_visible(false);
+                assert_eq!(f.visible_cache, vec![1]);
+
+                f.filters.reminders = false;
+                f.rebuild_visible(false);
+                assert_eq!(f.visible_cache, vec![0, 1]);
+            });
+            let _ = window.draw(cx);
+        });
+
+        // P2-1 & P1-3: Per-row More actions button renders in both Detailed and Dense modes,
+        // stops click propagation so clicking it does NOT emit ActivityEvent::Open, and emits
+        // SaveForLater / CopyLink / OpenInNewWindow actions.
+        let row0_pt = vcx
+            .debug_bounds("activity-row-0")
+            .expect("Detailed row 0 bounds")
+            .center();
+        vcx.simulate_mouse_move(row0_pt, None, gpui::Modifiers::default());
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let more_bounds = vcx
+            .debug_bounds("activity-more-0")
+            .expect("Detailed row must render activity-more-0 kebab button");
+        vcx.simulate_mouse_move(more_bounds.center(), None, gpui::Modifiers::default());
+        vcx.simulate_click(more_bounds.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert!(
+            events.borrow().is_empty(),
+            "clicking activity-more-0 must not bubble to parent row and emit ActivityEvent::Open: {:?}",
+            *events.borrow()
+        );
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            feed.update(cx, |f, cx| {
+                let id0 = f.items[0].id.clone();
+                f.save_item_by_id(&id0, cx);
+                f.copy_link_by_id(&id0, cx);
+                f.open_in_new_window_by_id(&id0, cx);
+                f.set_density(ActivityDensity::Dense, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        let dense_row0_pt = vcx
+            .debug_bounds("activity-row-0")
+            .expect("Dense row 0 bounds")
+            .center();
+        vcx.simulate_mouse_move(dense_row0_pt, None, gpui::Modifiers::default());
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let dense_more_bounds = vcx
+            .debug_bounds("activity-more-0")
+            .expect("Dense row must render activity-more-0 kebab button");
+        vcx.simulate_mouse_move(dense_more_bounds.center(), None, gpui::Modifiers::default());
+        vcx.simulate_click(dense_more_bounds.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(
+            *events.borrow(),
+            vec![
+                format!("save:{eng}:1795200020.000100"),
+                format!("copy:{eng}:1795200020.000100"),
+                format!("window:{eng}"),
+            ],
+            "clicking Dense activity-more-0 must not emit ActivityEvent::Open"
+        );
+
+        // P2-2: clear_pending_setting rolls back only the failed pref while keeping other pending toggles;
+        // clear_all_pending_settings rolls back every remaining pending toggle (e.g. on AuthExpired).
+        vcx.update(|_, cx| {
+            feed.update(cx, |f, cx| {
+                f.toggle_activity_setting(ActivitySettingToggle::Dms, Some(false), cx);
+                f.toggle_activity_setting(
+                    ActivitySettingToggle::AllNewPostsChannels,
+                    Some(true),
+                    cx,
+                );
+                assert!(!f.settings.show_dms);
+                assert!(f.settings.show_all_new_posts_channels);
+                assert_eq!(f.pending_settings.show_dms, Some(false));
+                assert_eq!(f.pending_settings.show_all_new_posts_channels, Some(true));
+
+                f.clear_pending_setting("activity_dms_opt_out", cx);
+                assert!(
+                    f.settings.show_dms,
+                    "failed Dms pref must snap back to fixtures.activity_settings.show_dms"
+                );
+                assert_eq!(f.pending_settings.show_dms, None);
+                assert!(
+                    f.settings.show_all_new_posts_channels,
+                    "unrelated in-flight pref toggle must remain intact"
+                );
+
+                f.clear_all_pending_settings(cx);
+                assert_eq!(f.pending_settings, PendingActivitySettings::default());
+                assert!(
+                    !f.settings.show_all_new_posts_channels,
+                    "clear_all_pending_settings must snap remaining pending toggles back to confirmed snapshot"
+                );
+            });
+        });
     }
 }

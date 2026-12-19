@@ -351,16 +351,19 @@ impl Preferences {
             .iter()
             .position(|zone| *zone == self.settings.timezone)
             .unwrap_or(0);
-        let zone = self.select_indexed(
-            "tz",
-            300.,
-            &ZONE_LABELS,
-            zone_ix,
-            |this, ix| {
-                this.settings.timezone = ZONES[ix].to_owned();
-            },
-            cx,
-        );
+        let zone = self
+            .select_indexed(
+                "tz",
+                300.,
+                &ZONE_LABELS,
+                zone_ix,
+                |this, ix| {
+                    this.settings.timezone = ZONES[ix].to_owned();
+                    this.settings.timezone_auto = false;
+                },
+                cx,
+            )
+            .debug_selector(|| "tz-select".to_owned());
         let spell = self.checkbox(
             "spellcheck",
             "Enable spellcheck on your messages",

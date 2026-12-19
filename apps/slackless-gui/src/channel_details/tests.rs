@@ -436,14 +436,17 @@ fn channel_details_clears_local_overrides_resets_vanished_filter_and_guards_info
 
     // Restore external member so external org badge renders, click Huddle & Notify controls,
     // and exercise tab management policy lines (`admins` vs `everyone`) on About tab.
-    let huddle_count = std::rc::Rc::new(std::cell::Cell::new(0usize));
-    let hud_sub = huddle_count.clone();
+    let huddle_channels: std::rc::Rc<std::cell::RefCell<Vec<ChannelId>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let hud_sub = huddle_channels.clone();
     let notify_levels_seen: std::rc::Rc<std::cell::RefCell<Vec<NotifyLevel>>> =
         std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let notify_sub = notify_levels_seen.clone();
     vcx.update(|window, cx| {
         cx.subscribe(&details, move |_, ev: &ChannelDetailsEvent, _| match ev {
-            ChannelDetailsEvent::StartHuddle => hud_sub.set(hud_sub.get() + 1),
+            ChannelDetailsEvent::StartHuddle(channel) => {
+                hud_sub.borrow_mut().push(channel.clone());
+            }
             ChannelDetailsEvent::SetNotifyLevel { level, .. } => {
                 notify_sub.borrow_mut().push(*level);
             }
@@ -467,9 +470,9 @@ fn channel_details_clears_local_overrides_resets_vanished_filter_and_guards_info
     vcx.simulate_click(huddle_pt, gpui::Modifiers::default());
     vcx.run_until_parked();
     assert_eq!(
-        huddle_count.get(),
-        1,
-        "clicking details-huddle must emit ChannelDetailsEvent::StartHuddle"
+        huddle_channels.borrow().as_slice(),
+        std::slice::from_ref(&ch),
+        "clicking details-huddle must emit ChannelDetailsEvent::StartHuddle with the dialog's channel"
     );
     let notify_pt = vcx
         .debug_bounds("details-notify")

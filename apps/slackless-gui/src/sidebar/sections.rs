@@ -244,6 +244,7 @@ impl Sidebar {
     ) {
         if self.fixtures.sample {
             self.notify_override.insert(channel, level);
+            self.bump_unread_rev();
             cx.notify();
             return;
         }
@@ -303,7 +304,9 @@ impl Sidebar {
                             .map(|message| message.ts.clone())
                     });
             if let Some(latest) = latest {
-                self.read.insert(channel.clone());
+                if self.read.insert(channel.clone()) {
+                    self.bump_unread_rev();
+                }
                 cx.emit(SidebarEvent::MarkRead {
                     channel: channel.clone(),
                     ts: latest,
@@ -336,14 +339,20 @@ impl Sidebar {
         cx.notify();
     }
 
-    /// The section's effective sort: its own choice, or the built-in default (the DMs
-    /// bucket by activity, everything else by name).
+    /// The section's effective sort: its own choice, or the global Home sort preference
+    /// (`0 = Alpha`, `1 = Recency`, `2 = Priority`), with the Direct messages bucket defaulting
+    /// to `Recency` under the default preference.
     pub(super) fn section_sort(&self, key: &SharedString, dm: bool) -> SectionSort {
-        self.section_sorts.get(key).copied().unwrap_or(if dm {
+        if let Some(&sort) = self.section_sorts.get(key) {
+            return sort;
+        }
+        if self.home_prefs.sort == 2 {
+            SectionSort::Priority
+        } else if dm || self.home_prefs.sort == 1 {
             SectionSort::Recency
         } else {
             SectionSort::Alpha
-        })
+        }
     }
 
     pub(crate) fn set_section_sort(
@@ -470,8 +479,17 @@ impl Sidebar {
                 unmuted.push(id.clone());
             }
         }
-        let recent = self.home_prefs.sort == 1;
-        let (filter, sort) = (self.section_filter(&key), self.section_sort(&key, recent));
+        let is_dm = key.as_ref() == "dms"
+            || section
+                .as_ref()
+                .is_some_and(|s| s.kind == SectionKind::DirectMessages);
+        let recent = is_dm || self.home_prefs.sort == 1;
+        let sort = if self.home_prefs.sort == 2 && !self.section_sorts.contains_key(&key) {
+            SectionSort::Priority
+        } else {
+            self.section_sort(&key, recent)
+        };
+        let filter = self.section_filter(&key);
         let hidden = self.hidden_conversations(&key, ids);
         SectionMenuInput {
             key,

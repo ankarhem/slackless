@@ -2551,6 +2551,7 @@ fn wired_wave9_usergroups_later_todos_and_vip_sound_guards(cx: &mut gpui::TestAp
                     due: None,
                     fired: false,
                     is_todo: false,
+                    file: None,
                 }],
                 cx,
             );
@@ -6061,6 +6062,7 @@ fn wired_feature_view_subscriptions_route_events_to_navigation_and_commands(
             cx.emit(DraftsEvent::Open {
                 workspace: 0,
                 channel: general.clone(),
+                thread_ts: None,
             });
             cx.emit(DraftsEvent::CancelScheduled(DraftEntry {
                 workspace: 0,
@@ -6998,14 +7000,14 @@ fn wired_core_and_background_workspace_events_update_state_and_caches(
         );
         core_a.emit(
             Event::FilesExtrasLoaded {
-                favorites: vec!["F0DOC".into()],
-                collections: vec![FileCollection {
+                favorites: Some(vec!["F0DOC".into()]),
+                collections: Some(vec![FileCollection {
                     id: "FC01".into(),
                     name: "Docs".into(),
                     emoji: String::new(),
                     file_ids: vec!["F0DOC".into()],
-                }],
-                deleted: Vec::new(),
+                }]),
+                deleted: Some(Vec::new()),
             },
             cx,
         );
@@ -9150,9 +9152,9 @@ fn wired_core_and_background_workspace_events_update_state_and_emit_commands(
         );
         c1.emit(
             Event::FilesExtrasLoaded {
-                favorites: vec![],
-                collections: vec![],
-                deleted: vec![],
+                favorites: Some(vec![]),
+                collections: Some(vec![]),
+                deleted: Some(vec![]),
             },
             cx,
         );
@@ -10055,6 +10057,7 @@ fn wired_feature_view_subscriptions_route_events_to_commands_and_navigation(
             cx.emit(DraftsEvent::Open {
                 workspace: 0,
                 channel: ch1.clone(),
+                thread_ts: None,
             });
             cx.emit(DraftsEvent::Close);
         });
@@ -10894,6 +10897,7 @@ fn wired_workspace_subscriptions_and_popout_tabs_dispatch_commands_and_open_wind
             cx.emit(SearchEvent::Open {
                 channel: ch1.clone(),
                 ts: ts1.clone(),
+                thread_ts: None,
             });
             cx.emit(SearchEvent::OpenProfile(UserId::from("U0PEER")));
             cx.emit(SearchEvent::OpenTranscript {
@@ -10906,6 +10910,7 @@ fn wired_workspace_subscriptions_and_popout_tabs_dispatch_commands_and_open_wind
                 workspace: TeamId::from("T0WS2"),
                 channel: ch3.clone(),
                 ts: ts1.clone(),
+                thread_ts: None,
             });
             cx.emit(SearchEvent::OpenTranscriptInWorkspace {
                 workspace: TeamId::from("T0WS1"),
@@ -21538,6 +21543,382 @@ fn wired_activity_settings_menu_toggles_prefs_and_opens_notifications(
             crate::preferences::Section::Notifications,
             "Preferences must open directly to the Notifications section"
         );
+    });
+
+    drop(root);
+}
+
+/// P0-2 regression: marking a thread unread while viewing it in `ThreadPanel` must not be undone
+/// by a subsequent `Event::StoreChanged` refresh; closing and reopening clears the explicit guard.
+#[gpui::test]
+fn wired_explicit_thread_mark_unread_survives_store_changed_until_reopen(
+    cx: &mut gpui::TestAppContext,
+) {
+    let people = [user("U0ME", "me"), user("U0ALICE", "alice")];
+    let (bridge, core) = cx.update(|cx| {
+        make_wired_workspace(
+            "T0THU",
+            "Thread Unread Co",
+            &[("C0ENG", "engineering")],
+            &people,
+            cx,
+        )
+    });
+    let team_id = TeamId::from("T0THU");
+    let eng = ChannelId::from("C0ENG");
+    let root_ts = Ts::from("1700001000.000100");
+    let r1_ts = Ts::from("1700001010.000100");
+    let r2_ts = Ts::from("1700001020.000100");
+    {
+        let mut s = core.store().lock().expect("store lock");
+        s.upsert_message(
+            &team_id,
+            &eng,
+            &Message {
+                channel: Some(eng.clone()),
+                ts: root_ts.clone(),
+                user: Some(UserId::from("U0ALICE")),
+                text: "Thread root".into(),
+                reply_count: Some(2),
+                latest_reply: Some(r2_ts.clone()),
+                last_read: Some(r1_ts.clone()),
+                ..Default::default()
+            },
+        )
+        .expect("upsert root");
+        s.upsert_message(
+            &team_id,
+            &eng,
+            &Message {
+                channel: Some(eng.clone()),
+                ts: r1_ts.clone(),
+                thread_ts: Some(root_ts.clone()),
+                user: Some(UserId::from("U0ALICE")),
+                text: "First reply".into(),
+                ..Default::default()
+            },
+        )
+        .expect("upsert r1");
+        s.upsert_message(
+            &team_id,
+            &eng,
+            &Message {
+                channel: Some(eng.clone()),
+                ts: r2_ts.clone(),
+                thread_ts: Some(root_ts.clone()),
+                user: Some(UserId::from("U0ALICE")),
+                text: "Second reply".into(),
+                ..Default::default()
+            },
+        )
+        .expect("upsert r2");
+    }
+
+    let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+    let (root, app, vcx) = mount_wired(fx, vec![bridge], cx);
+
+    // 1. Open thread in an active window and wait for initial load + auto-mark read.
+    vcx.update(|_, cx| {
+        app.update(cx, |a, cx| {
+            a.window_active = true;
+            a.open_thread(eng.clone(), root_ts.clone(), cx);
+        });
+    });
+    vcx.run_until_parked();
+    let initial_cmds = core.drain_commands();
+    assert!(
+        initial_cmds.iter().any(|c| matches!(
+            c,
+            Command::Messaging(MessagingCommand::MarkThreadRead { channel, thread_ts, ts })
+                if *channel == eng && *thread_ts == root_ts && *ts == r2_ts
+        )),
+        "initial open_thread must auto-mark unread thread read: {initial_cmds:?}"
+    );
+
+    // 2. Explicitly mark thread unread at `r1_ts`, then emit `Event::StoreChanged`.
+    vcx.update(|_, cx| {
+        app.update(cx, |a, cx| {
+            a.mark_thread_unread(eng.clone(), root_ts.clone(), r1_ts.clone(), cx);
+        });
+    });
+    vcx.run_until_parked();
+    let mark_cmds = core.drain_commands();
+    assert!(
+        mark_cmds.iter().any(|c| matches!(
+            c,
+            Command::Messaging(MessagingCommand::MarkThreadRead { channel, thread_ts, ts })
+                if *channel == eng && *thread_ts == root_ts && *ts == r1_ts
+        )),
+        "mark_thread_unread must send backward MarkThreadRead: {mark_cmds:?}"
+    );
+    vcx.read(|cx| {
+        assert!(
+            app.read(cx)
+                .ws
+                .explicit_unread_threads
+                .contains(&(eng.clone(), root_ts.clone())),
+            "explicit_unread_threads must record the pinned thread"
+        );
+    });
+
+    // StoreChanged fires while the thread panel is still open: MUST NOT undo explicit unread.
+    vcx.update(|_, cx| {
+        core.emit(
+            Event::StoreChanged {
+                channel: eng.clone(),
+            },
+            cx,
+        );
+    });
+    vcx.run_until_parked();
+    let after_store = core.drain_commands();
+    assert!(
+        after_store.iter().all(|c| !matches!(
+            c,
+            Command::Messaging(MessagingCommand::MarkThreadRead { .. })
+        )),
+        "StoreChanged must not auto-mark an explicitly unread open thread read: {after_store:?}"
+    );
+
+    // 3. Closing and reopening the thread clears the explicit unread guard and auto-marks read.
+    vcx.update(|_, cx| {
+        app.update(cx, |a, cx| {
+            a.close_thread(cx);
+            a.open_thread(eng.clone(), root_ts.clone(), cx);
+        });
+    });
+    vcx.run_until_parked();
+    let after_reopen = core.drain_commands();
+    assert!(
+        after_reopen.iter().any(|c| matches!(
+            c,
+            Command::Messaging(MessagingCommand::MarkThreadRead { channel, thread_ts, ts })
+                if *channel == eng && *thread_ts == root_ts && *ts == r2_ts
+        )),
+        "reopening a previously closed thread must clear the guard and mark read: {after_reopen:?}"
+    );
+
+    drop(root);
+}
+
+/// P1-6 regression: `Event::StoreChanged` refreshes collapsed cards in `ThreadsView` (root edits
+/// and new replies) without clobbering their remote `reply_total`.
+#[gpui::test]
+fn wired_threads_view_collapsed_card_live_refreshes_on_store_changed(
+    cx: &mut gpui::TestAppContext,
+) {
+    use slackless_core::api::{ThreadSubscription, ThreadsView as SlackThreads};
+
+    let people = [user("U0ME", "me"), user("U0ALICE", "alice")];
+    let (bridge, core) = cx.update(|cx| {
+        make_wired_workspace(
+            "T0THC",
+            "Threads Collapsed Co",
+            &[("C0ENG", "engineering")],
+            &people,
+            cx,
+        )
+    });
+    let team_id = TeamId::from("T0THC");
+    let eng = ChannelId::from("C0ENG");
+    let root_ts = Ts::from("1700002000.000100");
+    let r1_ts = Ts::from("1700002010.000100");
+    let r2_ts = Ts::from("1700002020.000100");
+
+    let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+    let (root, app, vcx) = mount_wired(fx, vec![bridge], cx);
+
+    // 1. Open Threads view and load a collapsed remote card with reply_count = 4.
+    vcx.update(|_, cx| {
+        app.update(cx, |a, cx| {
+            a.open_threads(cx);
+        });
+        core.emit(
+            Event::ThreadsView(Box::new(SlackThreads {
+                threads: vec![ThreadSubscription {
+                    root: Message {
+                        channel: Some(eng.clone()),
+                        ts: root_ts.clone(),
+                        user: Some(UserId::from("U0ALICE")),
+                        text: "Original root".into(),
+                        reply_count: Some(4),
+                        latest_reply: Some(r1_ts.clone()),
+                        ..Default::default()
+                    },
+                    latest_replies: vec![Message {
+                        channel: Some(eng.clone()),
+                        ts: r1_ts.clone(),
+                        thread_ts: Some(root_ts.clone()),
+                        user: Some(UserId::from("U0ALICE")),
+                        text: "Reply 1".into(),
+                        ..Default::default()
+                    }],
+                    unread_replies: vec![],
+                }],
+                has_more: false,
+                total_unread_replies: 0,
+            })),
+            cx,
+        );
+    });
+    vcx.run_until_parked();
+
+    // 2. Write edited root + new live reply into SQLite and emit StoreChanged (card stays collapsed).
+    {
+        let mut s = core.store().lock().expect("store lock");
+        s.upsert_message(
+            &team_id,
+            &eng,
+            &Message {
+                channel: Some(eng.clone()),
+                ts: root_ts.clone(),
+                user: Some(UserId::from("U0ALICE")),
+                text: "Edited root".into(),
+                ..Default::default()
+            },
+        )
+        .expect("upsert root");
+        s.upsert_message(
+            &team_id,
+            &eng,
+            &Message {
+                channel: Some(eng.clone()),
+                ts: r2_ts.clone(),
+                thread_ts: Some(root_ts.clone()),
+                user: Some(UserId::from("U0ALICE")),
+                text: "Fresh live reply".into(),
+                ..Default::default()
+            },
+        )
+        .expect("upsert r2");
+    }
+    vcx.update(|_, cx| {
+        core.emit(
+            Event::StoreChanged {
+                channel: eng.clone(),
+            },
+            cx,
+        );
+    });
+    vcx.run_until_parked();
+
+    vcx.read(|cx| {
+        let threads = app.read(cx).threads.read(cx);
+        let root_msg = threads
+            .message_in(&eng, &root_ts, &root_ts)
+            .expect("collapsed card root");
+        assert_eq!(root_msg.text, "Edited root");
+        let reply_msg = threads
+            .message_in(&eng, &root_ts, &r2_ts)
+            .expect("collapsed card must show new live reply");
+        assert_eq!(reply_msg.text, "Fresh live reply");
+    });
+
+    drop(root);
+}
+
+/// P0-1 & P1-5 regression: saved file items from `Event::SavedLoaded` populate `LaterView` with
+/// file metadata (never "Saved message"), open natively via `LaterEvent::Open`, and stay in sync
+/// with `FilesPage` save/unsave toggles.
+#[gpui::test]
+fn wired_saved_file_items_open_natively_and_sync_with_files_page(cx: &mut gpui::TestAppContext) {
+    use slackless_core::api::{SavedItem, SavedItemState};
+    use slackless_core::types::{File, FileId};
+
+    let people = [user("U0ME", "me"), user("U0ALICE", "alice")];
+    let (bridge, core) = cx.update(|cx| {
+        make_wired_workspace(
+            "T0SVF",
+            "Saved Files Co",
+            &[("C0ENG", "engineering")],
+            &people,
+            cx,
+        )
+    });
+    let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+    let (root, app, vcx) = mount_wired(fx, vec![bridge], cx);
+    let _ = core.drain_commands();
+
+    let canvas_file = File {
+        id: FileId::from("F0CANVAS"),
+        title: Some("Architecture Spec".into()),
+        name: Some("architecture-spec".into()),
+        filetype: Some("quip".into()),
+        pretty_type: Some("Canvas".into()),
+        user: Some(UserId::from("U0ALICE")),
+        ..Default::default()
+    };
+
+    vcx.update(|_, cx| {
+        core.emit(
+            Event::SavedLoaded(Ok(vec![SavedItem {
+                channel: ChannelId::from("F0CANVAS"),
+                ts: Ts::from(""),
+                state: SavedItemState::InProgress,
+                date_due: None,
+                date_created: Some(1_700_000_000),
+                message: None,
+                file: Some(canvas_file),
+            }])),
+            cx,
+        );
+    });
+    vcx.run_until_parked();
+
+    vcx.read(|cx| {
+        let later = app.read(cx).later.read(cx);
+        let items = later.items_for_popout();
+        assert_eq!(items.len(), 1);
+        assert!(items[0].is_file());
+        assert_eq!(items[0].author, "Architecture Spec");
+        assert!(items[0].label.contains("alice"));
+        assert!(later.saved_in(0).is_empty());
+        assert!(later.saved_files_in(0).contains("F0CANVAS"));
+    });
+
+    // Opening the saved canvas item from LaterView dispatches LoadCanvas instead of dead-clicking.
+    vcx.update(|_, cx| {
+        let later = app.read(cx).later.clone();
+        later.update(cx, |_, cx| {
+            cx.emit(LaterEvent::Open {
+                workspace: 0,
+                channel: ChannelId::from("F0CANVAS"),
+                ts: Ts::from(""),
+            });
+        });
+    });
+    vcx.run_until_parked();
+    let cmds = core.drain_commands();
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::Collab(CollabCommand::LoadCanvas { file_id }) if file_id == "F0CANVAS"
+        )),
+        "opening a saved canvas in LaterView must dispatch LoadCanvas: {cmds:?}"
+    );
+
+    // Unsaving via FilesPageEvent::UnsaveFile optimistically removes it from LaterView & sends DeleteSavedItem.
+    vcx.update(|_, cx| {
+        let fp = app.read(cx).files_page.clone();
+        fp.update(cx, |_, cx| {
+            cx.emit(FilesPageEvent::UnsaveFile {
+                file_id: "F0CANVAS".into(),
+                name: "Architecture Spec".into(),
+            });
+        });
+    });
+    vcx.run_until_parked();
+    let unsave_cmds = core.drain_commands();
+    assert!(
+        unsave_cmds.iter().any(|c| matches!(
+            c,
+            Command::Messaging(MessagingCommand::DeleteSavedItem { channel, ts })
+                if channel.as_str() == "F0CANVAS" && ts.as_str().is_empty()
+        )),
+        "FilesPageEvent::UnsaveFile must send DeleteSavedItem with empty ts: {unsave_cmds:?}"
+    );
+    vcx.read(|cx| {
+        assert!(app.read(cx).later.read(cx).saved_files_in(0).is_empty());
     });
 
     drop(root);

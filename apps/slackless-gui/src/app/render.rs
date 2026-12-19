@@ -834,7 +834,11 @@ impl App {
                     None => column
                         .children(self.dnd_banner(conversation, cx))
                         .children(self.scheduled_banner(cx))
-                        .child(self.composer.clone()),
+                        .child(crate::composer::cached_composer(
+                            self.composer.clone(),
+                            window,
+                            cx,
+                        )),
                 }
             }
             ConversationTab::Canvas => {
@@ -2007,6 +2011,28 @@ impl App {
                     .child(viewer),
             )
         })
+        .child({
+            let perf_app = cx.weak_entity();
+            canvas(
+                |_, _, _| {},
+                move |_, (), _, cx| {
+                    crate::perf::finish_frame_paint(|| {
+                        let Some(app) = perf_app.upgrade() else {
+                            return String::new();
+                        };
+                        let app = app.read(cx);
+                        match app.thread.read(cx).open_thread() {
+                            Some((_, thread_ts)) => {
+                                format!("channel={} thread_ts={thread_ts}", app.channel)
+                            }
+                            None => format!("channel={}", app.channel),
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .size_0()
+        })
     }
 }
 
@@ -2180,7 +2206,10 @@ impl Render for App {
             .child({
                 let nav_app = cx.weak_entity();
                 canvas(
-                    |_, window, cx| crate::media::inline_video_begin_paint(window, cx),
+                    |_, window, cx| {
+                        crate::perf::begin_frame_prepaint();
+                        crate::media::inline_video_begin_paint(window, cx)
+                    },
                     move |_, paint_epoch, window, cx| {
                         crate::media::inline_video_finish_paint(paint_epoch, window, cx);
                         let nav_app = nav_app.clone();
@@ -2222,8 +2251,8 @@ impl Render for App {
                     )
                     // Slack's workspace panel: the tab rail and the tab panel (sidebar,
                     // conversation, side panel) in one rounded card inset from the window's
-                    // right and bottom edges, lifted by a shadow in light mode and outlined in
-                    // dark mode.
+                    // right and bottom edges, crisply outlined without a full-viewport blurred
+                    // shadow so light mode never stalls Metal `nextDrawable` during 120Hz scroll.
                     .child(
                         h_flex()
                             .flex_1()
@@ -2232,7 +2261,7 @@ impl Render for App {
                             .mr_1()
                             .mb_1()
                             .rounded(px(PANEL_RADIUS))
-                            .when(!dark, |panel| panel.shadow(vec![shadow(-4., 0.09, 16.)]))
+                            .when(!dark, |panel| panel.border_1().border_color(outline))
                             .child(rail)
                             .child(
                                 div()
@@ -2269,7 +2298,8 @@ impl Render for App {
             .when_some(self.huddle_dock.clone(), |root, dock| {
                 root.child(div().flex_none().w_full().px_1().pb_1().child(dock))
             });
-        gpui::image_cache(media_image_cache)
+        div()
+            .image_cache(media_image_cache)
             .size_full()
             .child(self.render_overlays(root, window, cx))
     }

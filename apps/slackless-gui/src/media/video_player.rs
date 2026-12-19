@@ -8,7 +8,7 @@
 //! playback position cleanly with zero duplicate audio.
 
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -17,9 +17,9 @@ use std::time::{Duration, Instant};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     AnyElement, App, Bounds, Canvas, EntityId, Global, Hsla, ImageSource, InteractiveElement as _,
-    IntoElement as _, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement as _,
-    Pixels, SharedString, StatefulInteractiveElement as _, Styled as _, Window, WindowId, canvas,
-    div, px, relative, rgb,
+    IntoElement as _, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
+    ParentElement as _, Pixels, SharedString, Styled as _, Window, WindowId, canvas, div, px,
+    relative, rgb,
 };
 use slackless_core::huddle::{
     NativeVideoPlayer, TranscriptionProvider, resolve_local_file_provider,
@@ -100,6 +100,7 @@ pub(crate) struct InlineVideoHandoff {
 struct ActiveInlineVideo {
     generation: u64,
     tick_gen: u64,
+    owner_window: Option<WindowId>,
     file_id: String,
     meta: Rc<InlineVideoMeta>,
     loading: bool,
@@ -282,50 +283,56 @@ pub fn inline_video_snapshot(file_id: &str, cx: &App) -> Option<InlineVideoSnaps
     snapshot_from_active(active)
 }
 
-/// The view the root canvas paints in, and its window: it draws the mini-player and mounts every
-/// pane that can show an inline card (uncached while a clip is loaded), so redrawing it alone
-/// reaches everything inline media shows in that window.
-#[derive(PartialEq)]
+/// The root view each window's media canvas paints in: redrawing only the window's registered
+/// root reaches the mini-player and every uncached inline media card while leaving cached panes
+/// untouched, across both the main window and any pop-out windows independently.
+#[derive(Default)]
 struct MediaRoot {
-    window: WindowId,
-    view: EntityId,
+    views: HashMap<WindowId, EntityId>,
 }
 
 impl Global for MediaRoot {}
 
 /// Redraw what shows inline media after a playback tick or control: the root recorded by
 /// [`inline_video_begin_paint`] for `window`, leaving every cached pane alone. A window whose
-/// root does not record itself (a pop-out) refreshes whole.
+/// root has not registered itself falls back to refreshing the whole window.
 pub(crate) fn refresh_media_views(window: &mut Window, cx: &mut App) {
     let id = window.window_handle().window_id();
     match cx
         .try_global::<MediaRoot>()
-        .filter(|root| root.window == id)
-        .map(|root| root.view)
+        .and_then(|roots| roots.views.get(&id).copied())
     {
         Some(root) => cx.notify(root),
         None => window.refresh(),
     }
 }
 
-/// Begin one window prepaint pass (called from the root `App` canvas `prepaint`, which runs
+/// Begin one window prepaint pass (called from a window's root canvas `prepaint`, which runs
 /// before every child element's `prepaint`): records the root for [`refresh_media_views`] and
 /// returns the epoch to pass into [`inline_video_finish_paint`] during `paint`.
 pub fn inline_video_begin_paint(window: &Window, cx: &mut App) -> u64 {
-    let root = MediaRoot {
-        window: window.window_handle().window_id(),
-        view: window.current_view(),
-    };
-    if cx.try_global::<MediaRoot>() != Some(&root) {
-        cx.set_global(root);
+    let win_id = window.window_handle().window_id();
+    let view = window.current_view();
+    let already_recorded = cx
+        .try_global::<MediaRoot>()
+        .is_some_and(|roots| roots.views.get(&win_id) == Some(&view));
+    if !already_recorded {
+        let live: Option<HashSet<WindowId>> = cx
+            .try_global::<MediaRoot>()
+            .filter(|roots| roots.views.len() >= 16)
+            .map(|_| cx.windows().into_iter().map(|w| w.window_id()).collect());
+        let roots = cx.default_global::<MediaRoot>();
+        if let Some(live) = live {
+            roots.views.retain(|id, _| live.contains(id));
+        }
+        roots.views.insert(win_id, view);
     }
     if cx.has_global::<InlineVideoManager>() {
         let mgr = cx.global_mut::<InlineVideoManager>();
-        if mgr
-            .active
-            .as_ref()
-            .is_some_and(ActiveInlineVideo::is_actively_rendering)
-        {
+        if mgr.active.as_ref().is_some_and(|active| {
+            active.is_actively_rendering()
+                && active.owner_window.is_none_or(|owner| owner == win_id)
+        }) {
             mgr.paint_epoch = mgr.paint_epoch.wrapping_add(1);
             if mgr.paint_epoch == 0 {
                 mgr.paint_epoch = 1;
@@ -349,7 +356,12 @@ pub fn inline_video_visibility_probe(file_id: String) -> Canvas<()> {
                 && bounds.top() < vp.height - px(12.)
                 && bounds.right() > px(0.)
                 && bounds.left() < vp.width;
-            report_inline_video_painted(&file_id, visible, cx);
+            report_inline_video_painted_in(
+                &file_id,
+                visible,
+                Some(window.window_handle().window_id()),
+                cx,
+            );
         },
         |_, (), _, _| {},
     )
@@ -357,17 +369,33 @@ pub fn inline_video_visibility_probe(file_id: String) -> Canvas<()> {
     .inset_0()
 }
 
-/// Record from an active inline `VideoFrame`'s `prepaint` pass that its card is mounted in the
-/// current frame and whether its painted bounds intersect the visible viewport.
-pub fn report_inline_video_painted(file_id: &str, in_viewport: bool, cx: &mut App) {
+fn report_inline_video_painted_in(
+    file_id: &str,
+    in_viewport: bool,
+    win_id: Option<WindowId>,
+    cx: &mut App,
+) {
     if cx.has_global::<InlineVideoManager>() {
         let mgr = cx.global_mut::<InlineVideoManager>();
         let epoch = mgr.paint_epoch;
-        if let Some(active) = mgr.active.as_mut().filter(|a| a.file_id == file_id) {
+        if let Some(active) = mgr.active.as_mut().filter(|a| {
+            a.file_id == file_id
+                && match (a.owner_window, win_id) {
+                    (Some(owner), Some(current)) => owner == current,
+                    _ => true,
+                }
+        }) {
             active.last_painted_epoch = epoch;
             active.inline_in_viewport = in_viewport;
         }
     }
+}
+
+/// Record from an active inline `VideoFrame`'s `prepaint` pass that its card is mounted in the
+/// current frame and whether its painted bounds intersect the visible viewport.
+#[cfg(test)]
+pub fn report_inline_video_painted(file_id: &str, in_viewport: bool, cx: &mut App) {
+    report_inline_video_painted_in(file_id, in_viewport, None, cx);
 }
 
 /// Finish one window paint pass (called from the root `App` canvas `paint`, after all children's
@@ -379,11 +407,15 @@ pub fn inline_video_finish_paint(epoch: u64, window: &mut Window, cx: &mut App) 
     if epoch == 0 || !cx.has_global::<InlineVideoManager>() {
         return;
     }
+    let win_id = window.window_handle().window_id();
     let changed = cx
         .global_mut::<InlineVideoManager>()
         .active
         .as_mut()
         .is_some_and(|active| {
+            if active.owner_window.is_some_and(|owner| owner != win_id) {
+                return false;
+            }
             let actually_visible = active.last_painted_epoch == epoch && active.inline_in_viewport;
             let prev = active.confirmed_inline_visible;
             active.confirmed_inline_visible = actually_visible;
@@ -435,14 +467,18 @@ pub fn active_pip_video(image_viewer_open: bool, cx: &mut App) -> Option<PipVide
     }
 }
 
+/// Stop whichever inline video is currently active silently (used when inline audio starts or
+/// resumes so audio and video never play simultaneously). Returns `true` if a video was stopped.
+pub(super) fn stop_inline_video_for_audio(cx: &mut App) -> bool {
+    if !cx.has_global::<InlineVideoManager>() {
+        return false;
+    }
+    cx.global_mut::<InlineVideoManager>().stop_all().is_some()
+}
+
 /// Stop whichever inline video is currently active (used by the floating mini-player close button).
 pub fn stop_active_inline_video(window: &mut Window, cx: &mut App) {
-    let had = if cx.has_global::<InlineVideoManager>() {
-        cx.global_mut::<InlineVideoManager>().stop_all().is_some()
-    } else {
-        false
-    };
-    if had {
+    if stop_inline_video_for_audio(cx) {
         window.refresh();
     }
 }
@@ -552,6 +588,8 @@ pub fn play_inline_video_with_meta(
         };
         Some(fetcher)
     };
+    let stopped_audio = super::audio_player::stop_audio_for_video(cx);
+    let owner_window = Some(window.window_handle().window_id());
     let mgr = cx.default_global::<InlineVideoManager>();
     let generation = mgr.next_gen();
     let epoch = mgr.paint_epoch;
@@ -559,6 +597,7 @@ pub fn play_inline_video_with_meta(
     mgr.active = Some(ActiveInlineVideo {
         generation,
         tick_gen: 0,
+        owner_window,
         file_id: file_id.clone(),
         meta: Rc::new(meta),
         loading: true,
@@ -570,7 +609,11 @@ pub fn play_inline_video_with_meta(
         pip_engaged: false,
         settle_until: None,
     });
-    refresh_media_views(window, cx);
+    if stopped_audio {
+        window.refresh();
+    } else {
+        refresh_media_views(window, cx);
+    }
 
     let cache_id = file_id.clone();
     let fetch_url = url.clone();
@@ -682,7 +725,12 @@ pub fn toggle_inline_video_pause(file_id: &str, window: &mut Window, cx: &mut Ap
     if kick.2 {
         window.refresh();
     } else {
-        refresh_media_views(window, cx);
+        let stopped_audio = super::audio_player::stop_audio_for_video(cx);
+        if stopped_audio {
+            window.refresh();
+        } else {
+            refresh_media_views(window, cx);
+        }
         spawn_inline_refresh_loop(kick.0, kick.1, window, cx);
     }
 }
@@ -780,6 +828,7 @@ pub(crate) fn take_inline_handoff_for_viewer(
     window: &mut Window,
     cx: &mut App,
 ) -> Option<InlineVideoHandoff> {
+    let stopped_audio = super::audio_player::stop_audio_for_video(cx);
     let mgr = cx.default_global::<InlineVideoManager>();
     let stashed = mgr.take_handoff(file_id);
     let stopped = mgr.stop_all();
@@ -791,7 +840,7 @@ pub(crate) fn take_inline_handoff_for_viewer(
             })
             .map(|(_, h)| h)
     });
-    if had_active {
+    if had_active || stopped_audio {
         window.refresh();
     }
     carry
@@ -1076,6 +1125,21 @@ pub fn render_video_surface(
 
 type SeekCallback = Rc<dyn Fn(f64, &mut Window, &mut App)>;
 
+/// Per-scrubber drag state persisted across re-renders so the 50ms drag-seek throttle survives
+/// asynchronous `AVPlayer::seek` redraws and stray left-button drags never accidentally seek.
+#[derive(Clone, Copy, Debug, Default)]
+struct ScrubDragEntry {
+    dragging: bool,
+    last_dispatched_secs: Option<f64>,
+}
+
+#[derive(Default)]
+struct ScrubDragState {
+    bars: HashMap<SharedString, ScrubDragEntry>,
+}
+
+impl Global for ScrubDragState {}
+
 /// Interactive click-and-drag video progress / seek scrubber bar.
 pub fn video_scrub_bar(
     id: SharedString,
@@ -1090,11 +1154,10 @@ pub fn video_scrub_bar(
     let bounds_measure = Rc::clone(&bounds_cell);
     let bounds_down = Rc::clone(&bounds_cell);
     let bounds_move = bounds_cell;
-    let last_seek: Rc<Cell<Option<f64>>> = Rc::new(Cell::new(Some(scrub_fraction_to_secs(
-        progress,
-        duration_secs,
-    ))));
-    let last_seek_down = Rc::clone(&last_seek);
+    let id_down = id.clone();
+    let id_move = id.clone();
+    let id_up = id.clone();
+    let id_up_out = id.clone();
     let on_seek: SeekCallback = Rc::new(on_seek);
     let on_seek_move = Rc::clone(&on_seek);
 
@@ -1118,21 +1181,61 @@ pub fn video_scrub_bar(
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
             cx.stop_propagation();
-            if let Some(secs) = seek_at(ev.position.x, bounds_down.get(), duration_secs) {
-                last_seek_down.set(Some(secs));
+            let secs = seek_at(ev.position.x, bounds_down.get(), duration_secs);
+            let state = cx.default_global::<ScrubDragState>();
+            if state.bars.len() > 64 && !state.bars.contains_key(&id_down) {
+                state.bars.retain(|_, entry| entry.dragging);
+            }
+            state.bars.insert(
+                id_down.clone(),
+                ScrubDragEntry {
+                    dragging: true,
+                    last_dispatched_secs: secs,
+                },
+            );
+            if let Some(secs) = secs {
                 on_seek(secs, window, cx);
             }
         })
         .on_mouse_move(move |ev: &MouseMoveEvent, window, cx| {
-            if ev.pressed_button == Some(MouseButton::Left)
-                && let Some(secs) = seek_at(ev.position.x, bounds_move.get(), duration_secs)
-                && should_dispatch_scrub_seek(last_seek.get(), secs)
-            {
-                last_seek.set(Some(secs));
-                on_seek_move(secs, window, cx);
+            let next_secs = {
+                let Some(entry) = cx
+                    .try_global::<ScrubDragState>()
+                    .and_then(|state| state.bars.get(&id_move).copied())
+                else {
+                    return;
+                };
+                if !entry.dragging {
+                    return;
+                }
+                if ev.pressed_button != Some(MouseButton::Left) {
+                    cx.global_mut::<ScrubDragState>().bars.remove(&id_move);
+                    return;
+                }
+                let Some(secs) = seek_at(ev.position.x, bounds_move.get(), duration_secs) else {
+                    return;
+                };
+                if !should_dispatch_scrub_seek(entry.last_dispatched_secs, secs) {
+                    return;
+                }
+                if let Some(slot) = cx.global_mut::<ScrubDragState>().bars.get_mut(&id_move) {
+                    slot.last_dispatched_secs = Some(secs);
+                }
+                secs
+            };
+            on_seek_move(next_secs, window, cx);
+        })
+        .on_mouse_up(MouseButton::Left, move |_: &MouseUpEvent, _, cx| {
+            cx.stop_propagation();
+            if cx.has_global::<ScrubDragState>() {
+                cx.global_mut::<ScrubDragState>().bars.remove(&id_up);
             }
         })
-        .on_click(|_, _, cx| cx.stop_propagation())
+        .on_mouse_up_out(MouseButton::Left, move |_: &MouseUpEvent, _, cx| {
+            if cx.has_global::<ScrubDragState>() {
+                cx.global_mut::<ScrubDragState>().bars.remove(&id_up_out);
+            }
+        })
         .child(
             div()
                 .w_full()
@@ -1223,6 +1326,7 @@ pub(crate) fn seed_inline_video_for_test(
     mgr.active = Some(ActiveInlineVideo {
         generation,
         tick_gen: 0,
+        owner_window: None,
         file_id: meta.file_id.clone(),
         meta: Rc::new(meta),
         loading,
@@ -1290,6 +1394,7 @@ mod tests {
             inline_in_viewport: true,
             confirmed_inline_visible: true,
             pip_engaged: false,
+            owner_window: None,
             settle_until: None,
         });
         assert_eq!(mgr.active.as_ref().unwrap().file_id, "F_VID_1");
@@ -1309,6 +1414,7 @@ mod tests {
             inline_in_viewport: true,
             confirmed_inline_visible: true,
             pip_engaged: false,
+            owner_window: None,
             settle_until: None,
         });
         assert_eq!(mgr.stop_matching("F_VID_1"), None);
@@ -1409,6 +1515,7 @@ mod tests {
             inline_in_viewport: true,
             confirmed_inline_visible: true,
             pip_engaged: false,
+            owner_window: None,
             settle_until: None,
         });
 
@@ -1762,5 +1869,302 @@ mod tests {
             let _ = window.draw(cx);
             assert_ne!(last_epoch.get(), 0);
         });
+    }
+
+    #[gpui::test]
+    fn video_scrub_bar_ignores_stray_drag_and_coalesces_rapid_drag_across_rerenders(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+
+        use gpui::{Context, IntoElement, Modifiers, Render, point};
+
+        struct ScrubHost {
+            seeks: Rc<RefCell<Vec<f64>>>,
+        }
+        impl Render for ScrubHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let seeks = Rc::clone(&self.seeks);
+                div()
+                    .id("scrub-test-wrap")
+                    .debug_selector(|| "scrub-test-wrap".to_owned())
+                    .w(px(200.))
+                    .h(px(20.))
+                    .flex()
+                    .items_center()
+                    .child(video_scrub_bar(
+                        SharedString::from("test-scrub-bar"),
+                        // Intentionally keep stale progress = 0.0 across redraws to simulate
+                        // async AVPlayer::seek while dragging.
+                        0.0,
+                        5.0,
+                        gpui::hsla(0., 0., 0.3, 1.),
+                        gpui::hsla(0., 0., 1., 1.),
+                        move |secs, _, _| {
+                            seeks.borrow_mut().push(secs);
+                        },
+                    ))
+            }
+        }
+
+        let seeks = Rc::new(RefCell::new(Vec::<f64>::new()));
+        let host_seeks = Rc::clone(&seeks);
+        let (host, vcx) = cx.add_window_view(move |_, _| ScrubHost { seeks: host_seeks });
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let bounds = vcx.debug_bounds("scrub-test-wrap").expect("scrub bounds");
+        let pt_at = |dx: f32| point(bounds.origin.x + px(dx), bounds.center().y);
+
+        // 1. Stray left-button drag across the scrub bar without mouse-down on it must NOT seek.
+        vcx.simulate_mouse_move(pt_at(100.), Some(MouseButton::Left), Modifiers::default());
+        vcx.simulate_mouse_move(pt_at(140.), Some(MouseButton::Left), Modifiers::default());
+        assert!(
+            seeks.borrow().is_empty(),
+            "stray drag across scrub bar must be ignored"
+        );
+
+        // 2. Mouse-down initiates drag and dispatches initial seek (40/200 * 5.0s = 1.0s).
+        vcx.simulate_mouse_down(pt_at(40.), MouseButton::Left, Modifiers::default());
+        assert_eq!(seeks.borrow().len(), 1);
+        assert!((seeks.borrow()[0] - 1.0).abs() < 0.02);
+
+        // Re-render with stale progress=0.0, then drag by 1px (0.025s < 0.05s): must coalesce!
+        vcx.update(|window, cx| {
+            host.update(cx, |_, cx| cx.notify());
+            let _ = window.draw(cx);
+        });
+        vcx.simulate_mouse_move(pt_at(41.), Some(MouseButton::Left), Modifiers::default());
+        assert_eq!(
+            seeks.borrow().len(),
+            1,
+            "sub-50ms drag delta must coalesce even after re-render with stale progress"
+        );
+
+        // Drag by 3px total from last dispatch (0.075s >= 0.05s): must dispatch!
+        vcx.update(|window, cx| {
+            host.update(cx, |_, cx| cx.notify());
+            let _ = window.draw(cx);
+        });
+        vcx.simulate_mouse_move(pt_at(43.), Some(MouseButton::Left), Modifiers::default());
+        assert_eq!(seeks.borrow().len(), 2);
+        assert!((seeks.borrow()[1] - 1.075).abs() < 0.02);
+
+        // 3. Mouse-up ends drag; subsequent held-button move must be ignored.
+        vcx.simulate_mouse_up(pt_at(43.), MouseButton::Left, Modifiers::default());
+        vcx.simulate_mouse_move(pt_at(160.), Some(MouseButton::Left), Modifiers::default());
+        assert_eq!(
+            seeks.borrow().len(),
+            2,
+            "drag must stop dispatching seeks after mouse-up"
+        );
+    }
+
+    #[gpui::test]
+    fn media_root_tracks_multiple_windows_independently(cx: &mut gpui::TestAppContext) {
+        use gpui::{AppContext as _, Context, Entity, IntoElement, Render, StyleRefinement};
+
+        struct CachedPane(Rc<Cell<u32>>);
+        impl Render for CachedPane {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0.set(self.0.get() + 1);
+                div().size_full()
+            }
+        }
+        struct WindowRoot(Entity<CachedPane>);
+        impl Render for WindowRoot {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .child(
+                        canvas(
+                            |_, window, cx| inline_video_begin_paint(window, cx),
+                            |_, epoch, window, cx| inline_video_finish_paint(epoch, window, cx),
+                        )
+                        .absolute()
+                        .size_0(),
+                    )
+                    .child(
+                        self.0
+                            .clone()
+                            .cached(StyleRefinement::default().size_full()),
+                    )
+            }
+        }
+
+        let pane1_renders = Rc::new(Cell::new(0u32));
+        let p1 = Rc::clone(&pane1_renders);
+        let win1 = cx.add_window(move |_, cx| WindowRoot(cx.new(|_| CachedPane(p1))));
+
+        let pane2_renders = Rc::new(Cell::new(0u32));
+        let p2 = Rc::clone(&pane2_renders);
+        let win2 = cx.add_window(move |_, cx| WindowRoot(cx.new(|_| CachedPane(p2))));
+
+        {
+            let mut vcx1 = gpui::VisualTestContext::from_window(win1.into(), cx);
+            vcx1.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        }
+        {
+            let mut vcx2 = gpui::VisualTestContext::from_window(win2.into(), cx);
+            vcx2.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        }
+        assert_eq!(pane1_renders.get(), 1);
+        assert_eq!(pane2_renders.get(), 1);
+
+        let root1_notified = Rc::new(Cell::new(0u32));
+        let root2_notified = Rc::new(Cell::new(0u32));
+        let r1 = Rc::clone(&root1_notified);
+        let r2 = Rc::clone(&root2_notified);
+        let (_w1, _w2) = cx.update(|cx| {
+            let root1 = win1
+                .update(cx, |_, _, cx| cx.entity())
+                .expect("root1 entity");
+            let root2 = win2
+                .update(cx, |_, _, cx| cx.entity())
+                .expect("root2 entity");
+            assert_eq!(cx.global::<MediaRoot>().views.len(), 2);
+            let w1 = cx.observe(&root1, move |_, _| r1.set(r1.get() + 1));
+            let w2 = cx.observe(&root2, move |_, _| r2.set(r2.get() + 1));
+            (w1, w2)
+        });
+
+        {
+            let mut vcx1 = gpui::VisualTestContext::from_window(win1.into(), cx);
+            vcx1.update(|window, cx| {
+                refresh_media_views(window, cx);
+                let _ = window.draw(cx);
+            });
+        }
+        {
+            let mut vcx2 = gpui::VisualTestContext::from_window(win2.into(), cx);
+            vcx2.update(|window, cx| {
+                refresh_media_views(window, cx);
+                let _ = window.draw(cx);
+            });
+        }
+
+        assert_eq!(
+            root1_notified.get(),
+            1,
+            "window 1 root must remain registered"
+        );
+        assert_eq!(
+            root2_notified.get(),
+            1,
+            "window 2 root must remain registered"
+        );
+        assert_eq!(
+            pane1_renders.get(),
+            1,
+            "window 1 cached pane must stay untouched"
+        );
+        assert_eq!(
+            pane2_renders.get(),
+            1,
+            "window 2 cached pane must stay untouched"
+        );
+    }
+
+    #[gpui::test]
+    fn secondary_window_paint_does_not_corrupt_primary_window_inline_visibility(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{Context, IntoElement, Render};
+
+        struct PaintProbeRoot {
+            last_epoch: Rc<Cell<u64>>,
+        }
+        impl Render for PaintProbeRoot {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let last_epoch = Rc::clone(&self.last_epoch);
+                div().size_full().child(
+                    canvas(
+                        move |_, window, cx| {
+                            let epoch = inline_video_begin_paint(window, cx);
+                            last_epoch.set(epoch);
+                            epoch
+                        },
+                        |_, epoch, window, cx| inline_video_finish_paint(epoch, window, cx),
+                    )
+                    .absolute()
+                    .size_0(),
+                )
+            }
+        }
+
+        let win1_epoch = Rc::new(Cell::new(u64::MAX));
+        let w1_ep = Rc::clone(&win1_epoch);
+        let win1 = cx.add_window(move |_, _| PaintProbeRoot { last_epoch: w1_ep });
+
+        let win2_epoch = Rc::new(Cell::new(u64::MAX));
+        let w2_ep = Rc::clone(&win2_epoch);
+        let win2 = cx.add_window(move |_, _| PaintProbeRoot { last_epoch: w2_ep });
+
+        // Seed an actively rendering inline video owned by window 1, currently confirmed visible.
+        let win1_id = win1.window_id();
+        cx.update(|cx| {
+            seed_inline_video_for_test(test_meta("F_WIN1_ONLY"), true, true, cx);
+            cx.global_mut::<InlineVideoManager>()
+                .active
+                .as_mut()
+                .expect("seeded active video")
+                .owner_window = Some(win1_id);
+        });
+
+        // Redrawing window 2 (which has no inline video card) must NOT bump paint_epoch or flip
+        // confirmed_inline_visible to false for window 1's video.
+        {
+            let mut vcx2 = gpui::VisualTestContext::from_window(win2.into(), cx);
+            vcx2.update(|window, cx| {
+                let _ = window.draw(cx);
+                assert_eq!(
+                    win2_epoch.get(),
+                    0,
+                    "non-owner window must not advance paint_epoch"
+                );
+                // Even a direct finish_paint call from window 2 with a non-zero epoch must be ignored.
+                inline_video_finish_paint(99, window, cx);
+                let active = cx
+                    .global::<InlineVideoManager>()
+                    .active
+                    .as_ref()
+                    .expect("active video");
+                assert!(
+                    active.confirmed_inline_visible,
+                    "secondary window redraw must not corrupt primary window confirmed_inline_visible"
+                );
+                assert!(
+                    active_pip_video(false, cx).is_none(),
+                    "secondary window redraw must not falsely engage PiP"
+                );
+            });
+        }
+
+        // Redrawing window 1 (the actual owner) without the card DOES advance paint_epoch and
+        // transitions confirmed_inline_visible to false.
+        {
+            let mut vcx1 = gpui::VisualTestContext::from_window(win1.into(), cx);
+            vcx1.update(|window, cx| {
+                let _ = window.draw(cx);
+                assert_ne!(
+                    win1_epoch.get(),
+                    0,
+                    "owner window must advance paint_epoch while actively rendering"
+                );
+                let active = cx
+                    .global::<InlineVideoManager>()
+                    .active
+                    .as_ref()
+                    .expect("active video");
+                assert!(
+                    !active.confirmed_inline_visible,
+                    "owner window redraw without card must mark confirmed_inline_visible false"
+                );
+            });
+        }
     }
 }

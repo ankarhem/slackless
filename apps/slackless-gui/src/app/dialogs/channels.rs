@@ -2,6 +2,340 @@
 
 use super::super::*;
 
+/// Stateful body for the "Create a channel" dialog so typing in the name input
+/// immediately re-renders the normalized `#slug` preview without clicking elsewhere.
+struct CreateChannelDialogView {
+    app: gpui::WeakEntity<App>,
+    name_state: Entity<TextareaState>,
+    purpose_state: Entity<TextareaState>,
+    is_private: bool,
+    _sub: Subscription,
+}
+
+impl Render for CreateChannelDialogView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let m = preferences::control_metrics(cx);
+        let theme = cx.theme();
+        let (input_border, muted, bg, fg, accent) = (
+            theme.input,
+            theme.muted_foreground,
+            theme.background,
+            theme.foreground,
+            theme.sidebar_accent,
+        );
+        let private_now = self.is_private;
+        let raw_name = self.name_state.read(cx).value().to_string();
+        let slug = channel_details::normalize_channel_slug(&raw_name);
+        let preview = if slug.is_empty() {
+            String::new()
+        } else if private_now {
+            format!("Will create private channel #{slug}")
+        } else {
+            format!("Will create public channel #{slug}")
+        };
+        let slug_dbg = slug.clone();
+
+        v_flex()
+            .gap_3()
+            .p_4()
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(muted)
+                            .child("Name"),
+                    )
+                    .child(preferences::text_input_box(&self.name_state, false, cx).bg(bg))
+                    .when(!preview.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .debug_selector(move || format!("create-ch-preview-{slug_dbg}"))
+                                .text_xs()
+                                .text_color(muted)
+                                .child(preview),
+                        )
+                    }),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(muted)
+                            .child("Visibility"),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .id("create-ch-public")
+                                    .flex_1()
+                                    .h(m.height)
+                                    .items_center()
+                                    .gap_2()
+                                    .px_3()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(if !private_now { accent } else { input_border })
+                                    .cursor_pointer()
+                                    .text_sm()
+                                    .text_color(fg)
+                                    .child(Icon::new(IconName::Hash).size(px(14.)))
+                                    .child("Public")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.is_private = false;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                h_flex()
+                                    .id("create-ch-private")
+                                    .flex_1()
+                                    .h(m.height)
+                                    .items_center()
+                                    .gap_2()
+                                    .px_3()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(if private_now { accent } else { input_border })
+                                    .cursor_pointer()
+                                    .text_sm()
+                                    .text_color(fg)
+                                    .child(Icon::new(IconName::Lock).size(px(14.)))
+                                    .child("Private")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.is_private = true;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(muted)
+                            .child("Description"),
+                    )
+                    .child(preferences::text_input_box(&self.purpose_state, true, cx).bg(bg)),
+            )
+            .child(
+                h_flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        preferences::form_button(
+                            Button::new("create-ch-cancel").outline().label("Cancel"),
+                            cx,
+                        )
+                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        preferences::form_button(
+                            Button::new("create-ch-submit").primary().label("Create"),
+                            cx,
+                        )
+                        .debug_selector(|| "create-ch-submit".to_owned())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let slug = channel_details::normalize_channel_slug(
+                                this.name_state.read(cx).value().as_ref(),
+                            );
+                            if slug.is_empty() {
+                                actions::notify(
+                                    "Enter a channel name",
+                                    "Channel names use lowercase letters, numbers, and hyphens.",
+                                    window,
+                                    cx,
+                                );
+                                return;
+                            }
+                            let purpose = this.purpose_state.read(cx).value().trim().to_owned();
+                            let is_private = this.is_private;
+                            let app = this.app.clone();
+                            window.close_dialog(cx);
+                            let _ = app.update(cx, |app, cx| {
+                                app.bridge.send(ChannelCommand::CreateChannel {
+                                    name: slug.clone(),
+                                    is_private,
+                                    purpose: (!purpose.is_empty()).then_some(purpose),
+                                });
+                                actions::notify("Creating channel", format!("#{slug}"), window, cx);
+                            });
+                        })),
+                    ),
+            )
+    }
+}
+
+/// Stateful body for the "Add people" dialog so typing in the search filter immediately
+/// re-filters candidates and row selection updates live.
+struct AddPeopleDialogView {
+    app: gpui::WeakEntity<App>,
+    channel: ChannelId,
+    is_dm: bool,
+    existing: HashSet<UserId>,
+    candidates: Vec<(UserId, String, String)>,
+    filter_state: Entity<TextareaState>,
+    selected: Vec<UserId>,
+    _sub: Subscription,
+}
+
+impl Render for AddPeopleDialogView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (muted, bg, fg, hover, accent) = (
+            theme.muted_foreground,
+            theme.background,
+            theme.foreground,
+            theme.accent,
+            theme.sidebar_accent,
+        );
+        let needle = self.filter_state.read(cx).value().trim().to_lowercase();
+        let rows: Vec<_> = self
+            .candidates
+            .iter()
+            .filter(|(_, _, key)| needle.is_empty() || key.contains(&needle))
+            .take(25)
+            .enumerate()
+            .map(|(ix, (uid, name, _))| {
+                let on = self.selected.contains(uid);
+                let uid_click = uid.clone();
+                h_flex()
+                    .id(("add-people-row", ix))
+                    .debug_selector(move || format!("add-people-row-{ix}"))
+                    .items_center()
+                    .justify_between()
+                    .px_3()
+                    .py_1p5()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .when(on, |r| r.bg(accent.opacity(0.18)))
+                    .hover(|r| r.bg(hover))
+                    .child(div().text_sm().text_color(fg).child(name.clone()))
+                    .when(on, |r| {
+                        r.child(Icon::new(IconName::Check).size(px(14.)).text_color(accent))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(pos) = this.selected.iter().position(|id| id == &uid_click) {
+                            this.selected.remove(pos);
+                        } else {
+                            this.selected.push(uid_click.clone());
+                        }
+                        cx.notify();
+                    }))
+            })
+            .collect();
+        let count = self.selected.len();
+        let is_dm = self.is_dm;
+
+        v_flex()
+            .gap_3()
+            .p_4()
+            .child(preferences::search_input_box(&self.filter_state, cx).bg(bg))
+            .child(
+                v_flex()
+                    .id("add-people-list")
+                    .max_h(px(280.))
+                    .overflow_y_scroll()
+                    .gap_0p5()
+                    .when(rows.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .debug_selector(|| "add-people-empty".to_owned())
+                                .py_4()
+                                .text_center()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("No matching people to add."),
+                        )
+                    })
+                    .children(rows),
+            )
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(div().text_xs().text_color(muted).child(if count == 0 {
+                        "Select one or more people".to_owned()
+                    } else {
+                        format!("{count} selected")
+                    }))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                preferences::form_button(
+                                    Button::new("add-people-cancel").outline().label("Cancel"),
+                                    cx,
+                                )
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                            )
+                            .child(
+                                preferences::form_button(
+                                    Button::new("add-people-confirm")
+                                        .debug_selector(|| "add-people-confirm".to_owned())
+                                        .primary()
+                                        .label(if is_dm { "Open group DM" } else { "Add" }),
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        let chosen = this.selected.clone();
+                                        if chosen.is_empty() {
+                                            return;
+                                        }
+                                        let is_dm = this.is_dm;
+                                        let existing = this.existing.clone();
+                                        let ch = this.channel.clone();
+                                        let app = this.app.clone();
+                                        window.close_dialog(cx);
+                                        let _ = app.update(cx, |app, cx| {
+                                            if is_dm {
+                                                let mut users: Vec<UserId> = existing
+                                                    .iter()
+                                                    .filter(|id| **id != app.fixtures.self_user)
+                                                    .cloned()
+                                                    .collect();
+                                                for u in chosen {
+                                                    if !users.contains(&u) {
+                                                        users.push(u);
+                                                    }
+                                                }
+                                                app.bridge.send(ChannelCommand::OpenDm { users });
+                                            } else {
+                                                let n = chosen.len();
+                                                app.bridge.send(ChannelCommand::InviteToChannel {
+                                                    channel: ch,
+                                                    users: chosen,
+                                                });
+                                                actions::notify(
+                                                    "Added people",
+                                                    format!(
+                                                        "Invited {n} {} to channel",
+                                                        if n == 1 { "person" } else { "people" }
+                                                    ),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                        });
+                                    },
+                                )),
+                            ),
+                    ),
+            )
+    }
+}
+
 impl App {
     /// Open Slack's "Create a channel" dialog (`conversations.create` + optional purpose).
     pub(in crate::app) fn open_create_channel(
@@ -10,197 +344,36 @@ impl App {
         cx: &mut Context<Self>,
     ) {
         let this = cx.weak_entity();
-        let name_state = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .placeholder("e.g. plan-budget")
-                .auto_grow(1, 1)
+        let view = cx.new(|cx| {
+            let name_state = cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .placeholder("e.g. plan-budget")
+                    .auto_grow(1, 1)
+            });
+            let purpose_state = cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .placeholder("What is this channel about? (optional)")
+                    .auto_grow(1, 3)
+            });
+            let _sub = cx.subscribe(&name_state, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            });
+            CreateChannelDialogView {
+                app: this,
+                name_state,
+                purpose_state,
+                is_private: false,
+                _sub,
+            }
         });
-        let purpose_state = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .placeholder("What is this channel about? (optional)")
-                .auto_grow(1, 3)
-        });
-        let is_private = cx.new(|_| false);
-        let initial_focus = name_state.read(cx).focus_handle(cx);
-        crate::ui::open_dialog_focused(window, cx, initial_focus, move |dialog, _, cx| {
-            let m = preferences::control_metrics(cx);
-            let theme = cx.theme();
-            let (input_border, muted, bg, fg, accent) = (
-                theme.input,
-                theme.muted_foreground,
-                theme.background,
-                theme.foreground,
-                theme.sidebar_accent,
-            );
-            let private_now = *is_private.read(cx);
-            let raw_name = name_state.read(cx).value().to_string();
-            let slug = channel_details::normalize_channel_slug(&raw_name);
-            let preview = if slug.is_empty() {
-                String::new()
-            } else if private_now {
-                format!("Will create private channel #{slug}")
-            } else {
-                format!("Will create public channel #{slug}")
-            };
-            let (name_s, purpose_s, priv_s, this_create) = (
-                name_state.clone(),
-                purpose_state.clone(),
-                is_private.clone(),
-                this.clone(),
-            );
-            let priv_pub = is_private.clone();
-            let priv_prv = is_private.clone();
-            dialog.title("Create a channel").w(px(460.)).child(
-                v_flex()
-                    .gap_3()
-                    .p_4()
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(muted)
-                                    .child("Name"),
-                            )
-                            .child(preferences::text_input_box(&name_state, false, cx).bg(bg))
-                            .when(!preview.is_empty(), |col| {
-                                col.child(div().text_xs().text_color(muted).child(preview))
-                            }),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(muted)
-                                    .child("Visibility"),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .child(
-                                        h_flex()
-                                            .id("create-ch-public")
-                                            .flex_1()
-                                            .h(m.height)
-                                            .items_center()
-                                            .gap_2()
-                                            .px_3()
-                                            .rounded_md()
-                                            .border_1()
-                                            .border_color(if !private_now {
-                                                accent
-                                            } else {
-                                                input_border
-                                            })
-                                            .cursor_pointer()
-                                            .text_sm()
-                                            .text_color(fg)
-                                            .child(Icon::new(IconName::Hash).size(px(14.)))
-                                            .child("Public")
-                                            .on_click(move |_, _, cx| {
-                                                priv_pub.update(cx, |v, cx| {
-                                                    *v = false;
-                                                    cx.notify();
-                                                });
-                                            }),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .id("create-ch-private")
-                                            .flex_1()
-                                            .h(m.height)
-                                            .items_center()
-                                            .gap_2()
-                                            .px_3()
-                                            .rounded_md()
-                                            .border_1()
-                                            .border_color(if private_now {
-                                                accent
-                                            } else {
-                                                input_border
-                                            })
-                                            .cursor_pointer()
-                                            .text_sm()
-                                            .text_color(fg)
-                                            .child(Icon::new(IconName::Lock).size(px(14.)))
-                                            .child("Private")
-                                            .on_click(move |_, _, cx| {
-                                                priv_prv.update(cx, |v, cx| {
-                                                    *v = true;
-                                                    cx.notify();
-                                                });
-                                            }),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(muted)
-                                    .child("Description"),
-                            )
-                            .child(preferences::text_input_box(&purpose_state, true, cx).bg(bg)),
-                    )
-                    .child(
-                        h_flex()
-                            .justify_end()
-                            .gap_2()
-                            .child(
-                                preferences::form_button(
-                                    Button::new("create-ch-cancel").outline().label("Cancel"),
-                                    cx,
-                                )
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
-                            )
-                            .child(
-                                preferences::form_button(
-                                    Button::new("create-ch-submit").primary().label("Create"),
-                                    cx,
-                                )
-                                .debug_selector(|| "create-ch-submit".to_owned())
-                                .on_click(move |_, window, cx| {
-                                        let slug = channel_details::normalize_channel_slug(
-                                            name_s.read(cx).value().as_ref(),
-                                        );
-                                        if slug.is_empty() {
-                                            actions::notify(
-                                                "Enter a channel name",
-                                                "Channel names use lowercase letters, numbers, and hyphens.",
-                                                window,
-                                                cx,
-                                            );
-                                            return;
-                                        }
-                                        let purpose =
-                                            purpose_s.read(cx).value().trim().to_owned();
-                                        let is_private = *priv_s.read(cx);
-                                        window.close_dialog(cx);
-                                        let _ = this_create.update(cx, |app, cx| {
-                                            app.bridge.send(ChannelCommand::CreateChannel {
-                                                name: slug.clone(),
-                                                is_private,
-                                                purpose: (!purpose.is_empty()).then_some(purpose),
-                                            });
-                                            actions::notify(
-                                                "Creating channel",
-                                                format!("#{slug}"),
-                                                window,
-                                                cx,
-                                            );
-                                        });
-                                    }),
-                            ),
-                    ),
-            )
+        let initial_focus = view.read(cx).name_state.read(cx).focus_handle(cx);
+        crate::ui::open_dialog_focused(window, cx, initial_focus, move |dialog, _, _| {
+            dialog
+                .title("Create a channel")
+                .w(px(460.))
+                .child(view.clone())
         });
     }
 
@@ -248,177 +421,36 @@ impl App {
                 (u.id.clone(), name, key)
             })
             .collect();
-        let filter_state = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .placeholder("Search people by name…")
-                .auto_grow(1, 1)
-        });
-        let selected = cx.new(|_| Vec::<UserId>::new());
-        let initial_focus = filter_state.read(cx).focus_handle(cx);
         let title = if is_dm {
             "Add people to this DM".to_owned()
         } else {
             format!("Add people to {}", self.label(&channel))
         };
-        crate::ui::open_dialog_focused(window, cx, initial_focus, move |dialog, _, cx| {
-            let theme = cx.theme();
-            let (muted, bg, fg, hover, accent) = (
-                theme.muted_foreground,
-                theme.background,
-                theme.foreground,
-                theme.accent,
-                theme.sidebar_accent,
-            );
-            let needle = filter_state.read(cx).value().trim().to_lowercase();
-            let picked = selected.read(cx).clone();
-            let rows: Vec<_> = candidates
-                .iter()
-                .filter(|(_, _, key)| needle.is_empty() || key.contains(&needle))
-                .take(25)
-                .enumerate()
-                .map(|(ix, (uid, name, _))| {
-                    let on = picked.contains(uid);
-                    let uid_click = uid.clone();
-                    let sel_click = selected.clone();
-                    h_flex()
-                        .id(("add-people-row", ix))
-                        .debug_selector(move || format!("add-people-row-{ix}"))
-                        .items_center()
-                        .justify_between()
-                        .px_3()
-                        .py_1p5()
-                        .rounded_sm()
-                        .cursor_pointer()
-                        .when(on, |r| r.bg(accent.opacity(0.18)))
-                        .hover(|r| r.bg(hover))
-                        .child(div().text_sm().text_color(fg).child(name.clone()))
-                        .when(on, |r| {
-                            r.child(Icon::new(IconName::Check).size(px(14.)).text_color(accent))
-                        })
-                        .on_click(move |_, _, cx| {
-                            sel_click.update(cx, |list, cx| {
-                                if let Some(pos) = list.iter().position(|id| id == &uid_click) {
-                                    list.remove(pos);
-                                } else {
-                                    list.push(uid_click.clone());
-                                }
-                                cx.notify();
-                            });
-                        })
-                })
-                .collect();
-            let count = picked.len();
-            let (sel_submit, ch_submit, this_submit, existing_submit) = (
-                selected.clone(),
-                channel.clone(),
-                this.clone(),
-                existing.clone(),
-            );
-            dialog.title(title.clone()).w(px(440.)).child(
-                v_flex()
-                    .gap_3()
-                    .p_4()
-                    .child(preferences::search_input_box(&filter_state, cx).bg(bg))
-                    .child(
-                        v_flex()
-                            .id("add-people-list")
-                            .max_h(px(280.))
-                            .overflow_y_scroll()
-                            .gap_0p5()
-                            .when(rows.is_empty(), |col| {
-                                col.child(
-                                    div()
-                                        .py_4()
-                                        .text_center()
-                                        .text_xs()
-                                        .text_color(muted)
-                                        .child("No matching people to add."),
-                                )
-                            })
-                            .children(rows),
-                    )
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .child(div().text_xs().text_color(muted).child(if count == 0 {
-                                "Select one or more people".to_owned()
-                            } else {
-                                format!("{count} selected")
-                            }))
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .child(
-                                        preferences::form_button(
-                                            Button::new("add-people-cancel")
-                                                .outline()
-                                                .label("Cancel"),
-                                            cx,
-                                        )
-                                        .on_click(|_, window, cx| window.close_dialog(cx)),
-                                    )
-                                    .child(
-                                        preferences::form_button(
-                                            Button::new("add-people-confirm")
-                                                .debug_selector(|| "add-people-confirm".to_owned())
-                                                .primary()
-                                                .label(if is_dm { "Open group DM" } else { "Add" }),
-                                            cx,
-                                        )
-                                        .on_click(
-                                            move |_, window, cx| {
-                                                let chosen = sel_submit.read(cx).clone();
-                                                if chosen.is_empty() {
-                                                    return;
-                                                }
-                                                window.close_dialog(cx);
-                                                let _ = this_submit.update(cx, |app, cx| {
-                                                    if is_dm {
-                                                        let mut users: Vec<UserId> =
-                                                            existing_submit
-                                                                .iter()
-                                                                .filter(|id| {
-                                                                    **id != app.fixtures.self_user
-                                                                })
-                                                                .cloned()
-                                                                .collect();
-                                                        for u in chosen {
-                                                            if !users.contains(&u) {
-                                                                users.push(u);
-                                                            }
-                                                        }
-                                                        app.bridge
-                                                            .send(ChannelCommand::OpenDm { users });
-                                                    } else {
-                                                        let n = chosen.len();
-                                                        app.bridge.send(
-                                                            ChannelCommand::InviteToChannel {
-                                                                channel: ch_submit.clone(),
-                                                                users: chosen,
-                                                            },
-                                                        );
-                                                        actions::notify(
-                                                            "Added people",
-                                                            format!(
-                                                                "Invited {n} {} to channel",
-                                                                if n == 1 {
-                                                                    "person"
-                                                                } else {
-                                                                    "people"
-                                                                }
-                                                            ),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    }
-                                                });
-                                            },
-                                        ),
-                                    ),
-                            ),
-                    ),
-            )
+        let view = cx.new(|cx| {
+            let filter_state = cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .placeholder("Search people by name…")
+                    .auto_grow(1, 1)
+            });
+            let _sub = cx.subscribe(&filter_state, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            });
+            AddPeopleDialogView {
+                app: this,
+                channel,
+                is_dm,
+                existing,
+                candidates,
+                filter_state,
+                selected: Vec::new(),
+                _sub,
+            }
+        });
+        let initial_focus = view.read(cx).filter_state.read(cx).focus_handle(cx);
+        crate::ui::open_dialog_focused(window, cx, initial_focus, move |dialog, _, _| {
+            dialog.title(title.clone()).w(px(440.)).child(view.clone())
         });
     }
 
@@ -668,7 +700,10 @@ impl App {
                     purpose: purpose.clone(),
                 });
             }
-            ChannelDetailsEvent::StartHuddle => self.start_huddle(window, cx),
+            ChannelDetailsEvent::StartHuddle(channel) => {
+                window.close_dialog(cx);
+                self.start_huddle_in(channel.clone(), window, cx);
+            }
             ChannelDetailsEvent::SetNotifyLevel { channel, level } => {
                 self.bridge.send(ChannelCommand::SetNotifyLevel {
                     channel: channel.clone(),
@@ -1197,5 +1232,217 @@ impl App {
                         ),
                 )
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::sync::Mutex;
+
+    use gpui_kit::base::Root;
+    use slackless_core::auth::Session;
+    use slackless_core::store::Store;
+    use slackless_core::types::{TeamId, User};
+
+    use super::*;
+
+    fn mount_app(
+        fixtures: Fixtures,
+        bridge: CoreBridge,
+        cx: &mut gpui::TestAppContext,
+    ) -> (Entity<App>, &mut gpui::VisualTestContext) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+        let slot: Rc<RefCell<Option<Entity<App>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new(Arc::new(fixtures), bridge, window, cx);
+            *slot_in.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = slot.borrow_mut().take().expect("App");
+        (app, vcx)
+    }
+
+    #[::gpui::test]
+    fn create_channel_slug_preview_and_add_people_filter_rerender_while_typing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut fx = fixtures::load();
+        let target_ch = fx.channels[0].id.clone();
+        let self_user = fx.self_user.clone();
+        fx.users_mut().clear();
+        fx.users_mut().extend([
+            User {
+                id: self_user,
+                name: "me".into(),
+                real_name: Some("Self User".into()),
+                ..Default::default()
+            },
+            User {
+                id: UserId::from("U_ZARA_UNIQ"),
+                name: "zara.quinn".into(),
+                real_name: Some("Zara Quinn".into()),
+                ..Default::default()
+            },
+            User {
+                id: UserId::from("U_MILO_UNIQ"),
+                name: "milo.hart".into(),
+                real_name: Some("Milo Hart".into()),
+                ..Default::default()
+            },
+        ]);
+        let (app, vcx) = mount_app(fx, CoreBridge::offline(), cx);
+
+        // 1. Create channel dialog: typing updates the `#slug` preview without clicking anything.
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| app.open_create_channel(window, cx));
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("create-ch-preview-plan-budget").is_none(),
+            "slug preview must be absent before typing"
+        );
+        vcx.simulate_input("Plan Budget");
+        vcx.run_until_parked();
+        assert!(
+            vcx.debug_bounds("create-ch-preview-plan-budget").is_some(),
+            "typing in Create Channel must immediately re-render the normalized #plan-budget preview"
+        );
+        vcx.update(|window, cx| window.close_dialog(cx));
+
+        // 2. Add people dialog: typing immediately filters candidate rows without clicking anything.
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.open_add_people(target_ch.clone(), window, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("add-people-row-0").is_some()
+                && vcx.debug_bounds("add-people-row-1").is_some(),
+            "both candidates must initially render in Add People"
+        );
+        vcx.simulate_input("zara");
+        vcx.run_until_parked();
+        assert!(
+            vcx.debug_bounds("add-people-row-0").is_some(),
+            "matching candidate must stay visible after typing filter"
+        );
+        assert!(
+            vcx.debug_bounds("add-people-row-1").is_none(),
+            "non-matching candidate must disappear immediately after typing filter"
+        );
+        vcx.simulate_input("_nomatch");
+        vcx.run_until_parked();
+        assert!(
+            vcx.debug_bounds("add-people-row-0").is_none()
+                && vcx.debug_bounds("add-people-empty").is_some(),
+            "unmatched filter must immediately show the empty state"
+        );
+    }
+
+    #[::gpui::test]
+    fn channel_details_start_huddle_closes_dialog_and_targets_dialog_channel(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let team_id = TeamId::from("T0HUD");
+        let c1 = ChannelId::from("C0ONE");
+        let c2 = ChannelId::from("C0TWO");
+        let (bridge, core) = cx.update(|cx| {
+            let mut store = Store::open_in_memory().expect("in-memory store");
+            store
+                .upsert_team(
+                    &team_id,
+                    &Team {
+                        id: team_id.clone(),
+                        name: "Huddle Co".into(),
+                        domain: "huddleco".into(),
+                        ..Default::default()
+                    },
+                )
+                .expect("upsert team");
+            for (id, name) in [(&c1, "general"), (&c2, "ops")] {
+                store
+                    .upsert_conversation(
+                        &team_id,
+                        &Conversation {
+                            id: id.clone(),
+                            name: Some(name.into()),
+                            is_channel: true,
+                            is_member: true,
+                            ..Default::default()
+                        },
+                    )
+                    .expect("upsert channel");
+            }
+            let session = Session {
+                team_id: team_id.clone(),
+                user_id: UserId::from("U0ME"),
+                workspace_url: "https://huddleco.slack.com".into(),
+                xoxc_token: "xoxc-test".into(),
+                d_cookie: "xoxd-test".into(),
+            };
+            CoreBridge::test_harness(session, Arc::new(Mutex::new(store)), cx)
+        });
+        let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+        let (app, vcx) = mount_app(fx, bridge, cx);
+        let _ = core.drain_commands();
+
+        // Active channel is C1; open Channel Details for C2 and click Huddle.
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.select(c1.clone(), cx);
+                assert_eq!(app.channel, c1);
+                app.open_channel_details(&c2, channel_details::DetailsTab::About, window, cx);
+            });
+            let _ = window.draw(cx);
+            assert!(
+                window.has_active_dialog(cx),
+                "Channel Details dialog must be open"
+            );
+        });
+        let _ = core.drain_commands();
+
+        let huddle_pt = vcx
+            .debug_bounds("details-huddle")
+            .expect("details-huddle button")
+            .center();
+        vcx.simulate_click(huddle_pt, gpui::Modifiers::default());
+        vcx.run_until_parked();
+
+        vcx.update(|window, cx| {
+            assert!(
+                !window.has_active_dialog(cx),
+                "clicking Huddle in Channel Details must close the dialog"
+            );
+            assert_eq!(
+                app.read(cx)
+                    .huddle_session
+                    .as_ref()
+                    .map(|s| s.channel.clone()),
+                Some(c2.clone()),
+                "huddle session must target C2 rather than active channel C1"
+            );
+        });
+        let cmds = core.drain_commands();
+        assert!(
+            cmds.iter().any(|cmd| matches!(
+                cmd,
+                Command::Huddle(HuddleCommand::Join { channel, .. }) if channel == &c2
+            )),
+            "StartHuddle from C2's details must emit HuddleCommand::Join for C2, got: {cmds:?}"
+        );
+        assert!(
+            !cmds.iter().any(|cmd| matches!(
+                cmd,
+                Command::Huddle(HuddleCommand::Join { channel, .. }) if channel == &c1
+            )),
+            "StartHuddle must NOT target active channel C1, got: {cmds:?}"
+        );
     }
 }

@@ -113,6 +113,7 @@ impl SearchView {
     ) {
         self.query = query.trim().to_owned();
         self.filters = filters;
+        self.rebuild_tab_caches();
         self.tab = SearchTab::Messages;
         self.source = if self.remote_auto && !self.fixtures.sample {
             SearchSource::Remote
@@ -132,6 +133,46 @@ impl SearchView {
         if self.has_active_query() {
             self.run_local(cx);
             cx.notify();
+        }
+    }
+
+    /// Human-readable label for the active search: raw query text when non-empty, or the
+    /// formatted filter-chip summary when searching by structured filters alone.
+    pub(super) fn display_query(&self) -> String {
+        let trimmed = self.query.trim();
+        if !trimmed.is_empty() {
+            trimmed.to_owned()
+        } else {
+            self.remote_query_string()
+        }
+    }
+
+    /// Free-text search terms with Slack modifiers (`in:`, `from:`, `has:`, etc.) stripped.
+    pub(super) fn free_text_query(&self) -> String {
+        SearchQuery::parse(&self.query).terms.join(" ")
+    }
+
+    /// Recompute cached client-side tab matches (Channels / People / DMs) and parsed free-text
+    /// terms once per query or fixture update instead of on every `render()` frame.
+    pub(super) fn rebuild_tab_caches(&mut self) {
+        let parsed = SearchQuery::parse(&self.query);
+        self.cached_free_terms = parsed
+            .terms
+            .iter()
+            .map(|t| t.trim().to_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+        self.cached_channels = self.matching_channels().into_iter().cloned().collect();
+        self.cached_people = self.matching_people().into_iter().cloned().collect();
+        self.cached_dms = self.matching_dms().into_iter().cloned().collect();
+        self.cached_query = self.query.clone();
+        self.cached_fixtures = Arc::clone(&self.fixtures);
+    }
+
+    /// Refresh tab caches only if `query` or `fixtures` changed outside the public setters.
+    pub(super) fn ensure_tab_caches(&mut self) {
+        if self.cached_query != self.query || !Arc::ptr_eq(&self.cached_fixtures, &self.fixtures) {
+            self.rebuild_tab_caches();
         }
     }
 
@@ -242,7 +283,7 @@ impl SearchView {
         self.local_loading = true;
         let sort = self.sort;
         let mode = self.mode;
-        let query = self.query.clone();
+        let transcript_query = parsed.terms.join(" ");
         let embedder_override = self.semantic_embedder_override.clone();
         let index_override = self.semantic_index_override.clone();
         cx.spawn(async move |this, cx| {
@@ -326,7 +367,7 @@ impl SearchView {
                                 &targets,
                                 idx,
                                 backend.embedder.as_ref(),
-                                &query,
+                                &transcript_query,
                                 None,
                                 mode,
                                 RESULT_LIMIT,
@@ -340,7 +381,7 @@ impl SearchView {
                             .map_err(|e| e.to_string());
                         let t = search_huddle_transcripts_across_stores(
                             &targets,
-                            &query,
+                            &transcript_query,
                             None,
                             RESULT_LIMIT,
                         );
@@ -375,7 +416,7 @@ impl SearchView {
                                         &extra,
                                         idx,
                                         backend.embedder.as_ref(),
-                                        &query,
+                                        &transcript_query,
                                         None,
                                         mode,
                                         RESULT_LIMIT,
@@ -390,7 +431,7 @@ impl SearchView {
                                         .map(|r| r.hits),
                                     search_huddle_transcripts_in_disk_archives(
                                         &extra,
-                                        &query,
+                                        &transcript_query,
                                         None,
                                         RESULT_LIMIT,
                                     ),
@@ -667,7 +708,7 @@ impl SearchView {
     }
 
     pub(super) fn matching_channels(&self) -> Vec<&Conversation> {
-        let needle = self.query.trim().to_lowercase();
+        let needle = self.free_text_query().to_lowercase();
         let mut seen = std::collections::HashSet::new();
         self.fixtures
             .channels
@@ -702,7 +743,7 @@ impl SearchView {
     }
 
     pub(super) fn matching_people(&self) -> Vec<&User> {
-        let needle = self.query.trim().to_lowercase();
+        let needle = self.free_text_query().to_lowercase();
         self.fixtures
             .people()
             .filter(|u| !u.deleted && !u.is_bot && u.id.as_str() != "USLACKBOT")
@@ -724,7 +765,7 @@ impl SearchView {
     }
 
     pub(super) fn matching_dms(&self) -> Vec<&Conversation> {
-        let needle = self.query.trim().to_lowercase();
+        let needle = self.free_text_query().to_lowercase();
         self.fixtures
             .dms
             .iter()
@@ -833,11 +874,8 @@ pub fn fixture_archive_for(fixtures: &Fixtures, workspace: &TeamId) -> Option<Sh
 
 /// Find the first case-insensitive match for any search term in `query` inside `transcript` and
 /// return a ~120-char word-boundary context snippet around it.
+#[cfg(test)]
 pub(crate) fn transcript_match_excerpt(transcript: &str, query: &str) -> Option<String> {
-    const WINDOW_CHARS: usize = 120;
-    const LEAD_CHARS: usize = 40;
-    const WORD_SNAP_LIMIT: usize = 20;
-
     let parsed = SearchQuery::parse(query);
     let terms: Vec<String> = parsed
         .terms
@@ -845,6 +883,19 @@ pub(crate) fn transcript_match_excerpt(transcript: &str, query: &str) -> Option<
         .map(|t| t.trim().to_lowercase())
         .filter(|t| !t.is_empty())
         .collect();
+    transcript_match_excerpt_for_terms(transcript, &terms)
+}
+
+/// Variant of [`transcript_match_excerpt`] that reuses pre-parsed, lowercased free-text terms so
+/// `render()` does not re-parse the query for every attached file on every frame.
+pub(super) fn transcript_match_excerpt_for_terms(
+    transcript: &str,
+    terms: &[String],
+) -> Option<String> {
+    const WINDOW_CHARS: usize = 120;
+    const LEAD_CHARS: usize = 40;
+    const WORD_SNAP_LIMIT: usize = 20;
+
     if terms.is_empty() {
         return None;
     }
@@ -867,7 +918,7 @@ pub(crate) fn transcript_match_excerpt(transcript: &str, query: &str) -> Option<
     }
 
     let mut best: Option<(usize, usize)> = None;
-    for term in &terms {
+    for term in terms {
         if let Some(byte_pos) = lowered.find(term.as_str()) {
             let end_byte = (byte_pos + term.len()).min(lowered.len());
             let start_char = byte_to_char_ix[byte_pos];

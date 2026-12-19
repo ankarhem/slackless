@@ -218,6 +218,8 @@ pub enum FilesPageEvent {
     LoadExtras,
     /// Save a file for Later (`saved.add` with `item_type=file`, `F-CORE-157`).
     SaveFile { file_id: String, name: String },
+    /// Remove a saved file from Later (`saved.delete`, `F-CORE-157`).
+    UnsaveFile { file_id: String, name: String },
     /// Permanently delete a user-owned file/clip (`files.delete`, `F-CORE-130`).
     DeleteFile { file_id: String, name: String },
     /// Star/unstar a file or add/remove it from a collection (`files.favorites.*`, `F-CORE-133`).
@@ -278,9 +280,11 @@ pub struct FilesPage {
     query: String,
     /// Per [`Source`], its rows.
     rows: [Rows; 2],
-    /// Indices into the shown source's rows that the page lists, recomputed when the rows,
-    /// the page, the chip or the search change.
-    shown: Vec<usize>,
+    /// `(Source, index)` pairs into `rows` that the page lists, recomputed when the rows,
+    /// the page, the chip, the collection or the search change.
+    shown: Vec<(Source, usize)>,
+    /// Active saved-for-later file IDs synced from `LaterView`.
+    saved_files: HashSet<String>,
     /// Starred file IDs (`files.favorites.list`, `F-CORE-133`).
     favorites: HashSet<String>,
     /// Custom file collections (`files.collections.list`, `F-CORE-133`).
@@ -321,6 +325,7 @@ impl FilesPage {
                 query: String::new(),
                 rows: Default::default(),
                 shown: Vec::new(),
+                saved_files: HashSet::new(),
                 favorites: HashSet::new(),
                 collections: Vec::new(),
                 active_collection: None,
@@ -348,23 +353,47 @@ impl FilesPage {
     }
 
     /// Land starred IDs, custom file collections, and recently deleted canvases/lists (`F-CORE-133`).
+    /// `None` preserves cached state for endpoints whose fetch failed.
     pub fn set_extras(
         &mut self,
-        favorites: Vec<String>,
-        collections: Vec<FileCollection>,
-        deleted: Vec<DeletedFile>,
+        favorites: Option<Vec<String>>,
+        collections: Option<Vec<FileCollection>>,
+        deleted: Option<Vec<DeletedFile>>,
         cx: &mut Context<Self>,
     ) {
-        self.favorites = favorites.into_iter().collect();
-        self.collections = collections;
-        if let Some(active) = &self.active_collection
-            && !self.collections.iter().any(|c| &c.id == active)
-        {
-            self.active_collection = None;
+        if let Some(favorites) = favorites {
+            self.favorites = favorites.into_iter().collect();
         }
-        self.deleted = deleted;
+        if let Some(collections) = collections {
+            self.collections = collections;
+            if let Some(active) = &self.active_collection
+                && !self.collections.iter().any(|c| &c.id == active)
+            {
+                self.active_collection = None;
+            }
+        }
+        if let Some(deleted) = deleted {
+            self.deleted = deleted;
+        }
         self.refilter();
         cx.notify();
+    }
+
+    /// Replace the set of active saved-for-later file IDs (synced from `LaterView`).
+    pub fn replace_saved_files(&mut self, saved: HashSet<String>, cx: &mut Context<Self>) {
+        if self.saved_files != saved {
+            self.saved_files = saved;
+            cx.notify();
+        }
+    }
+
+    /// Look up a cached `File` across all loaded sources by its ID.
+    pub fn file_by_id(&self, file_id: &str) -> Option<File> {
+        self.rows
+            .iter()
+            .flat_map(|r| r.files.iter())
+            .find(|f| f.id.as_str() == file_id)
+            .cloned()
     }
 
     /// Optimistically toggle a file's star state locally before `files.favorites.*` lands.
@@ -412,6 +441,7 @@ impl FilesPage {
         });
         self.rows = [Rows::default(), Rows::default()];
         self.shown.clear();
+        self.saved_files.clear();
         self.favorites.clear();
         self.collections.clear();
         self.active_collection = None;
@@ -468,7 +498,7 @@ impl FilesPage {
                 rows.fresh = false;
             }
         }
-        if source == self.section.source() {
+        if self.sources_for_view().contains(&source) {
             self.refilter();
         }
         cx.notify();
@@ -484,9 +514,26 @@ impl FilesPage {
         cx.notify();
     }
 
-    /// The error row's retry: fetch the shown page again.
+    /// Which [`Source`] lists feed the currently displayed section/collection view.
+    /// `Starred` and any active custom collection span both workspace files and canvases.
+    fn sources_for_view(&self) -> &'static [Source] {
+        const WORKSPACE_ONLY: [Source; 1] = [Source::Workspace];
+        const CANVASES_ONLY: [Source; 1] = [Source::Canvases];
+        if self.section == FilesSection::Starred || self.active_collection.is_some() {
+            &Source::ALL
+        } else {
+            match self.section.source() {
+                Source::Workspace => &WORKSPACE_ONLY,
+                Source::Canvases => &CANVASES_ONLY,
+            }
+        }
+    }
+
+    /// The error row's retry: fetch the shown page's sources again.
     fn retry(&mut self, cx: &mut Context<Self>) {
-        self.rows[self.section.source().index()].fresh = false;
+        for &source in self.sources_for_view() {
+            self.rows[source.index()].fresh = false;
+        }
         self.fetch(cx);
         cx.notify();
     }
@@ -497,18 +544,19 @@ impl FilesPage {
         if self.fixtures.sample {
             return;
         }
-        let source = self.section.source();
-        let rows = &mut self.rows[source.index()];
-        if rows.fresh {
-            return;
+        for &source in self.sources_for_view() {
+            let rows = &mut self.rows[source.index()];
+            if rows.fresh {
+                continue;
+            }
+            rows.fresh = true;
+            rows.load = if rows.files.is_empty() {
+                Load::Loading
+            } else {
+                Load::Idle
+            };
+            cx.emit(FilesPageEvent::Load(source.filter()));
         }
-        rows.fresh = true;
-        rows.load = if rows.files.is_empty() {
-            Load::Loading
-        } else {
-            Load::Idle
-        };
-        cx.emit(FilesPageEvent::Load(source.filter()));
     }
 
     /// Re-derive what depends on the snapshot: the sample workspace's rows and every row's
@@ -527,7 +575,6 @@ impl FilesPage {
     }
 
     fn refilter(&mut self) {
-        let rows = &self.rows[self.section.source().index()];
         let collection_ids: Option<HashSet<&str>> =
             self.active_collection.as_ref().and_then(|id| {
                 self.collections
@@ -535,20 +582,33 @@ impl FilesPage {
                     .find(|c| &c.id == id)
                     .map(|c| c.file_ids.iter().map(String::as_str).collect())
             });
-        let mut shown = visible_files(
-            &rows.files,
-            self.section,
-            self.chip,
-            &self.fixtures.self_user,
-            &self.query,
-        );
-        if self.section == FilesSection::Starred {
-            shown.retain(|&ix| self.favorites.contains(rows.files[ix].id.as_str()));
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut shown: Vec<(Source, usize)> = Vec::new();
+        for &source in self.sources_for_view() {
+            let rows = &self.rows[source.index()];
+            for ix in visible_files(
+                &rows.files,
+                self.section,
+                self.chip,
+                &self.fixtures.self_user,
+                &self.query,
+            ) {
+                let fid = rows.files[ix].id.as_str();
+                if !seen.insert(fid) {
+                    continue;
+                }
+                if self.section == FilesSection::Starred && !self.favorites.contains(fid) {
+                    continue;
+                }
+                if let Some(ids) = &collection_ids
+                    && !ids.contains(fid)
+                {
+                    continue;
+                }
+                shown.push((source, ix));
+            }
         }
-        if let Some(ids) = collection_ids {
-            shown.retain(|&ix| ids.contains(rows.files[ix].id.as_str()));
-        }
-        sort_visible_files(&rows.files, &mut shown, self.sort);
+        sort_visible_entries(&self.rows, &mut shown, self.sort);
         self.shown = shown;
     }
 
@@ -774,6 +834,7 @@ impl Render for FilesPage {
                                     } else {
                                         Some(cid.clone())
                                     };
+                                this.fetch(cx);
                                 this.refilter();
                                 cx.notify();
                             }))
@@ -807,11 +868,21 @@ impl Render for FilesPage {
                             }),
                     )
             });
-        let rows = &self.rows[section.source().index()];
-        let error = match &rows.load {
-            Load::Failed(error) => Some(Self::error_row(error, cx)),
-            _ => None,
-        };
+        let sources = self.sources_for_view();
+        let failed_error =
+            sources
+                .iter()
+                .find_map(|source| match &self.rows[source.index()].load {
+                    Load::Failed(error) => Some(error.as_str()),
+                    _ => None,
+                });
+        let any_loading = sources
+            .iter()
+            .any(|source| matches!(self.rows[source.index()].load, Load::Loading));
+        let all_sources_empty = sources
+            .iter()
+            .all(|source| self.rows[source.index()].files.is_empty());
+        let error = failed_error.map(|error| Self::error_row(error, cx));
         let body: AnyElement = if section == FilesSection::Deleted {
             let matching_deleted: Vec<&DeletedFile> = self
                 .deleted
@@ -890,26 +961,26 @@ impl Render for FilesPage {
                     .into_any_element()
             }
         } else if self.shown.is_empty() {
-            match &rows.load {
-                Load::Loading => state_block(None, "Loading…", fg, dim).into_any_element(),
+            if any_loading {
+                state_block(None, "Loading…", fg, dim).into_any_element()
+            } else if failed_error.is_some() && all_sources_empty {
                 // The error row stands in for a page that never loaded.
-                Load::Failed(_) if rows.files.is_empty() => div().into_any_element(),
-                _ if self.chip != FilesChip::All
-                    || !self.query.is_empty()
-                    || self.active_collection.is_some() =>
-                {
-                    state_block(Some("No matches"), "Try another search or filter.", fg, dim)
-                        .into_any_element()
-                }
-                _ => {
-                    let (title, line) = section.empty_state();
-                    state_block(Some(title), line, fg, dim).into_any_element()
-                }
+                div().into_any_element()
+            } else if self.chip != FilesChip::All
+                || !self.query.is_empty()
+                || self.active_collection.is_some()
+            {
+                state_block(Some("No matches"), "Try another search or filter.", fg, dim)
+                    .into_any_element()
+            } else {
+                let (title, line) = section.empty_state();
+                state_block(Some(title), line, fg, dim).into_any_element()
             }
         } else {
             let row_ctx = FileRowCtx {
                 self_user: &self.fixtures.self_user,
                 favorites: &self.favorites,
+                saved_files: &self.saved_files,
                 has_collections: !self.collections.is_empty(),
                 page: cx.weak_entity(),
             };
@@ -918,10 +989,16 @@ impl Render for FilesPage {
                 .border_1()
                 .border_color(border)
                 .overflow_hidden()
-                .children(self.shown.iter().enumerate().map(|(position, &index)| {
-                    let file = &rows.files[index];
-                    file_row(file, &rows.meta[index], position > 0, &row_ctx, cx)
-                }))
+                .children(
+                    self.shown
+                        .iter()
+                        .enumerate()
+                        .map(|(position, &(source, index))| {
+                            let src_rows = &self.rows[source.index()];
+                            let file = &src_rows.files[index];
+                            file_row(file, &src_rows.meta[index], position > 0, &row_ctx, cx)
+                        }),
+                )
                 .into_any_element()
         };
         v_flex()
@@ -975,10 +1052,31 @@ fn state_block(title: Option<&'static str>, line: &'static str, fg: Hsla, dim: H
 impl FilesPage {
     /// Snapshot visible files for a popped-out Files browser window (`F-COLLAB-127`, `F-SHELL-150`).
     pub fn snapshot_for_popout(&self) -> Vec<(String, String, Option<String>)> {
-        let rows = &self.rows[self.section.source().index()];
+        if self.section == FilesSection::Deleted {
+            return self
+                .deleted
+                .iter()
+                .filter(|d| self.query.is_empty() || d.title.to_lowercase().contains(&self.query))
+                .map(|item| {
+                    let kind_label = match item.file_type.as_str() {
+                        "quip" => "Canvas",
+                        "list" => "List",
+                        other if !other.is_empty() => other,
+                        _ => "File",
+                    };
+                    let meta = if item.date_delete > 0 {
+                        format!("{kind_label} · Deleted {}", file_day(item.date_delete))
+                    } else {
+                        kind_label.to_owned()
+                    };
+                    (item.title.clone(), meta, None)
+                })
+                .collect();
+        }
         self.shown
             .iter()
-            .filter_map(|&ix| {
+            .filter_map(|&(source, ix)| {
+                let rows = &self.rows[source.index()];
                 let file = rows.files.get(ix)?;
                 let meta = rows.meta.get(ix).map(|s| s.to_string()).unwrap_or_default();
                 let url = file.permalink.clone().or_else(|| file.url_private.clone());
@@ -1181,6 +1279,7 @@ fn open_new_collection_dialog(
 struct FileRowCtx<'a> {
     self_user: &'a UserId,
     favorites: &'a HashSet<String>,
+    saved_files: &'a HashSet<String>,
     has_collections: bool,
     page: gpui_kit::gpui::WeakEntity<FilesPage>,
 }
@@ -1197,6 +1296,7 @@ fn file_row(
 ) -> Stateful<Div> {
     let self_user = row_ctx.self_user;
     let starred = row_ctx.favorites.contains(file.id.as_str());
+    let is_saved = row_ctx.saved_files.contains(file.id.as_str());
     let has_collections = row_ctx.has_collections;
     let page = row_ctx.page.clone();
     let theme = cx.theme();
@@ -1280,15 +1380,33 @@ fn file_row(
         .debug_selector(|| format!("files-save-{file_id}"))
         .ghost()
         .with_size(Size::XSmall)
-        .icon(IconName::Bookmark)
-        .tooltip("Save file for later")
+        .icon(if is_saved {
+            IconName::BookmarkCheck
+        } else {
+            IconName::Bookmark
+        })
+        .tooltip(if is_saved {
+            "Remove from saved items"
+        } else {
+            "Save file for later"
+        })
+        .when(is_saved, |b| b.text_color(theme.link))
         .on_click(move |_, _, cx| {
             cx.stop_propagation();
-            let _ = page_save.update(cx, |_, cx| {
-                cx.emit(FilesPageEvent::SaveFile {
-                    file_id: fid_save.clone(),
-                    name: title_save.clone(),
-                });
+            let _ = page_save.update(cx, |p, cx| {
+                if p.saved_files.remove(&fid_save) {
+                    cx.emit(FilesPageEvent::UnsaveFile {
+                        file_id: fid_save.clone(),
+                        name: title_save.clone(),
+                    });
+                } else {
+                    p.saved_files.insert(fid_save.clone());
+                    cx.emit(FilesPageEvent::SaveFile {
+                        file_id: fid_save.clone(),
+                        name: title_save.clone(),
+                    });
+                }
+                cx.notify();
             });
         });
     let delete_btn = is_own.then(|| {
@@ -1470,31 +1588,34 @@ fn visible_files(
         .collect()
 }
 
-/// Sort filtered file indices by `sort` (newest, oldest, name A-Z, or largest first).
-fn sort_visible_files(files: &[File], indices: &mut [usize], sort: FilesSort) {
+/// Sort filtered `(Source, index)` entries by `sort` (newest, oldest, name A-Z, or largest first).
+fn sort_visible_entries(rows: &[Rows; 2], entries: &mut [(Source, usize)], sort: FilesSort) {
+    let file = |&(src, ix): &(Source, usize)| &rows[src.index()].files[ix];
     match sort {
-        FilesSort::Newest => indices.sort_by(|&a, &b| {
-            let ta = files[a].created.or(files[a].timestamp).unwrap_or(0);
-            let tb = files[b].created.or(files[b].timestamp).unwrap_or(0);
+        FilesSort::Newest => entries.sort_by(|a, b| {
+            let fa = file(a);
+            let fb = file(b);
+            let ta = fa.created.or(fa.timestamp).unwrap_or(0);
+            let tb = fb.created.or(fb.timestamp).unwrap_or(0);
             tb.cmp(&ta)
         }),
-        FilesSort::Oldest => indices.sort_by(|&a, &b| {
-            let ta = files[a].created.or(files[a].timestamp).unwrap_or(0);
-            let tb = files[b].created.or(files[b].timestamp).unwrap_or(0);
+        FilesSort::Oldest => entries.sort_by(|a, b| {
+            let fa = file(a);
+            let fb = file(b);
+            let ta = fa.created.or(fa.timestamp).unwrap_or(0);
+            let tb = fb.created.or(fb.timestamp).unwrap_or(0);
             ta.cmp(&tb)
         }),
-        FilesSort::Name => indices.sort_by_cached_key(|&ix| {
-            files[ix]
-                .title
+        FilesSort::Name => entries.sort_by_cached_key(|entry| {
+            let f = file(entry);
+            f.title
                 .as_deref()
                 .filter(|s| !s.is_empty())
-                .or(files[ix].name.as_deref())
-                .unwrap_or(files[ix].id.as_str())
+                .or(f.name.as_deref())
+                .unwrap_or(f.id.as_str())
                 .to_lowercase()
         }),
-        FilesSort::Largest => {
-            indices.sort_by(|&a, &b| files[b].size.unwrap_or(0).cmp(&files[a].size.unwrap_or(0)))
-        }
+        FilesSort::Largest => entries.sort_by_key(|a| std::cmp::Reverse(file(a).size.unwrap_or(0))),
     }
 }
 
@@ -1633,13 +1754,23 @@ mod tests {
         let mut c = file("F3", "middle.png", "png", ME);
         c.created = Some(200);
         c.size = Some(900);
-        let files = vec![a, b, c];
+        let rows = [
+            Rows {
+                files: vec![a, b, c],
+                ..Default::default()
+            },
+            Rows::default(),
+        ];
 
         let run = |sort| {
-            let mut ix = vec![0, 1, 2];
-            sort_visible_files(&files, &mut ix, sort);
+            let mut ix = vec![
+                (Source::Workspace, 0),
+                (Source::Workspace, 1),
+                (Source::Workspace, 2),
+            ];
+            sort_visible_entries(&rows, &mut ix, sort);
             ix.into_iter()
-                .map(|i| files[i].id.as_str().to_owned())
+                .map(|(s, i)| rows[s.index()].files[i].id.as_str().to_owned())
                 .collect::<Vec<_>>()
         };
         assert_eq!(run(FilesSort::Newest), ["F2", "F3", "F1"]);
@@ -1677,6 +1808,7 @@ mod tests {
                     FilesPageEvent::Load(_) => "load",
                     FilesPageEvent::LoadExtras => "load_extras",
                     FilesPageEvent::SaveFile { .. } => "save",
+                    FilesPageEvent::UnsaveFile { .. } => "unsave",
                     FilesPageEvent::DeleteFile { .. } => "delete",
                     FilesPageEvent::ToggleFavorite { .. } => "fav",
                     FilesPageEvent::CreateCollection { .. } => "create_col",
@@ -1721,18 +1853,18 @@ mod tests {
                 );
                 p.land(&Source::Canvases.filter(), &Ok(vec![f_can.clone()]), cx);
                 p.set_extras(
-                    vec!["F0PDF".into()],
-                    vec![FileCollection {
+                    Some(vec!["F0PDF".into()]),
+                    Some(vec![FileCollection {
                         id: "Fc01".into(),
                         name: "Specs".into(),
                         file_ids: vec!["F0PDF".into()],
                         ..Default::default()
-                    }],
-                    vec![DeletedFile {
+                    }]),
+                    Some(vec![DeletedFile {
                         id: "F0DEL".into(),
                         title: "Archived Canvas".into(),
                         ..Default::default()
-                    }],
+                    }]),
                     cx,
                 );
                 assert!(p.toggle_favorite_local("F0CAN", cx));
@@ -1753,9 +1885,11 @@ mod tests {
                 page.update(cx, |p, cx| p.show_section(section, window, cx));
                 let _ = window.draw(cx);
                 let p = page.read(cx);
-                let rows = &p.rows[section.source().index()].files;
-                let visible_ids: Vec<&str> =
-                    p.shown.iter().map(|&ix| rows[ix].id.as_str()).collect();
+                let visible_ids: Vec<&str> = p
+                    .shown
+                    .iter()
+                    .map(|&(src, ix)| p.rows[src.index()].files[ix].id.as_str())
+                    .collect();
                 assert_eq!(
                     visible_ids, expected_ids,
                     "show_section({section:?}) must filter visible files"
@@ -1938,5 +2072,168 @@ mod tests {
                 assert!(p.search.read(cx).value().is_empty());
             });
         });
+    }
+
+    #[gpui_kit::gpui::test]
+    fn files_page_starred_and_collections_merge_canvases_deleted_popout_and_save_toggle(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let mut fx = crate::fixtures::load();
+        fx.sample = false;
+        let me = fx.self_user.clone();
+        let fx_arc = Arc::new(fx);
+
+        let events: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let ev_sub = events.clone();
+        let page_slot: Rc<RefCell<Option<Entity<FilesPage>>>> = Rc::new(RefCell::new(None));
+        let page_in = page_slot.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let page = FilesPage::new(fx_arc, window, cx);
+            cx.subscribe(&page, move |_, _, ev: &FilesPageEvent, _| match ev {
+                FilesPageEvent::Load(f) => ev_sub
+                    .borrow_mut()
+                    .push(format!("load:{}", f.types.as_deref().unwrap_or("all"))),
+                FilesPageEvent::SaveFile { file_id, .. } => {
+                    ev_sub.borrow_mut().push(format!("save:{file_id}"));
+                }
+                FilesPageEvent::UnsaveFile { file_id, .. } => {
+                    ev_sub.borrow_mut().push(format!("unsave:{file_id}"));
+                }
+                _ => {}
+            })
+            .detach();
+            *page_in.borrow_mut() = Some(page.clone());
+            gpui_kit::base::Root::new(page, window, cx)
+        });
+        let page = page_slot.borrow_mut().take().expect("mounted FilesPage");
+
+        let f_ws = file("F0WS", "Spec.pdf", "pdf", me.as_str());
+        let f_shared = file("F0DUP", "Shared Canvas", "quip", me.as_str());
+        let f_canvas_only = file("F0CAN", "Standalone Canvas", "quip", me.as_str());
+
+        // P1-2 & P1-3: Partial extras preserve prior fields; Starred merges & deduplicates
+        // Workspace + Canvases and fetches both sources when stale.
+        vcx.update(|window, cx| {
+            page.update(cx, |p, cx| {
+                p.land(
+                    &Source::Workspace.filter(),
+                    &Ok(vec![f_ws.clone(), f_shared.clone()]),
+                    cx,
+                );
+                p.land(
+                    &Source::Canvases.filter(),
+                    &Ok(vec![f_shared.clone(), f_canvas_only.clone()]),
+                    cx,
+                );
+                p.set_extras(
+                    Some(vec!["F0WS".into(), "F0DUP".into(), "F0CAN".into()]),
+                    Some(vec![FileCollection {
+                        id: "COL1".into(),
+                        name: "Mixed".into(),
+                        file_ids: vec!["F0WS".into(), "F0CAN".into()],
+                        ..Default::default()
+                    }]),
+                    Some(vec![
+                        DeletedFile {
+                            id: "FDEL1".into(),
+                            title: "Old Runbook".into(),
+                            file_type: "quip".into(),
+                            date_delete: 1_700_000_000,
+                        },
+                        DeletedFile {
+                            id: "FDEL2".into(),
+                            title: "Old Checklist".into(),
+                            file_type: "list".into(),
+                            date_delete: 0,
+                        },
+                    ]),
+                    cx,
+                );
+                // Partial failure update: None preserves favorites & deleted!
+                p.set_extras(None, None, None, cx);
+                assert_eq!(p.favorites.len(), 3);
+                assert_eq!(p.collections.len(), 1);
+                assert_eq!(p.deleted.len(), 2);
+
+                events.borrow_mut().clear();
+                p.show_section(FilesSection::Starred, window, cx);
+            });
+            let _ = window.draw(cx);
+            let p = page.read(cx);
+            let ids: Vec<&str> = p
+                .shown
+                .iter()
+                .map(|&(src, ix)| p.rows[src.index()].files[ix].id.as_str())
+                .collect();
+            assert_eq!(
+                ids,
+                vec!["F0WS", "F0DUP", "F0CAN"],
+                "Starred must include canvas-only rows and deduplicate shared rows"
+            );
+        });
+        vcx.run_until_parked();
+        let evs = events.borrow();
+        assert!(
+            evs.iter().any(|e| e == "load:all") && evs.iter().any(|e| e == "load:canvas"),
+            "Starred must fetch both Workspace and Canvases when stale: {evs:?}"
+        );
+        drop(evs);
+
+        // P1-4: Deleted section snapshot_for_popout returns filtered deleted rows, not active files.
+        vcx.update(|window, cx| {
+            page.update(cx, |p, cx| {
+                p.show_section(FilesSection::Deleted, window, cx);
+                p.query = "runbook".into();
+            });
+            let snap = page.read(cx).snapshot_for_popout();
+            assert_eq!(snap.len(), 1);
+            assert_eq!(snap[0].0, "Old Runbook");
+            assert!(snap[0].1.starts_with("Canvas · Deleted"));
+            assert_eq!(snap[0].2, None);
+        });
+
+        // P1-5: Save button toggles between SaveFile and UnsaveFile and reflects `replace_saved_files`.
+        vcx.update(|window, cx| {
+            page.update(cx, |p, cx| {
+                p.show_section(FilesSection::All, window, cx);
+                p.replace_saved_files(HashSet::from(["F0WS".to_owned()]), cx);
+            });
+            let _ = window.draw(cx);
+        });
+        events.borrow_mut().clear();
+        let save_pt = vcx
+            .debug_bounds("files-save-F0WS")
+            .expect("files-save-F0WS button")
+            .center();
+        vcx.simulate_click(save_pt, ::gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(
+            *events.borrow(),
+            vec!["unsave:F0WS".to_owned()],
+            "clicking save on an already-saved file must emit UnsaveFile"
+        );
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        events.borrow_mut().clear();
+        let save_pt2 = vcx
+            .debug_bounds("files-save-F0WS")
+            .expect("files-save-F0WS button after unsave")
+            .center();
+        vcx.simulate_click(save_pt2, ::gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(
+            *events.borrow(),
+            vec!["save:F0WS".to_owned()],
+            "clicking save again must emit SaveFile"
+        );
     }
 }

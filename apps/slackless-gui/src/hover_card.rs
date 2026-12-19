@@ -88,6 +88,9 @@ pub(crate) fn init(app: &Entity<Root>, window: &Window, cx: &mut App) {
 
 /// The pointer entered a profile hover trigger (an @mention pill or an author name).
 pub(crate) fn entered(trigger: Trigger, window: &Window, cx: &mut App) {
+    if crate::perf::is_actively_scrolling() {
+        return;
+    }
     update(window, cx, |app, cx| app.profile_hover_entered(trigger, cx));
 }
 
@@ -98,6 +101,9 @@ pub(crate) fn left(key: &SharedString, window: &Window, cx: &mut App) {
 
 /// The pointer entered a URL link hover trigger in a message.
 pub(crate) fn link_entered(trigger: LinkTrigger, window: &Window, cx: &mut App) {
+    if crate::perf::is_actively_scrolling() {
+        return;
+    }
     update(window, cx, |app, cx| app.link_hover_entered(trigger, cx));
 }
 
@@ -1229,5 +1235,85 @@ mod tests {
                 (false, false, false, false)
             );
         });
+    }
+
+    #[gpui_kit::gpui::test]
+    fn router_skips_hover_card_dwell_while_actively_scrolling(cx: &mut gpui_kit::TestAppContext) {
+        use std::cell::RefCell;
+        use std::sync::Arc;
+
+        crate::perf::reset_for_test();
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let fixtures = crate::fixtures::load();
+        let peer = fixtures
+            .people()
+            .find(|u| u.id != fixtures.self_user && !u.is_bot)
+            .expect("peer user")
+            .id
+            .clone();
+
+        let app_slot: Rc<RefCell<Option<Entity<Root>>>> = Rc::new(RefCell::new(None));
+        let app_in = app_slot.clone();
+        let primary = cx.open_window(size(px(800.), px(600.)), move |window, cx| {
+            let app = Root::new(
+                Arc::new(fixtures),
+                crate::bridge::CoreBridge::offline(),
+                window,
+                cx,
+            );
+            init(&app, window, cx);
+            *app_in.borrow_mut() = Some(app.clone());
+            gpui_kit::base::Root::new(app, window, cx)
+        });
+        let app = app_slot.borrow_mut().take().expect("Root");
+
+        let profile_trigger = Trigger {
+            key: SharedString::from("scroll-mention"),
+            user: peer,
+            anchor: Bounds::default(),
+        };
+        let link_trigger = LinkTrigger {
+            key: SharedString::from("scroll-link"),
+            url: SharedString::from("https://example.com/scroll"),
+            anchor: Bounds::default(),
+            handler: None,
+        };
+
+        // Active scrolling skips starting hover-card dwell timers completely.
+        crate::perf::record_scroll_activity();
+        primary
+            .update(cx, |_, window, cx| {
+                entered(profile_trigger.clone(), window, cx);
+                link_entered(link_trigger.clone(), window, cx);
+            })
+            .expect("update primary window");
+        cx.update(|cx| {
+            assert_eq!(
+                app.read(cx).hover_state_for_test(),
+                (false, false, false, false),
+                "hover card enters must be skipped while actively scrolling"
+            );
+        });
+
+        // Once scrolling settles, triggers arm normally.
+        crate::perf::reset_for_test();
+        primary
+            .update(cx, |_, window, cx| {
+                entered(profile_trigger, window, cx);
+            })
+            .expect("update primary window");
+        cx.update(|cx| {
+            assert_eq!(
+                app.read(cx).hover_state_for_test(),
+                (true, false, false, false),
+                "hover card enter must arm normally once not scrolling"
+            );
+        });
+        crate::perf::reset_for_test();
     }
 }
