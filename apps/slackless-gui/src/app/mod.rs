@@ -1,7 +1,7 @@
 //! Root view: title bar over a resizable layout of sidebar | message column + composer |
 //! optional thread panel.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::rc::Rc;
@@ -222,7 +222,7 @@ pub(crate) use self::dialogs::profile::detect_locked_profile_fields;
 use self::helpers::{
     broadcast_kind, first_conversation, forget_failure, is_catchup_notification_tag,
     is_suspicious_url, mentions_me, parse_notification_target, parse_permalink,
-    sync_launch_at_login, workspace_badge_from_counts,
+    sync_launch_at_login,
 };
 pub(crate) use self::messaging::{
     MessageSurface, MessageTarget, broadcast_autocomplete_hint, broadcast_guard, confirm_broadcast,
@@ -340,6 +340,10 @@ pub(super) struct WorkspaceState {
     pub(super) remembered_self: Option<SavedSelf>,
     /// Live mode: Slack's latest read and unread state (`client.counts`).
     pub(super) counts: HashMap<ChannelId, ConversationCounts>,
+    /// Live mode: conversations known to be DMs or group DMs (IMs / MPIMs, including MPIMs
+    /// whose IDs start with `G` or `C`), kept outside `ConversationCounts` so counts fold
+    /// identically in shown and background workspaces.
+    pub(super) dm_channels: HashSet<ChannelId>,
     /// Highest message ts marked read locally per conversation in this session, so a stale
     /// in-flight `client.counts` snapshot cannot resurrect unreads on a conversation already viewed.
     pub(super) marked_read: HashMap<ChannelId, Ts>,
@@ -479,6 +483,13 @@ pub(super) struct WorkspaceState {
     /// User-chosen color theme palette for this workspace (from saved `SETTINGS` or an explicit
     /// Preferences change); `None` means follow Slack's synced `fixtures.palette`.
     pub(super) explicit_palette: Option<Palette>,
+    /// Active secret / `@channel` send-guard confirmation dialog payload, taken once on confirm,
+    /// cancel, or workspace switch so switching workspaces never silently drops an unsent message
+    /// or "Send now" scheduled entry.
+    pending_send_guard: Option<Rc<RefCell<Option<messaging::OutgoingMessage>>>>,
+    /// Active secret confirmation dialog payload for `schedule_at`, taken once on confirm,
+    /// cancel, or workspace switch so switching workspaces restores the draft cleanly.
+    pending_schedule_guard: Option<Rc<RefCell<Option<messaging::PendingSchedule>>>>,
 }
 
 /// How a posted message moves its conversation's unread state.
@@ -507,6 +518,9 @@ impl WorkspaceState {
         &mut self,
         counts: &slackless_core::api::ClientCounts,
     ) -> Vec<ChannelId> {
+        for entry in counts.ims.iter().chain(&counts.mpims) {
+            self.dm_channels.insert(entry.id.clone());
+        }
         let mut next_counts: HashMap<ChannelId, ConversationCounts> =
             [&counts.channels, &counts.ims, &counts.mpims]
                 .into_iter()
@@ -540,6 +554,9 @@ impl WorkspaceState {
     /// into the counts. A DM left unread (`dm`) keeps a mention, as Slack badges it. Returns
     /// whether the conversation is read now.
     pub(super) fn fold_read_marker(&mut self, channel: &ChannelId, ts: &Ts, dm: bool) -> bool {
+        if dm {
+            self.dm_channels.insert(channel.clone());
+        }
         let entry = counts_entry(&mut self.counts, channel);
         entry.last_read = Some(ts.clone());
         let read = entry.latest.as_ref().is_none_or(|latest| ts >= latest);

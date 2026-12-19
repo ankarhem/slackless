@@ -451,13 +451,19 @@ impl App {
             }
             Event::Error(error) => {
                 tracing::warn!(error = %error, "slackless core error");
-                if error.starts_with("chat.scheduleMessage:")
-                    || error.starts_with("chat.deleteScheduledMessage:")
-                {
+                if error.starts_with("chat.scheduleMessage:") {
                     let workspace = self.workspace;
                     self.drafts.update(cx, |drafts, cx| {
                         drafts.drop_pending_scheduled(workspace, cx)
                     });
+                } else if error.starts_with("chat.deleteScheduledMessage:") {
+                    // Deletion failed: reload the authoritative scheduled list rather than
+                    // dropping unrelated optimistic (`id: None`) scheduled entries.
+                    self.bridge.send(MessagingCommand::LoadScheduledMessages);
+                }
+                if error.starts_with("conversations.join:") {
+                    self.directory.update(cx, |dir, cx| dir.rollback_joins(cx));
+                    self.sidebar.update(cx, |s, cx| s.rollback_joins(cx));
                 }
                 if error.starts_with("conversations.open:") {
                     // The DM a New message waits on will not open: drop its text (toasted below)
@@ -557,22 +563,26 @@ impl App {
                 });
                 self.sync_thread_sidebar_counts(cx);
             }
-            Event::ActivityView { feed, cursor } => match feed.as_deref() {
+            Event::ActivityView {
+                filter,
+                feed,
+                cursor,
+            } => match feed.as_deref() {
                 Ok(feed) => {
                     self.activity.update(cx, |view, cx| {
                         if let Some(cursor) = cursor.as_deref() {
-                            view.append_remote(cursor, feed.clone(), cx);
+                            view.append_remote_for_filter(filter, cursor, feed.clone(), cx);
                         } else {
-                            view.show_remote(feed.clone(), cx);
+                            view.show_remote_for_filter(filter, feed.clone(), cx);
                         }
                     });
                 }
                 Err(text) => {
                     self.activity.update(cx, |view, cx| {
                         if let Some(cursor) = cursor.as_deref() {
-                            view.show_more_error(cursor, text, cx);
+                            view.show_more_error_for_filter(filter, cursor, text, cx);
                         } else {
-                            view.show_error(text, cx);
+                            view.show_error_for_filter(filter, text, cx);
                         }
                     });
                 }
@@ -1784,6 +1794,7 @@ impl App {
                     } else if let Some(content) = pending.content {
                         app.submit(
                             messaging::OutgoingMessage {
+                                workspace: app.workspace,
                                 channel,
                                 thread_ts: None,
                                 broadcast: false,
@@ -2632,6 +2643,297 @@ mod tests {
         assert!(
             notifies.get() > before_archive_notifies,
             "lists.records.archive rollback must notify the view"
+        );
+    }
+
+    #[gpui_kit::gpui::test]
+    fn delete_scheduled_message_error_reloads_scheduled_list_without_dropping_optimistic_entries(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+        use std::rc::Rc;
+        use std::sync::{Arc, Mutex};
+
+        use gpui_kit::base::Root;
+        use slackless_core::auth::Session;
+        use slackless_core::store::Store;
+        use slackless_core::types::{ChannelId, Conversation, Team, TeamId, UserId};
+        use slackless_core::{Command, Event, MessagingCommand, SharedStore};
+
+        use super::{App, CoreBridge};
+        use crate::drafts::{DraftsEvent, Entry};
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let ch = ChannelId::from("C0GEN");
+        let (bridge, handle) = cx.update(|cx| {
+            let mut store = Store::open_in_memory().expect("in-memory store");
+            let team_id = TeamId::from("T0SCHED");
+            store
+                .upsert_team(
+                    &team_id,
+                    &Team {
+                        id: team_id.clone(),
+                        name: "Sched".into(),
+                        domain: "sched".into(),
+                        ..Default::default()
+                    },
+                )
+                .expect("upsert team");
+            store
+                .upsert_conversation(
+                    &team_id,
+                    &Conversation {
+                        id: ch.clone(),
+                        name: Some("general".into()),
+                        is_channel: true,
+                        is_member: true,
+                        ..Default::default()
+                    },
+                )
+                .expect("upsert channel");
+            let shared: SharedStore = Arc::new(Mutex::new(store));
+            let session = Session {
+                team_id,
+                user_id: UserId::from("U0ME"),
+                workspace_url: "https://sched.slack.com".into(),
+                xoxc_token: "xoxc-test".into(),
+                d_cookie: "xoxd-test".into(),
+            };
+            CoreBridge::test_harness(session, shared, cx)
+        });
+
+        let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new_multi(Arc::new(fx), vec![bridge], window, cx);
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted App");
+        vcx.run_until_parked();
+        let _ = handle.drain_commands();
+
+        // Seed one confirmed scheduled entry ("Q1") and one in-flight optimistic entry (`id: None`).
+        vcx.update(|_, cx| {
+            let drafts = app.read(cx).drafts.clone();
+            drafts.update(cx, |d, cx| {
+                d.schedule(
+                    Entry {
+                        id: Some("Q1".into()),
+                        workspace: 0,
+                        channel: ch.clone(),
+                        thread_ts: None,
+                        label: "#general".into(),
+                        text: "Confirmed scheduled".into(),
+                        at: 1_900_000_100,
+                    },
+                    cx,
+                );
+                d.schedule(
+                    Entry {
+                        id: None,
+                        workspace: 0,
+                        channel: ch.clone(),
+                        thread_ts: None,
+                        label: "#general".into(),
+                        text: "Optimistic scheduled".into(),
+                        at: 1_900_000_200,
+                    },
+                    cx,
+                );
+            });
+            // Cancel confirmed entry "Q1" while the optimistic entry is still pending.
+            let q1 = drafts
+                .update(cx, |d, cx| d.take_scheduled(0, cx))
+                .expect("take confirmed Q1");
+            assert_eq!(q1.id.as_deref(), Some("Q1"));
+            drafts.update(cx, |_, cx| cx.emit(DraftsEvent::CancelScheduled(q1)));
+        });
+        vcx.run_until_parked();
+        let cancel_cmds = handle.drain_commands();
+        assert!(
+            cancel_cmds.iter().any(|c| matches!(
+                c,
+                Command::Messaging(MessagingCommand::DeleteScheduledMessage {
+                    scheduled_message_id,
+                    ..
+                }) if scheduled_message_id == "Q1"
+            )),
+            "canceling Q1 must emit DeleteScheduledMessage: {cancel_cmds:?}"
+        );
+
+        // Inject `chat.deleteScheduledMessage:` error: must emit `LoadScheduledMessages` and keep
+        // the unrelated optimistic (`id: None`) scheduled entry intact.
+        vcx.update(|_, cx| {
+            handle.emit(
+                Event::Error("chat.deleteScheduledMessage: network_error".into()),
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        let reload_cmds = handle.drain_commands();
+        assert!(
+            reload_cmds.iter().any(|c| matches!(
+                c,
+                Command::Messaging(MessagingCommand::LoadScheduledMessages)
+            )),
+            "chat.deleteScheduledMessage error must re-send LoadScheduledMessages: {reload_cmds:?}"
+        );
+        vcx.read(|cx| {
+            let remaining = app.read(cx).drafts.read(cx).scheduled_for_channel(0, &ch);
+            assert_eq!(
+                remaining.len(),
+                1,
+                "chat.deleteScheduledMessage error must NOT drop optimistic scheduled entry"
+            );
+            assert_eq!(remaining[0].1.id, None);
+            assert_eq!(remaining[0].1.text, "Optimistic scheduled");
+        });
+
+        // By contrast, `chat.scheduleMessage:` error still drops the optimistic entry and does not
+        // send `LoadScheduledMessages`.
+        vcx.update(|_, cx| {
+            handle.emit(
+                Event::Error("chat.scheduleMessage: network_error".into()),
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        let sched_err_cmds = handle.drain_commands();
+        assert!(
+            !sched_err_cmds.iter().any(|c| matches!(
+                c,
+                Command::Messaging(MessagingCommand::LoadScheduledMessages)
+            )),
+            "chat.scheduleMessage error should not emit LoadScheduledMessages: {sched_err_cmds:?}"
+        );
+        vcx.read(|cx| {
+            assert!(
+                app.read(cx)
+                    .drafts
+                    .read(cx)
+                    .scheduled_for_channel(0, &ch)
+                    .is_empty(),
+                "chat.scheduleMessage error must drop pending optimistic scheduled entry"
+            );
+        });
+    }
+
+    #[gpui_kit::gpui::test]
+    fn conversations_join_error_rolls_back_sidebar_joined_channels(cx: &mut gpui::TestAppContext) {
+        use std::cell::{Cell, RefCell};
+        use std::collections::HashMap;
+        use std::rc::Rc;
+        use std::sync::{Arc, Mutex};
+
+        use gpui_kit::base::Root;
+        use slackless_core::auth::Session;
+        use slackless_core::store::Store;
+        use slackless_core::types::{ChannelId, Conversation, Team, TeamId, UserId};
+        use slackless_core::{Event, SharedStore};
+
+        use super::{App, CoreBridge};
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let (bridge, handle) = cx.update(|cx| {
+            let mut store = Store::open_in_memory().expect("in-memory store");
+            let team_id = TeamId::from("T0JOIN");
+            store
+                .upsert_team(
+                    &team_id,
+                    &Team {
+                        id: team_id.clone(),
+                        name: "Join Co".into(),
+                        domain: "joinco".into(),
+                        ..Default::default()
+                    },
+                )
+                .expect("upsert team");
+            store
+                .upsert_conversation(
+                    &team_id,
+                    &Conversation {
+                        id: ChannelId::from("C0GEN"),
+                        name: Some("general".into()),
+                        is_channel: true,
+                        is_member: true,
+                        ..Default::default()
+                    },
+                )
+                .expect("upsert channel");
+            let shared: SharedStore = Arc::new(Mutex::new(store));
+            let session = Session {
+                team_id,
+                user_id: UserId::from("U0ME"),
+                workspace_url: "https://joinco.slack.com".into(),
+                xoxc_token: "xoxc-test".into(),
+                d_cookie: "xoxd-test".into(),
+            };
+            CoreBridge::test_harness(session, shared, cx)
+        });
+
+        let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new_multi(Arc::new(fx), vec![bridge], window, cx);
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted App");
+        vcx.run_until_parked();
+        let _ = handle.drain_commands();
+
+        let opt_ch = ChannelId::from("C0OPTJOIN");
+        let sidebar_notifies = Rc::new(Cell::new(0usize));
+        let _sub = vcx.update(|_, cx| {
+            let sidebar = app.read(cx).sidebar.clone();
+            sidebar.update(cx, |s, cx| {
+                s.add_channel(
+                    Conversation {
+                        id: opt_ch.clone(),
+                        name: Some("optimistic".into()),
+                        is_channel: true,
+                        is_member: false,
+                        ..Default::default()
+                    },
+                    cx,
+                );
+            });
+            assert!(sidebar.read(cx).has_joined(&opt_ch));
+            let n = sidebar_notifies.clone();
+            cx.observe(&sidebar, move |_, _| n.set(n.get() + 1))
+        });
+
+        vcx.update(|_, cx| {
+            handle.emit(
+                Event::Error("conversations.join: slack api error: is_archived".into()),
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+
+        vcx.read(|cx| {
+            assert!(
+                !app.read(cx).sidebar.read(cx).has_joined(&opt_ch),
+                "conversations.join error must roll back Sidebar::joined"
+            );
+        });
+        assert!(
+            sidebar_notifies.get() >= 1,
+            "rolling back Sidebar::joined must notify Sidebar"
         );
     }
 }

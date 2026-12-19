@@ -1088,7 +1088,9 @@ impl App {
         // Stop any active inline video / PiP dock, inline audio, full-screen viewer, PDF render
         // cache, snippet/clip transcript store, pending media transcriptions, or open app modal /
         // workflow details dialog from the outgoing workspace before swapping bridges, auth
-        // cookies, and fixtures.
+        // cookies, and fixtures. Restore any message or scheduled entry held by an open send /
+        // schedule confirmation dialog before closing dialogs and saving drafts.
+        self.restore_pending_send_guards(cx);
         crate::media::stop_active_inline_video(window, cx);
         crate::media::stop_audio(window, cx);
         crate::media::reset_transcriptions_for_workspace_switch(cx);
@@ -2079,6 +2081,9 @@ impl App {
         ts: Ts,
         cx: &mut Context<Self>,
     ) {
+        if channel.as_str().is_empty() {
+            return;
+        }
         let non_empty_thread = thread_ts.filter(|t| !t.as_str().is_empty());
         if self.page != MainPage::Activity {
             self.select(channel.clone(), cx);
@@ -2117,6 +2122,8 @@ impl App {
                 panel.set_show_channel_context(true, cx);
                 if !ts.as_str().is_empty() {
                     panel.reveal_persistent(ts, cx);
+                } else {
+                    panel.clear_highlight(cx);
                 }
             });
         } else {
@@ -3298,6 +3305,96 @@ mod tests {
                     Palette::Aubergine
                 );
                 assert_eq!(app.applied_theme.1, Palette::Aubergine);
+            });
+        });
+    }
+
+    #[::gpui::test]
+    fn open_activity_row_ignores_empty_channel_and_clears_stale_thread_highlight(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui_kit::base::Root;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new(
+                Arc::new(fixtures::load()),
+                CoreBridge::offline(),
+                window,
+                cx,
+            );
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted App");
+        vcx.run_until_parked();
+
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                let initial_channel = app.channel.clone();
+                assert!(!initial_channel.as_str().is_empty());
+
+                app.open_activity(window, cx);
+                assert_eq!(app.page, MainPage::Activity);
+                assert_eq!(app.activity_split, ActivitySplit::Closed);
+
+                // 1. Empty-channel Activity items (e.g. Invitation / Reminder) must be ignored
+                //    without opening a broken split or overwriting `self.channel`.
+                app.open_activity_row(ChannelId::from(""), None, Ts::from("1.0"), cx);
+                assert_eq!(
+                    app.activity_split,
+                    ActivitySplit::Closed,
+                    "empty channel must not open channel activity split"
+                );
+                assert_eq!(
+                    app.channel, initial_channel,
+                    "empty channel must leave self.channel unchanged"
+                );
+
+                app.open_activity_row(
+                    ChannelId::from(""),
+                    Some(Ts::from("1.0")),
+                    Ts::from("1.1"),
+                    cx,
+                );
+                assert_eq!(
+                    app.activity_split,
+                    ActivitySplit::Closed,
+                    "empty channel must not open thread activity split"
+                );
+                assert_eq!(app.channel, initial_channel);
+
+                // 2. Opening a thread Activity row with a non-empty `ts` highlights it; reopening
+                //    a thread Activity row with an empty `ts` clears any stale persistent highlight.
+                let root_ts = Ts::from("1700000100.000100");
+                let reply_ts = Ts::from("1700000101.000200");
+                app.open_activity_row(
+                    initial_channel.clone(),
+                    Some(root_ts.clone()),
+                    reply_ts.clone(),
+                    cx,
+                );
+                assert_eq!(app.activity_split, ActivitySplit::Thread);
+                assert_eq!(
+                    app.thread.read(cx).highlighted_for_test(),
+                    Some(reply_ts),
+                    "non-empty ts must persistently highlight the target thread message"
+                );
+
+                app.open_activity_row(initial_channel, Some(root_ts), Ts::from(""), cx);
+                assert_eq!(app.activity_split, ActivitySplit::Thread);
+                assert_eq!(
+                    app.thread.read(cx).highlighted_for_test(),
+                    None,
+                    "empty ts thread activity row must clear stale persistent highlight"
+                );
             });
         });
     }

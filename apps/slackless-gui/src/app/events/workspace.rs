@@ -106,12 +106,24 @@ impl App {
             Event::SelfDndUpdated(_) | Event::SelfDndAnswered(_) | Event::SelfDndRead(_) => {
                 self.dnd_event(ws_index, event, cx);
             }
-            Event::ActivityView { feed, cursor } => {
+            Event::ActivityView {
+                filter,
+                feed,
+                cursor,
+            } => {
                 if cursor.is_none()
+                    && *filter == slackless_core::api::ActivityFeedFilter::default()
                     && let Ok(feed) = feed.as_deref()
                 {
                     let unread = feed.items.iter().filter(|item| item.unread).count();
-                    slot.activity_unread = u32::try_from(unread).unwrap_or(u32::MAX);
+                    let unread = u32::try_from(unread).unwrap_or(u32::MAX);
+                    slot.activity_unread = unread;
+                    if let Some(parked) = &slot.parked {
+                        parked
+                            .views
+                            .sidebar
+                            .update(cx, |s, cx| s.set_activity_unread(unread, cx));
+                    }
                     self.sync_badge(cx);
                     cx.notify();
                 }
@@ -135,13 +147,52 @@ impl App {
                 });
                 cx.notify();
             }
+            Event::ScheduledMessagesLoaded(Ok(list)) => {
+                let entries: Vec<Entry> = list
+                    .iter()
+                    .map(|m| {
+                        let label = slot
+                            .parked
+                            .as_ref()
+                            .and_then(|parked| {
+                                parked
+                                    .fixtures
+                                    .conversation(&m.channel_id)
+                                    .map(|c| parked.fixtures.conversation_label(c))
+                            })
+                            .unwrap_or_else(|| m.channel_id.to_string());
+                        Entry {
+                            id: Some(m.id.clone()),
+                            workspace: ws_index,
+                            channel: m.channel_id.clone(),
+                            thread_ts: m.thread_ts.clone(),
+                            label,
+                            text: m.text.clone(),
+                            at: m.post_at,
+                        }
+                    })
+                    .collect();
+                self.drafts.update(cx, |drafts, cx| {
+                    drafts.set_remote_scheduled(ws_index, entries, cx)
+                });
+                cx.notify();
+            }
+            Event::ScheduledMessagesLoaded(Err(error)) => {
+                tracing::warn!(
+                    workspace = %slot.team.id,
+                    error = %error,
+                    "failed to load scheduled messages for background workspace"
+                );
+            }
             Event::Error(error) => {
                 tracing::warn!(workspace = %slot.team.id, error = %error, "background workspace core error");
-                if error.starts_with("chat.scheduleMessage:")
-                    || error.starts_with("chat.deleteScheduledMessage:")
-                {
+                if error.starts_with("chat.scheduleMessage:") {
                     self.drafts
                         .update(cx, |drafts, cx| drafts.drop_pending_scheduled(ws_index, cx));
+                } else if error.starts_with("chat.deleteScheduledMessage:")
+                    && let Some(bridge) = slot.bridge.as_ref()
+                {
+                    bridge.send(MessagingCommand::LoadScheduledMessages);
                 }
             }
             Event::AuthExpired(error) => {
@@ -207,7 +258,13 @@ impl App {
                     slot.state.reload = Some(Reload::Full);
                 }
             }
-            Event::Usergroups(groups) => slot.state.usergroups = groups.clone(),
+            Event::Usergroups(groups) => {
+                slot.state.usergroups = groups.clone();
+                if slot.parked.is_some() {
+                    slot.state.reload = Some(Reload::Full);
+                }
+                crate::directory::reconcile_usergroups_from_server(&slot.team.id, groups, cx);
+            }
             Event::SelfUsergroups(ids) => {
                 slot.state.self_usergroups = ids.iter().cloned().collect();
             }
@@ -323,17 +380,23 @@ impl App {
                     !message.hidden && !message.is_ephemeral && (!reply || broadcast);
                 if counts_in_channel {
                     let me = bg_ctx.as_ref().map(|ctx| &ctx.self_user);
+                    let msg_kind = (bg_ctx.as_ref())
+                        .and_then(|ctx| ctx.conversation.as_ref())
+                        .map(Conversation::kind)
+                        .or_else(|| super::event_kind(channel, message));
                     let arrival = if me.is_some_and(|me| message.user.as_ref() == Some(me)) {
                         Arrival::Own
                     } else {
-                        let kind = (bg_ctx.as_ref())
-                            .and_then(|ctx| ctx.conversation.as_ref())
-                            .map(Conversation::kind)
-                            .or_else(|| super::event_kind(channel, message));
-                        super::unread_arrival(kind, mentioned)
+                        super::unread_arrival(msg_kind, mentioned)
                     };
                     let unread = matches!(arrival, Arrival::Unread { .. });
                     slot.state.fold_message(channel, &message.ts, arrival);
+                    if matches!(
+                        msg_kind,
+                        Some(ConversationKind::Im | ConversationKind::Mpim)
+                    ) {
+                        slot.state.dm_channels.insert(channel.clone());
+                    }
                     if unread {
                         if let Some(parked) = &slot.parked {
                             parked
@@ -589,7 +652,14 @@ impl App {
         } else {
             raw_title
         };
-        let tag = format!("bg:{ws_index}:{channel}:{}", message.ts);
+        let tag = match message
+            .thread_ts
+            .as_ref()
+            .filter(|t| !t.as_str().is_empty() && **t != message.ts)
+        {
+            Some(thread_ts) => format!("bg:{ws_index}:{channel}:{}:{thread_ts}", message.ts),
+            None => format!("bg:{ws_index}:{channel}:{}", message.ts),
+        };
         let vip_sound = decision
             .sender_is_vip
             .then(|| self.preferences.read(cx).settings().vip_sound);
@@ -852,5 +922,376 @@ mod bg_notification_tests {
             "spoken announcement must carry \"Shared a file\" fallback: {:?}",
             spoken[3]
         );
+    }
+
+    fn make_live_workspace_bridge(
+        team_id: &str,
+        team_name: &str,
+        channel_id: &str,
+        cx: &mut gpui::App,
+    ) -> (CoreBridge, crate::bridge::TestCoreHandle) {
+        use slackless_core::auth::Session;
+        use slackless_core::store::Store;
+        use slackless_core::types::{TeamId, User};
+        use std::sync::Mutex;
+
+        let tid = TeamId::from(team_id);
+        let mut store = Store::open_in_memory().expect("in-memory store");
+        store
+            .upsert_team(
+                &tid,
+                &Team {
+                    id: tid.clone(),
+                    name: team_name.to_owned(),
+                    domain: team_id.to_lowercase(),
+                    ..Default::default()
+                },
+            )
+            .expect("upsert team");
+        store
+            .upsert_conversation(
+                &tid,
+                &Conversation {
+                    id: ChannelId::from(channel_id),
+                    name: Some("general".into()),
+                    is_channel: true,
+                    is_member: true,
+                    ..Default::default()
+                },
+            )
+            .expect("upsert channel");
+        store
+            .upsert_conversation(
+                &tid,
+                &Conversation {
+                    id: ChannelId::from(format!("{channel_id}2")),
+                    name: Some("alerts".into()),
+                    is_channel: true,
+                    is_member: true,
+                    ..Default::default()
+                },
+            )
+            .expect("upsert second channel");
+        store
+            .upsert_users(
+                &tid,
+                &[User {
+                    id: UserId::from("U0ME"),
+                    name: "me".into(),
+                    real_name: Some("Me".into()),
+                    ..Default::default()
+                }],
+            )
+            .expect("upsert users");
+        let shared: SharedStore = Arc::new(Mutex::new(store));
+        let session = Session {
+            team_id: tid,
+            user_id: UserId::from("U0ME"),
+            workspace_url: format!("https://{}.slack.com", team_id.to_lowercase()),
+            xoxc_token: "xoxc-test".into(),
+            d_cookie: "xoxd-test".into(),
+        };
+        CoreBridge::test_harness(session, shared, cx)
+    }
+
+    #[::gpui::test]
+    fn bg_activity_filter_delete_scheduled_error_badge_empty_counts_and_switch_invariance(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use slackless_core::api::{
+            ActivityFeed as SlackFeed, ActivityFeedFilter, ActivityItem, ActivityKind,
+            ClientCounts, ConversationCounts, ScheduledMessage,
+        };
+        use slackless_core::types::UsergroupId;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+
+        let (b0, c0) = cx.update(|cx| make_live_workspace_bridge("T0WS0", "Alpha", "C0ALPHA", cx));
+        let (b1, c1) = cx.update(|cx| make_live_workspace_bridge("T0WS1", "Beta", "C0BETA", cx));
+        let mut fx0 = b0.snapshot(&HashMap::new()).expect("ws0 snapshot");
+        fx0.set_rail_workspaces(vec![
+            b0.team_summary().expect("ws0 team"),
+            b1.team_summary().expect("ws1 team"),
+        ]);
+
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new_multi(Arc::new(fx0), vec![b0, b1], window, cx);
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted app");
+        vcx.run_until_parked();
+        let _ = c0.drain_commands();
+        let _ = c1.drain_commands();
+
+        let make_item = |key: &str, ch: &str, unread: bool| ActivityItem {
+            kind: ActivityKind::Mention,
+            unread,
+            feed_ts: Ts::from("1700000100.000100"),
+            key: key.to_owned(),
+            channel: ChannelId::from(ch),
+            ts: Ts::from("1700000100.000100"),
+            ..Default::default()
+        };
+
+        // 1. Background workspace with empty counts and activity_unread == 3 reports mentions: 3,
+        //    and archive_only ActivityView must NOT overwrite slot.activity_unread.
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                assert!(a.slots[1].state.counts.is_empty());
+                a.on_workspace_event(
+                    1,
+                    &Event::ActivityView {
+                        filter: ActivityFeedFilter::default(),
+                        feed: Ok(Box::new(SlackFeed {
+                            items: vec![
+                                make_item("m1", "C0BETA", true),
+                                make_item("m2", "C0BETA", true),
+                                make_item("m3", "C0BETA", true),
+                            ],
+                            next_cursor: None,
+                        })),
+                        cursor: None,
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(a.slots[1].activity_unread, 3);
+                assert_eq!(
+                    a.workspace_badge(1, cx),
+                    WorkspaceBadge {
+                        mentions: 3,
+                        has_unreads: true,
+                    },
+                    "workspace_badge must report activity_unread == 3 even when counts is empty"
+                );
+
+                // Filtered (archive_only: true) ActivityView must leave slot.activity_unread intact.
+                a.on_workspace_event(
+                    1,
+                    &Event::ActivityView {
+                        filter: ActivityFeedFilter {
+                            archive_only: true,
+                            ..Default::default()
+                        },
+                        feed: Ok(Box::new(SlackFeed {
+                            items: vec![make_item("arch1", "C0BETA", false)],
+                            next_cursor: None,
+                        })),
+                        cursor: None,
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(
+                    a.slots[1].activity_unread, 3,
+                    "archive_only ActivityView must not overwrite background activity_unread"
+                );
+
+                // 2. Background chat.deleteScheduledMessage error must re-send LoadScheduledMessages
+                //    instead of dropping pending optimistic scheduled entries.
+                a.drafts.update(cx, |d, cx| {
+                    d.schedule(
+                        Entry {
+                            id: None,
+                            workspace: 1,
+                            channel: ChannelId::from("C0BETA"),
+                            thread_ts: None,
+                            label: "#general".into(),
+                            text: "Keep pending".into(),
+                            at: 1_900_000_000,
+                        },
+                        cx,
+                    );
+                });
+                a.on_workspace_event(
+                    1,
+                    &Event::Error("chat.deleteScheduledMessage: cant_delete".into()),
+                    window,
+                    cx,
+                );
+                assert_eq!(
+                    a.drafts
+                        .read(cx)
+                        .scheduled_for_channel(1, &ChannelId::from("C0BETA"))
+                        .len(),
+                    1,
+                    "chat.deleteScheduledMessage error must not drop pending scheduled entries"
+                );
+            });
+        });
+        vcx.run_until_parked();
+        let cmds1 = c1.drain_commands();
+        assert!(
+            cmds1.iter().any(|cmd| matches!(
+                cmd,
+                Command::Messaging(MessagingCommand::LoadScheduledMessages)
+            )),
+            "background chat.deleteScheduledMessage error must re-request LoadScheduledMessages, got {cmds1:?}"
+        );
+
+        // Feeding Event::ScheduledMessagesLoaded(Ok(...)) back for ws1 must restore the
+        // canceled remote scheduled entry into self.drafts alongside the optimistic entry.
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.on_workspace_event(
+                    1,
+                    &Event::ScheduledMessagesLoaded(Ok(vec![ScheduledMessage {
+                        id: "Q0RESTORED".to_owned(),
+                        channel_id: ChannelId::from("C0BETA"),
+                        thread_ts: None,
+                        post_at: 1_900_000_500,
+                        date_created: 1_899_999_000,
+                        text: "Restored scheduled entry".to_owned(),
+                        blocks: Vec::new(),
+                    }])),
+                    window,
+                    cx,
+                );
+                let scheduled = a
+                    .drafts
+                    .read(cx)
+                    .scheduled_for_channel(1, &ChannelId::from("C0BETA"));
+                assert_eq!(
+                    scheduled.len(),
+                    2,
+                    "background ScheduledMessagesLoaded must restore canceled remote entry while keeping optimistic pending entry"
+                );
+                assert!(
+                    scheduled.iter().any(|e| {
+                        e.1.id.as_deref() == Some("Q0RESTORED")
+                            && e.1.text == "Restored scheduled entry"
+                    }),
+                    "restored remote scheduled entry must be present in drafts, got {scheduled:?}"
+                );
+            });
+        });
+
+        // 3. Dock badge stays invariant across workspace switch when a channel has
+        //    mention_count: 1 and activity_unread: 1, and parked sidebar syncs activity_unread.
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                // Reset ws1 activity unread so only ws0 contributes to the dock badge.
+                a.on_workspace_event(
+                    1,
+                    &Event::ActivityView {
+                        filter: ActivityFeedFilter::default(),
+                        feed: Ok(Box::new(SlackFeed::default())),
+                        cursor: None,
+                    },
+                    window,
+                    cx,
+                );
+                // Active ws0 gets channel mention_count: 1 on a non-selected channel and
+                // activity_unread: 1.
+                let mention_ch = if a.channel.as_str() == "C0ALPHA" {
+                    ChannelId::from("C0ALPHA2")
+                } else {
+                    ChannelId::from("C0ALPHA")
+                };
+                a.on_workspace_event(
+                    0,
+                    &Event::Counts(Box::new(ClientCounts {
+                        channels: vec![ConversationCounts {
+                            id: mention_ch.clone(),
+                            has_unreads: true,
+                            mention_count: 1,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    })),
+                    window,
+                    cx,
+                );
+                a.sidebar.update(cx, |s, cx| s.set_activity_unread(1, cx));
+                a.activity.update(cx, |v, cx| v.restore_unread_count(1, cx));
+                a.sync_badge(cx);
+                assert_eq!(
+                    a.ws.counts.get(&mention_ch).map(|c| c.mention_count),
+                    Some(1),
+                    "precondition: non-selected channel must retain mention_count == 1"
+                );
+                assert_eq!(
+                    a.badge,
+                    Some(1),
+                    "active ws0 with channel mention_count: 1 and activity_unread: 1 must badge 1"
+                );
+
+                // Switch ws0 -> ws1: ws0 is now parked; dock badge must remain 1 (no double-count).
+                a.switch_workspace(1, window, cx);
+                assert_eq!(a.workspace, 1);
+                a.sync_badge(cx);
+                assert_eq!(
+                    a.workspace_badge(0, cx),
+                    WorkspaceBadge {
+                        mentions: 1,
+                        has_unreads: true,
+                    },
+                    "parked ws0 must not double-count channel @mentions on top of activity_unread"
+                );
+                assert_eq!(
+                    a.badge,
+                    Some(1),
+                    "dock badge must stay invariant across workspace switch"
+                );
+
+                // Background default ActivityView on parked ws0 must sync parked.views.sidebar.
+                a.on_workspace_event(
+                    0,
+                    &Event::ActivityView {
+                        filter: ActivityFeedFilter::default(),
+                        feed: Ok(Box::new(SlackFeed {
+                            items: vec![
+                                make_item("a1", "C0ALPHA", true),
+                                make_item("a2", "C0ALPHA", true),
+                            ],
+                            next_cursor: None,
+                        })),
+                        cursor: None,
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(a.slots[0].activity_unread, 2);
+                assert_eq!(
+                    a.slots[0]
+                        .parked
+                        .as_ref()
+                        .expect("ws0 parked")
+                        .views
+                        .sidebar
+                        .read(cx)
+                        .activity_unread(),
+                    2,
+                    "background ActivityView must sync parked sidebar activity_unread"
+                );
+
+                // Background Event::Usergroups on a parked workspace must mark reload = Full so
+                // switching back reloads server usergroups instead of keeping stale parked fixtures.
+                a.slots[0].state.reload = None;
+                a.on_workspace_event(
+                    0,
+                    &Event::Usergroups(vec![Usergroup {
+                        id: UsergroupId::from("S0ENG"),
+                        name: "Engineering".to_owned(),
+                        handle: "eng".to_owned(),
+                        ..Default::default()
+                    }]),
+                    window,
+                    cx,
+                );
+                assert!(
+                    matches!(a.slots[0].state.reload, Some(Reload::Full)),
+                    "background Event::Usergroups on parked workspace must set Reload::Full"
+                );
+                assert_eq!(a.slots[0].state.usergroups.len(), 1);
+            });
+        });
     }
 }

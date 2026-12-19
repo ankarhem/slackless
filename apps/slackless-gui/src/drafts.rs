@@ -16,9 +16,9 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    App, AppContext as _, Context, Entity, EventEmitter, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Window, div, px,
+    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use slackless_core::types::{ChannelId, time};
 
@@ -178,8 +178,11 @@ pub enum DraftsEvent {
 }
 
 pub struct DraftsView {
+    focus: FocusHandle,
     workspace: usize,
     tab: DraftsTab,
+    /// Keyboard-selected row index within the active tab's entries (`Up` / `Down` / `Enter`).
+    selected: Option<usize>,
     drafts: Vec<Entry>,
     scheduled: Vec<Entry>,
     sent: Vec<Entry>,
@@ -191,11 +194,19 @@ pub struct DraftsView {
 
 impl EventEmitter<DraftsEvent> for DraftsView {}
 
+impl Focusable for DraftsView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
 impl DraftsView {
     pub fn new(cx: &mut App) -> Entity<DraftsView> {
-        cx.new(|_| DraftsView {
+        cx.new(|cx| DraftsView {
+            focus: cx.focus_handle(),
             workspace: 0,
             tab: DraftsTab::Drafts,
+            selected: None,
             drafts: Vec::new(),
             scheduled: Vec::new(),
             sent: Vec::new(),
@@ -207,6 +218,7 @@ impl DraftsView {
     pub fn set_workspace(&mut self, workspace: usize, cx: &mut Context<Self>) {
         if self.workspace != workspace {
             self.workspace = workspace;
+            self.selected = None;
             cx.notify();
         }
     }
@@ -541,8 +553,75 @@ impl DraftsView {
     pub fn show(&mut self, tab: DraftsTab, cx: &mut Context<Self>) {
         if self.tab != tab {
             self.tab = tab;
+            self.selected = None;
             cx.notify();
         }
+    }
+
+    #[cfg(test)]
+    pub fn selected_index(&self) -> Option<usize> {
+        self.selected
+    }
+
+    pub fn step(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let len = self.entries().len();
+        if len == 0 {
+            if self.selected.take().is_some() {
+                cx.notify();
+            }
+            return;
+        }
+        let last = len - 1;
+        let next = match self.selected.map(|pos| pos.min(last)) {
+            Some(pos) if forward => (pos + 1).min(last),
+            Some(pos) => pos.saturating_sub(1),
+            None => 0,
+        };
+        self.selected = Some(next);
+        cx.notify();
+    }
+
+    pub fn open_selected(&mut self, cx: &mut Context<Self>) {
+        let target = {
+            let entries = self.entries();
+            if entries.is_empty() {
+                None
+            } else {
+                self.selected
+                    .map(|pos| pos.min(entries.len() - 1))
+                    .map(|pos| {
+                        let entry = entries[pos];
+                        (
+                            entry.workspace,
+                            entry.channel.clone(),
+                            entry.thread_ts.clone(),
+                        )
+                    })
+            }
+        };
+        if let Some((workspace, channel, thread_ts)) = target {
+            cx.emit(DraftsEvent::Open {
+                workspace,
+                channel,
+                thread_ts,
+            });
+        } else if self.entries().is_empty() {
+            self.selected = None;
+        }
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.modifiers.modified() {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "down" => self.step(true, cx),
+            "up" => self.step(false, cx),
+            "enter" => self.open_selected(cx),
+            "escape" => cx.emit(DraftsEvent::Close),
+            _ => return,
+        }
+        cx.stop_propagation();
     }
 
     fn entries(&self) -> Vec<&Entry> {
@@ -623,8 +702,11 @@ impl Render for DraftsView {
             }));
 
         let tab = self.tab;
-        let rows: Vec<_> = self
-            .entries()
+        let entries = self.entries();
+        let selected = self
+            .selected
+            .and_then(|pos| (!entries.is_empty()).then(|| pos.min(entries.len() - 1)));
+        let rows: Vec<_> = entries
             .into_iter()
             .enumerate()
             .map(|(ix, entry)| {
@@ -699,6 +781,7 @@ impl Render for DraftsView {
                     .border_b_1()
                     .border_color(border)
                     .cursor_pointer()
+                    .when(selected == Some(ix), |el| el.bg(hover))
                     .hover(|el| el.bg(hover))
                     .child(
                         v_flex()
@@ -775,6 +858,8 @@ impl Render for DraftsView {
         });
 
         v_flex()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key_down))
             .size_full()
             .child(
                 h_flex()
@@ -1372,5 +1457,111 @@ mod tests {
         cx.simulate_click(row_pt, gpui::Modifiers::default());
         cx.run_until_parked();
         assert_eq!(*opened.borrow(), vec![(0, ch, Some(root_ts))]);
+    }
+
+    #[gpui::test]
+    fn drafts_view_keyboard_navigation_selects_opens_and_closes(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = mounted.clone();
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let events_sub = events.clone();
+        let (_root, vcx) = cx.add_window_view(|window, cx| {
+            let view = DraftsView::new(cx);
+            cx.subscribe(&view, move |_, _, event, _| match event {
+                DraftsEvent::Open {
+                    workspace,
+                    channel,
+                    thread_ts,
+                } => {
+                    events_sub.borrow_mut().push(format!(
+                        "open:{workspace}:{}:{}",
+                        channel.as_str(),
+                        thread_ts.as_ref().map_or("", |t| t.as_str())
+                    ));
+                }
+                DraftsEvent::Close => {
+                    events_sub.borrow_mut().push("close".to_owned());
+                }
+                _ => {}
+            })
+            .detach();
+            *slot.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let view = mounted.borrow_mut().take().expect("DraftsView mounted");
+        let c1 = ChannelId::from("C0FIRST");
+        let c2 = ChannelId::from("C0SECOND");
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                // `set_draft` inserts at index 0, so c2 becomes row 0 and c1 becomes row 1.
+                v.set_draft(
+                    Entry {
+                        id: None,
+                        workspace: 0,
+                        channel: c1.clone(),
+                        thread_ts: None,
+                        label: "# first".into(),
+                        text: "draft one".into(),
+                        at: 100,
+                    },
+                    cx,
+                );
+                v.set_draft(
+                    Entry {
+                        id: None,
+                        workspace: 0,
+                        channel: c2.clone(),
+                        thread_ts: None,
+                        label: "# second".into(),
+                        text: "draft two".into(),
+                        at: 200,
+                    },
+                    cx,
+                );
+            });
+            let _ = window.draw(cx);
+            let focus = view.read(cx).focus_handle(cx);
+            focus.focus(window, cx);
+            let _ = window.draw(cx);
+        });
+
+        // Arrow Down moves None -> 0 -> 1 (clamped at 1); Arrow Up moves back 1 -> 0.
+        vcx.simulate_keystrokes("down");
+        vcx.run_until_parked();
+        vcx.read(|cx| assert_eq!(view.read(cx).selected, Some(0)));
+
+        vcx.simulate_keystrokes("down");
+        vcx.run_until_parked();
+        vcx.read(|cx| assert_eq!(view.read(cx).selected, Some(1)));
+
+        vcx.simulate_keystrokes("down");
+        vcx.run_until_parked();
+        vcx.read(|cx| assert_eq!(view.read(cx).selected, Some(1)));
+
+        // Enter emits DraftsEvent::Open for row 1 (C0FIRST).
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        assert_eq!(*events.borrow(), vec!["open:0:C0FIRST:".to_owned()]);
+
+        // Up returns to row 0 (C0SECOND); Enter opens it; Escape emits Close.
+        vcx.simulate_keystrokes("up");
+        vcx.run_until_parked();
+        vcx.read(|cx| assert_eq!(view.read(cx).selected, Some(0)));
+
+        vcx.simulate_keystrokes("enter");
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        assert_eq!(
+            *events.borrow(),
+            vec![
+                "open:0:C0FIRST:".to_owned(),
+                "open:0:C0SECOND:".to_owned(),
+                "close".to_owned(),
+            ]
+        );
     }
 }

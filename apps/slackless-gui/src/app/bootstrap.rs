@@ -1057,6 +1057,7 @@ fn wire_feature_view_subscriptions(
                 } => {
                     this.submit(
                         messaging::OutgoingMessage {
+                            workspace: this.workspace,
                             channel: channel.clone(),
                             thread_ts: Some(thread_ts.clone()),
                             broadcast: *broadcast,
@@ -1171,6 +1172,7 @@ fn wire_feature_view_subscriptions(
                 }
                 UnreadsEvent::Reply { channel, text } => {
                     let msg = messaging::OutgoingMessage {
+                        workspace: this.workspace,
                         channel: channel.clone(),
                         thread_ts: None,
                         broadcast: false,
@@ -1574,7 +1576,8 @@ fn wire_feature_view_subscriptions(
                 DirectoryEvent::Open(channel) => this.select(channel.clone(), cx),
                 DirectoryEvent::Close => {
                     if this.page == MainPage::Directory {
-                        this.page = MainPage::Channel;
+                        this.close_full_column_views(cx);
+                        this.sync_window_title(cx);
                     }
                     cx.notify();
                 }
@@ -1818,8 +1821,12 @@ impl App {
                 workspace,
                 channel,
                 ts,
+                thread_ts,
             } => {
                 if let Some(ws_ix) = workspace {
+                    if !self.rail.contains(&ws_ix) {
+                        return;
+                    }
                     if ws_ix != self.workspace {
                         self.switch_workspace(ws_ix, window, cx);
                         if self.workspace != ws_ix {
@@ -1853,8 +1860,114 @@ impl App {
                         return;
                     }
                 }
-                self.select(channel, cx);
-                self.messages.update(cx, |list, cx| list.reveal(&ts, cx));
+                self.select(channel.clone(), cx);
+                if let Some(root) =
+                    thread_ts.filter(|root| !root.as_str().is_empty() && *root != ts)
+                {
+                    self.messages.update(cx, |list, cx| list.reveal(&root, cx));
+                    self.open_thread(channel, root, cx);
+                    self.thread.update(cx, |panel, cx| panel.reveal(ts, cx));
+                } else {
+                    self.messages.update(cx, |list, cx| list.reveal(&ts, cx));
+                }
+            }
+            helpers::NotificationTarget::Later {
+                workspace,
+                channel,
+                ts,
+            } => {
+                if let Some(ws_ix) = workspace {
+                    if !self.rail.contains(&ws_ix) {
+                        return;
+                    }
+                    if ws_ix != self.workspace {
+                        self.switch_workspace(ws_ix, window, cx);
+                        if self.workspace != ws_ix {
+                            return;
+                        }
+                    }
+                } else if ts.as_str() == "file" {
+                    let file_id = channel.as_str();
+                    let owner = {
+                        let later = self.later.read(cx);
+                        if later.saved_files_in(self.workspace).contains(file_id) {
+                            None
+                        } else {
+                            (0..self.slots.len()).find(|&ix| {
+                                ix != self.workspace
+                                    && self.rail.contains(&ix)
+                                    && later.saved_files_in(ix).contains(file_id)
+                            })
+                        }
+                    };
+                    if let Some(ws_ix) = owner {
+                        self.switch_workspace(ws_ix, window, cx);
+                        if self.workspace != ws_ix {
+                            return;
+                        }
+                    }
+                } else if channel.as_str() != crate::later::PERSONAL_TODO_CHANNEL
+                    && self.fixtures.conversation(&channel).is_none()
+                    && !self.ws.counts.contains_key(&channel)
+                {
+                    let owner = self.slots.iter().enumerate().find_map(|(ix, slot)| {
+                        if ix == self.workspace || !self.rail.contains(&ix) {
+                            return None;
+                        }
+                        let in_parked = slot
+                            .parked
+                            .as_ref()
+                            .is_some_and(|p| p.fixtures.conversation(&channel).is_some());
+                        let in_counts = slot.state.counts.contains_key(&channel);
+                        (in_parked || in_counts).then_some(ix)
+                    });
+                    if let Some(ws_ix) = owner {
+                        self.switch_workspace(ws_ix, window, cx);
+                        if self.workspace != ws_ix {
+                            return;
+                        }
+                    } else if self.slots.len() > 1 {
+                        return;
+                    }
+                }
+                if channel.as_str() == crate::later::PERSONAL_TODO_CHANNEL || ts.as_str() == "file"
+                {
+                    self.open_later(cx);
+                    return;
+                }
+                let thread_root = self
+                    .later
+                    .read(cx)
+                    .thread_root_for(self.workspace, &channel, &ts)
+                    .or_else(|| {
+                        self.fixtures
+                            .messages
+                            .get(&channel)
+                            .into_iter()
+                            .flatten()
+                            .find(|m| m.ts == ts)
+                            .and_then(|m| m.thread_ts.as_ref())
+                            .filter(|root| !root.as_str().is_empty() && **root != ts)
+                            .cloned()
+                    })
+                    .or_else(|| {
+                        self.fixtures
+                            .threads
+                            .iter()
+                            .find(|((ch, _), replies)| {
+                                *ch == channel && replies.iter().any(|m| m.ts == ts)
+                            })
+                            .map(|((_, root), _)| root.clone())
+                            .filter(|root| !root.as_str().is_empty() && *root != ts)
+                    });
+                self.select(channel.clone(), cx);
+                if let Some(root) = thread_root {
+                    self.messages.update(cx, |list, cx| list.reveal(&root, cx));
+                    self.open_thread(channel, root, cx);
+                    self.thread.update(cx, |panel, cx| panel.reveal(ts, cx));
+                } else {
+                    self.messages.update(cx, |list, cx| list.reveal(&ts, cx));
+                }
             }
         }
     }
@@ -2897,6 +3010,148 @@ mod close_behavior_tests {
                 "SearchEvent::Close must restore conversation window title, got {:?}",
                 a.window_title
             );
+        });
+
+        // 4. DirectoryEvent::Close must reset page, sidebar home highlight, and window title.
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.open_directory(cx);
+                app.sync_window_title_in(window);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let a = app.read(cx);
+            assert_eq!(a.page, MainPage::Directory);
+            assert!(
+                a.window_title.starts_with("Home - "),
+                "Directory page should title window as Home, got {:?}",
+                a.window_title
+            );
+            let directory = a.directory.clone();
+            directory.update(cx, |_, cx| cx.emit(DirectoryEvent::Close));
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let a = app.read(cx);
+            assert_eq!(a.page, MainPage::Channel);
+            assert_eq!(
+                a.sidebar.read(cx).active_nav(),
+                NavItem::Home,
+                "DirectoryEvent::Close must reset sidebar rail highlight to Home"
+            );
+            assert!(
+                !a.window_title.starts_with("Home - "),
+                "DirectoryEvent::Close must restore conversation window title, got {:?}",
+                a.window_title
+            );
+        });
+    }
+
+    #[gpui_kit::gpui::test]
+    fn route_notification_target_opens_thread_replies_and_unvisited_later_workspace(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+
+        use gpui_kit::base::Root;
+
+        use super::*;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+
+        let fx = fixtures::load();
+        let ws0_ch = fx
+            .channels
+            .first()
+            .map(|c| c.id.clone())
+            .expect("ws0 channel");
+        let ws1_fx = fixtures::workspace(1);
+        let ws1_ch = ws1_fx
+            .channels
+            .first()
+            .map(|c| c.id.clone())
+            .expect("ws1 channel");
+
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new(Arc::new(fx), CoreBridge::offline(), window, cx);
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted App");
+        vcx.run_until_parked();
+
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                // 1. Foreground thread reply tag `msg:<ch>:<ts>:<thread_ts>` opens the thread panel.
+                let fg_tag = format!("msg:{ws0_ch}:1700.002:1700.001");
+                let fg_target = parse_notification_target(&fg_tag).expect("fg thread tag");
+                a.route_notification_target(fg_target, window, cx);
+                assert_eq!(a.workspace, 0);
+                assert_eq!(a.channel, ws0_ch);
+                assert_eq!(a.right_pane, RightPane::Thread);
+                assert_eq!(
+                    a.thread.read(cx).open_thread(),
+                    Some((ws0_ch.clone(), Ts::from("1700.001"))),
+                    "msg thread tag must open thread panel on root ts"
+                );
+
+                // 2. Unvisited background workspace `later:<ws>:<ch>:<ts>` switches directly
+                //    even when `slot.parked` is None.
+                assert!(
+                    a.slots[1].parked.is_none(),
+                    "precondition: workspace 1 has not been visited yet"
+                );
+                let later_tag = format!("later:1:{ws1_ch}:1700.003");
+                let later_target = parse_notification_target(&later_tag).expect("later tag");
+                a.route_notification_target(later_target, window, cx);
+                assert_eq!(
+                    a.workspace, 1,
+                    "workspace-scoped Later tag must switch directly to unvisited workspace 1"
+                );
+                assert_eq!(
+                    a.channel, ws1_ch,
+                    "workspace-scoped Later tag must select target channel in workspace 1"
+                );
+
+                // 3. Switch back to workspace 0, then click a `bg:1:<ch>:<ts>:<thread_ts>` tag.
+                a.switch_workspace(0, window, cx);
+                assert_eq!(a.workspace, 0);
+                let bg_tag = format!("bg:1:{ws1_ch}:1700.002:1700.001");
+                let bg_target = parse_notification_target(&bg_tag).expect("bg thread tag");
+                a.route_notification_target(bg_target, window, cx);
+                assert_eq!(a.workspace, 1);
+                assert_eq!(a.channel, ws1_ch);
+                assert_eq!(a.right_pane, RightPane::Thread);
+                assert_eq!(
+                    a.thread.read(cx).open_thread(),
+                    Some((ws1_ch.clone(), Ts::from("1700.001"))),
+                    "bg thread tag must switch workspace and open thread panel on root ts"
+                );
+
+                // 4. Saved-file Later reminder tag `later:<ws>:<file_id>:file` switches to the
+                //    target workspace and opens Later rather than selecting the file ID as a channel.
+                a.switch_workspace(0, window, cx);
+                assert_eq!(a.workspace, 0);
+                let file_target =
+                    parse_notification_target("later:1:F0123:file").expect("later file tag");
+                a.route_notification_target(file_target, window, cx);
+                assert_eq!(
+                    a.workspace, 1,
+                    "saved-file Later tag must switch to target workspace"
+                );
+                assert_eq!(
+                    a.page,
+                    MainPage::Later,
+                    "saved-file Later tag must open Later view"
+                );
+            });
         });
     }
 

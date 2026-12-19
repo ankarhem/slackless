@@ -2321,6 +2321,7 @@ fn wired_activity_toggle_read_workspace_isolation_and_drafts_cancel_routing(
                     next_cursor: None,
                 })),
                 cursor: None,
+                filter: Default::default(),
             },
             cx,
         );
@@ -8104,6 +8105,7 @@ fn wired_messaging_unsend_broadcast_secret_guards_and_add_to_list_emit_commands(
                     preview: "xoxb-1234…".into(),
                 }],
                 crate::app::messaging::OutgoingMessage {
+                    workspace: a.workspace,
                     channel: general.clone(),
                     thread_ts: None,
                     broadcast: false,
@@ -8742,6 +8744,7 @@ fn wired_core_and_background_workspace_events_update_state_and_emit_commands(
             Event::ActivityView {
                 feed: Err("temporarily unavailable".into()),
                 cursor: None,
+                filter: Default::default(),
             },
             cx,
         );
@@ -9211,6 +9214,7 @@ fn wired_core_and_background_workspace_events_update_state_and_emit_commands(
                     next_cursor: None,
                 })),
                 cursor: None,
+                filter: Default::default(),
             },
             cx,
         );
@@ -14035,6 +14039,7 @@ fn wired_emoji_picker_targets_catchup_nav_bg_events_and_preferences_sync_work(
                 &Event::ActivityView {
                     feed: Ok(Box::new(feed)),
                     cursor: None,
+                    filter: Default::default(),
                 },
                 window,
                 cx,
@@ -14199,6 +14204,7 @@ fn wired_emoji_picker_targets_catchup_nav_bg_events_and_preferences_sync_work(
                 &Event::ActivityView {
                     feed: Err("activity unavailable".into()),
                     cursor: None,
+                    filter: Default::default(),
                 },
                 window,
                 cx,
@@ -15316,6 +15322,7 @@ fn wired_activity_views_persist_per_workspace_across_switches_relaunch_and_offli
                         next_cursor: None,
                     })),
                     cursor: None,
+                    filter: Default::default(),
                 },
                 cx,
             );
@@ -18437,6 +18444,7 @@ fn activity_continuation_cursor_guards_and_workspace_switch_badge(cx: &mut gpui:
                     next_cursor: Some("c2".into()),
                 })),
                 cursor: None,
+                filter: Default::default(),
             },
             cx,
         );
@@ -18467,6 +18475,7 @@ fn activity_continuation_cursor_guards_and_workspace_switch_badge(cx: &mut gpui:
                     next_cursor: Some("c3".into()),
                 })),
                 cursor: Some("c2".into()),
+                filter: Default::default(),
             },
             cx,
         );
@@ -18499,6 +18508,7 @@ fn activity_continuation_cursor_guards_and_workspace_switch_badge(cx: &mut gpui:
             Event::ActivityView {
                 feed: Err("page3_failed".into()),
                 cursor: Some("c3".into()),
+                filter: Default::default(),
             },
             cx,
         );
@@ -18516,6 +18526,7 @@ fn activity_continuation_cursor_guards_and_workspace_switch_badge(cx: &mut gpui:
             Event::ActivityView {
                 feed: Err("page1_failed".into()),
                 cursor: None,
+                filter: Default::default(),
             },
             cx,
         );
@@ -18542,6 +18553,7 @@ fn activity_continuation_cursor_guards_and_workspace_switch_badge(cx: &mut gpui:
                     next_cursor: Some("bg-c2".into()),
                 })),
                 cursor: None,
+                filter: Default::default(),
             },
             cx,
         );
@@ -18552,6 +18564,7 @@ fn activity_continuation_cursor_guards_and_workspace_switch_badge(cx: &mut gpui:
                     next_cursor: None,
                 })),
                 cursor: Some("bg-c2".into()),
+                filter: Default::default(),
             },
             cx,
         );
@@ -18583,6 +18596,7 @@ fn activity_continuation_cursor_guards_and_workspace_switch_badge(cx: &mut gpui:
                     next_cursor: Some("a-c2".into()),
                 })),
                 cursor: None,
+                filter: Default::default(),
             },
             cx,
         );
@@ -18610,6 +18624,7 @@ fn activity_continuation_cursor_guards_and_workspace_switch_badge(cx: &mut gpui:
                     next_cursor: Some("a-c3".into()),
                 })),
                 cursor: Some("a-c2".into()),
+                filter: Default::default(),
             },
             cx,
         );
@@ -18659,6 +18674,7 @@ fn activity_continuation_cursor_guards_and_workspace_switch_badge(cx: &mut gpui:
                     next_cursor: Some("a-c4".into()),
                 })),
                 cursor: Some("a-c3".into()),
+                filter: Default::default(),
             },
             cx,
         );
@@ -18666,6 +18682,7 @@ fn activity_continuation_cursor_guards_and_workspace_switch_badge(cx: &mut gpui:
             Event::ActivityView {
                 feed: Err("late_err".into()),
                 cursor: Some("a-c3".into()),
+                filter: Default::default(),
             },
             cx,
         );

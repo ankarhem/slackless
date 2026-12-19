@@ -704,6 +704,7 @@ pub(super) fn subscribe_workspace(
                     content,
                 } => {
                     let msg = messaging::OutgoingMessage {
+                        workspace: this.workspace,
                         channel: channel.clone(),
                         thread_ts: Some(thread_ts.clone()),
                         broadcast: true,
@@ -726,6 +727,7 @@ pub(super) fn subscribe_workspace(
                 } => {
                     this.submit(
                         messaging::OutgoingMessage {
+                            workspace: this.workspace,
                             channel: channel.clone(),
                             thread_ts: Some(thread_ts.clone()),
                             broadcast: *broadcast,

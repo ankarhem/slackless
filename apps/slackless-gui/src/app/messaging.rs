@@ -747,7 +747,7 @@ pub(in crate::app) struct ScheduleSpec {
     pub when_label: String,
 }
 
-struct PendingSchedule {
+pub(super) struct PendingSchedule {
     workspace: usize,
     spec: ScheduleSpec,
     content: MessageContent,
@@ -782,7 +782,9 @@ impl App {
         if composer::outgoing_guard_prefs(cx).warn_before_sending_secrets {
             let matches = slackless_core::detect_secrets(&pending_schedule.content.text);
             if !matches.is_empty() {
-                let pending = Rc::new(Cell::new(Some(pending_schedule)));
+                self.restore_pending_schedule_guard(cx);
+                let pending = Rc::new(RefCell::new(Some(pending_schedule)));
+                self.ws.pending_schedule_guard = Some(Rc::clone(&pending));
                 let (this_send, this_cancel) = (cx.weak_entity(), cx.weak_entity());
                 composer::confirm_secret_send_dialog(
                     matches,
@@ -791,25 +793,26 @@ impl App {
                     {
                         let pending = Rc::clone(&pending);
                         move |window, cx| {
-                            if let Some(scheduled) = pending.take() {
+                            let scheduled = pending.borrow_mut().take();
+                            if let Some(scheduled) = scheduled {
                                 let _ = this_send.update(cx, |app, cx| {
+                                    app.clear_schedule_guard_if(&pending);
                                     app.finish_schedule_at(scheduled, window, cx);
                                 });
                             }
                         }
                     },
-                    {
-                        let pending = Rc::clone(&pending);
-                        move |_, cx| {
-                            if let Some(scheduled) = pending.take() {
-                                let _ = this_cancel.update(cx, |app, cx| {
-                                    app.restore_canceled_schedule(
-                                        scheduled.workspace,
-                                        scheduled.spec,
-                                        cx,
-                                    );
-                                });
-                            }
+                    move |_, cx| {
+                        let scheduled = pending.borrow_mut().take();
+                        if let Some(scheduled) = scheduled {
+                            let _ = this_cancel.update(cx, |app, cx| {
+                                app.clear_schedule_guard_if(&pending);
+                                app.restore_canceled_schedule(
+                                    scheduled.workspace,
+                                    scheduled.spec,
+                                    cx,
+                                );
+                            });
                         }
                     },
                 );
@@ -968,6 +971,7 @@ impl App {
         let label = entry.label.clone();
         // A scheduled message is kept as its draft text; it posts as the draft would have.
         let msg = OutgoingMessage {
+            workspace: entry.workspace,
             channel: entry.channel.clone(),
             thread_ts: entry.thread_ts.clone(),
             broadcast: false,
@@ -994,10 +998,11 @@ pub(super) enum OutgoingOrigin {
     External,
 }
 
-/// A message on its way out, with the target captured when it was submitted: a channel switch
-/// while a confirmation dialog is open cannot redirect it.
+/// A message on its way out, with the target captured when it was submitted: a channel or
+/// workspace switch while a confirmation dialog is open cannot redirect it.
 #[derive(Clone)]
 pub(super) struct OutgoingMessage {
+    pub workspace: usize,
     pub channel: ChannelId,
     /// `Some` for a thread reply, which `broadcast` then also posts to the channel.
     pub thread_ts: Option<Ts>,
@@ -1621,6 +1626,7 @@ impl App {
     ) {
         self.submit(
             OutgoingMessage {
+                workspace: self.workspace,
                 channel: self.channel.clone(),
                 thread_ts: None,
                 broadcast: false,
@@ -1663,16 +1669,29 @@ impl App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let fresh_members = self.ws.member_counts.get(&msg.channel).copied();
-        let is_channel_manager = self
-            .ws
+        let origin_ws = msg.workspace;
+        if origin_ws != self.workspace && !self.rail.contains(&origin_ws) {
+            return false;
+        }
+        let Some(ws_state) = (if origin_ws == self.workspace {
+            Some(&self.ws)
+        } else {
+            self.slots.get(origin_ws).map(|slot| &slot.state)
+        }) else {
+            return false;
+        };
+        let fixtures = self
+            .workspace_fixtures(origin_ws)
+            .unwrap_or_else(|| self.fixtures.clone());
+        let fresh_members = ws_state.member_counts.get(&msg.channel).copied();
+        let is_channel_manager = ws_state
             .channel_managers
             .get(&msg.channel)
-            .is_some_and(|users| users.contains(&self.fixtures.self_user));
-        let prefs = self.ws.channel_prefs.get(&msg.channel);
+            .is_some_and(|users| users.contains(&fixtures.self_user));
+        let prefs = ws_state.channel_prefs.get(&msg.channel);
         let Some(guard) = broadcast_guard(
             &msg.content,
-            &self.fixtures,
+            &fixtures,
             &msg.channel,
             fresh_members,
             is_channel_manager,
@@ -1681,27 +1700,32 @@ impl App {
             self.dispatch(msg, cx);
             return true;
         };
+        self.restore_pending_send_guard(cx);
         let (this_send, this_cancel) = (cx.weak_entity(), cx.weak_entity());
-        // Taken once on Send or Cancel, so staged files are neither copied nor dropped.
-        let pending = Rc::new(Cell::new(Some(msg)));
+        // Taken once on Send, Cancel, or workspace switch so staged files are neither copied nor dropped.
+        let pending = Rc::new(RefCell::new(Some(msg)));
+        self.ws.pending_send_guard = Some(Rc::clone(&pending));
         confirm_broadcast(
             guard,
             {
                 let pending = Rc::clone(&pending);
                 move |_, cx| {
-                    if let Some(msg) = pending.take() {
-                        let _ = this_send.update(cx, |app, cx| app.dispatch(msg, cx));
+                    let msg = pending.borrow_mut().take();
+                    if let Some(msg) = msg {
+                        let _ = this_send.update(cx, |app, cx| {
+                            app.clear_send_guard_if(&pending);
+                            app.dispatch(msg, cx);
+                        });
                     }
                 }
             },
-            {
-                let pending = Rc::clone(&pending);
-                move |_, cx| {
-                    if let Some(msg) = pending.take() {
-                        let _ = this_cancel.update(cx, |app, cx| {
-                            app.restore_canceled_send(msg, cx);
-                        });
-                    }
+            move |_, cx| {
+                let msg = pending.borrow_mut().take();
+                if let Some(msg) = msg {
+                    let _ = this_cancel.update(cx, |app, cx| {
+                        app.clear_send_guard_if(&pending);
+                        app.restore_canceled_send(msg, cx);
+                    });
                 }
             },
             window,
@@ -1714,13 +1738,15 @@ impl App {
     /// keys. `msg` waits in it: "Send anyway" continues through [`Self::guard_broadcast`]; Cancel
     /// puts its text and staged files back into the main composer when it came from there.
     pub(super) fn confirm_secret_send(
-        &self,
+        &mut self,
         matches: Vec<slackless_core::SecretMatch>,
         msg: OutgoingMessage,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let pending = Rc::new(Cell::new(Some(msg)));
+        self.restore_pending_send_guard(cx);
+        let pending = Rc::new(RefCell::new(Some(msg)));
+        self.ws.pending_send_guard = Some(Rc::clone(&pending));
         let summary_lines: Vec<String> = matches
             .iter()
             .map(|m| format!("\u{2022} {}: {}", m.kind, m.preview))
@@ -1754,18 +1780,71 @@ impl App {
         .on_cancel({
             let pending = Rc::clone(&pending);
             move |_, cx| {
-                if let Some(msg) = pending.take() {
+                let msg = pending.borrow_mut().take();
+                if let Some(msg) = msg {
                     let _ = this_cancel.update(cx, |app, cx| {
+                        app.clear_send_guard_if(&pending);
                         app.restore_canceled_send(msg, cx);
                     });
                 }
             }
         })
         .open(window, cx, move |window, cx| {
-            if let Some(msg) = pending.take() {
-                let _ = this_send.update(cx, |app, cx| app.guard_broadcast(msg, window, cx));
+            let msg = pending.borrow_mut().take();
+            if let Some(msg) = msg {
+                let _ = this_send.update(cx, |app, cx| {
+                    app.clear_send_guard_if(&pending);
+                    app.guard_broadcast(msg, window, cx);
+                });
             }
         });
+    }
+
+    /// Restore any unsent message or scheduled entry currently held by an open secret or
+    /// `@channel` confirmation dialog before closing dialogs / switching workspaces.
+    pub(super) fn restore_pending_send_guards(&mut self, cx: &mut Context<Self>) {
+        self.restore_pending_send_guard(cx);
+        self.restore_pending_schedule_guard(cx);
+    }
+
+    fn restore_pending_send_guard(&mut self, cx: &mut Context<Self>) {
+        if let Some(pending) = self.ws.pending_send_guard.take() {
+            let msg = pending.borrow_mut().take();
+            if let Some(msg) = msg {
+                self.restore_canceled_send(msg, cx);
+            }
+        }
+    }
+
+    fn restore_pending_schedule_guard(&mut self, cx: &mut Context<Self>) {
+        if let Some(pending) = self.ws.pending_schedule_guard.take() {
+            let scheduled = pending.borrow_mut().take();
+            if let Some(scheduled) = scheduled {
+                self.restore_canceled_schedule(scheduled.workspace, scheduled.spec, cx);
+            }
+        }
+    }
+
+    fn clear_send_guard_if(&mut self, handle: &Rc<RefCell<Option<OutgoingMessage>>>) {
+        if self
+            .ws
+            .pending_send_guard
+            .as_ref()
+            .is_some_and(|current| Rc::ptr_eq(current, handle))
+        {
+            self.ws.pending_send_guard = None;
+        }
+    }
+
+    fn clear_schedule_guard_if(&mut self, handle: &Rc<RefCell<Option<PendingSchedule>>>) {
+        if self
+            .ws
+            .pending_schedule_guard
+            .as_ref()
+            .is_some_and(|current| Rc::ptr_eq(current, handle))
+        {
+            self.ws.pending_schedule_guard = None;
+        }
     }
 
     /// Open the duplicate slash-command disambiguation picker dialog (`F-COLLAB-686`) when
@@ -1915,8 +1994,19 @@ impl App {
     /// Returns `true` when the live workspace RTM connection is currently disconnected or
     /// reconnecting (so outgoing messages will land directly in the durable V13 outbox).
     pub(super) fn is_connection_offline(&self) -> bool {
+        self.is_workspace_offline(self.workspace)
+    }
+
+    fn is_workspace_offline(&self, workspace: usize) -> bool {
+        let connection = if workspace == self.workspace {
+            &self.ws.connection
+        } else if let Some(slot) = self.slots.get(workspace) {
+            &slot.state.connection
+        } else {
+            return false;
+        };
         matches!(
-            self.ws.connection,
+            connection,
             Some(
                 slackless_core::rtm::ConnectionState::Reconnecting { .. }
                     | slackless_core::rtm::ConnectionState::Disconnected { .. }
@@ -1927,14 +2017,22 @@ impl App {
     /// Hand `msg` to the core after the outgoing transforms (tracking-param strip, emoticon
     /// conversion). Staged files upload with it; a thread reply goes straight out; a top-level
     /// message also echoes into the transcript, joins the sent list and drops the composer's
-    /// saved draft for its channel.
+    /// saved draft for its channel. Always targets `msg.workspace`.
     fn dispatch(&mut self, mut msg: OutgoingMessage, cx: &mut Context<Self>) {
-        composer::apply_outgoing_transforms(&mut msg.content, &self.fixtures, cx);
+        let origin_ws = msg.workspace;
+        if origin_ws != self.workspace && !self.rail.contains(&origin_ws) {
+            return;
+        }
+        let fixtures = self
+            .workspace_fixtures(origin_ws)
+            .unwrap_or_else(|| self.fixtures.clone());
+        composer::apply_outgoing_transforms(&mut msg.content, &fixtures, cx);
         if let Some(files) = msg.files.take() {
             self.upload(msg, files, cx);
             return;
         }
         let OutgoingMessage {
+            workspace: origin_ws,
             channel,
             thread_ts,
             broadcast,
@@ -1953,8 +2051,8 @@ impl App {
             });
         }
         let Some(thread_ts) = thread_ts else {
-            let unreads_ch = from_unreads.then(|| channel.clone());
-            self.send_to_conversation(channel, content, cx);
+            let unreads_ch = (from_unreads && origin_ws == self.workspace).then(|| channel.clone());
+            self.send_to_conversation_in(origin_ws, channel, content, cx);
             if let Some(ch) = unreads_ch {
                 self.unreads.update(cx, |view, cx| view.mark_read(&ch, cx));
             }
@@ -1969,53 +2067,158 @@ impl App {
         } else {
             content.text.clone()
         };
-        self.ws
-            .explicit_unread_threads
-            .remove(&(channel.clone(), thread_ts.clone()));
+        if origin_ws == self.workspace {
+            self.ws
+                .explicit_unread_threads
+                .remove(&(channel.clone(), thread_ts.clone()));
+        } else if let Some(slot) = self.slots.get_mut(origin_ws) {
+            slot.state
+                .explicit_unread_threads
+                .remove(&(channel.clone(), thread_ts.clone()));
+        }
         let entry = Entry {
             id: None,
-            workspace: self.workspace,
+            workspace: origin_ws,
             channel: channel.clone(),
             thread_ts: Some(thread_ts.clone()),
-            label: self.label(&channel),
+            label: self.label_in(origin_ws, &channel),
             text: sent_text,
             at: now_secs(),
         };
         self.drafts
             .update(cx, |drafts, cx| drafts.record_sent(entry, cx));
-        self.bridge.send(MessagingCommand::ReplyThread {
-            channel,
-            thread_ts,
-            content,
-            broadcast,
-        });
-        self.sync_thread_sidebar_counts(cx);
+        if let Some(bridge) = self.workspace_bridge(origin_ws) {
+            bridge.send(MessagingCommand::ReplyThread {
+                channel,
+                thread_ts,
+                content,
+                broadcast,
+            });
+        }
+        if origin_ws == self.workspace {
+            self.sync_thread_sidebar_counts(cx);
+        }
     }
 
     /// Restore the originating composer (and roll back any optimistic thread echo) when the user
-    /// cancels a secret warning or `@channel` broadcast confirmation dialog.
+    /// cancels a secret warning or `@channel` broadcast confirmation dialog, or switches
+    /// workspaces while one is open. Always targets `msg.workspace`.
     fn restore_canceled_send(&mut self, msg: OutgoingMessage, cx: &mut Context<Self>) {
+        let origin_ws = msg.workspace;
+        if origin_ws != self.workspace && !self.rail.contains(&origin_ws) {
+            return;
+        }
         match msg.origin {
             OutgoingOrigin::MainComposer => {
-                self.restore_composer(&msg.channel, &msg.content.text, msg.files, cx);
+                if origin_ws == self.workspace {
+                    self.restore_composer(&msg.channel, &msg.content.text, msg.files, cx);
+                    self.save_draft(cx);
+                } else {
+                    let is_sample = self
+                        .workspace_fixtures(origin_ws)
+                        .map_or(self.fixtures.sample, |fx| fx.sample);
+                    let entry = Entry {
+                        id: None,
+                        workspace: origin_ws,
+                        channel: msg.channel.clone(),
+                        thread_ts: None,
+                        label: self.label_in(origin_ws, &msg.channel),
+                        text: msg.content.text.clone(),
+                        at: now_secs(),
+                    };
+                    self.drafts
+                        .update(cx, |drafts, cx| drafts.set_draft(entry, cx));
+                    if let Some(sidebar) = self
+                        .slots
+                        .get(origin_ws)
+                        .and_then(|slot| slot.parked.as_ref())
+                        .map(|parked| parked.views.sidebar.clone())
+                    {
+                        let count = self.drafts.read(cx).draft_count_for(origin_ws);
+                        sidebar.update(cx, |sidebar, cx| sidebar.set_draft_count(count, cx));
+                    }
+                    self.persist_drafts_for(origin_ws, cx);
+                    if !is_sample && let Some(bridge) = self.workspace_bridge(origin_ws) {
+                        bridge.send(MessagingCommand::SyncDraft {
+                            channel: msg.channel,
+                            text: msg.content.text,
+                        });
+                    }
+                }
             }
             OutgoingOrigin::ThreadPanel => {
                 if let Some(thread_ts) = &msg.thread_ts {
-                    self.thread.update(cx, |panel, cx| {
-                        panel.rollback_pending_reply(
-                            &msg.channel,
-                            thread_ts,
-                            &msg.content.text,
-                            cx,
-                        );
-                    });
+                    let target_thread = if origin_ws == self.workspace {
+                        Some(self.thread.clone())
+                    } else {
+                        self.slots
+                            .get(origin_ws)
+                            .and_then(|slot| slot.parked.as_ref())
+                            .map(|parked| parked.views.thread.clone())
+                    };
+                    if let Some(thread) = target_thread {
+                        thread.update(cx, |panel, cx| {
+                            panel.rollback_pending_reply(
+                                &msg.channel,
+                                thread_ts,
+                                &msg.content.text,
+                                cx,
+                            );
+                        });
+                    }
+                    if origin_ws != self.workspace {
+                        let is_sample = self
+                            .workspace_fixtures(origin_ws)
+                            .map_or(self.fixtures.sample, |fx| fx.sample);
+                        if !is_sample
+                            && !thread_ts.as_str().is_empty()
+                            && let Some(bridge) = self.workspace_bridge(origin_ws)
+                        {
+                            bridge.send(MessagingCommand::SyncThreadDraft {
+                                channel: msg.channel,
+                                thread_ts: thread_ts.clone(),
+                                text: msg.content.text,
+                            });
+                        }
+                    }
                 }
             }
             OutgoingOrigin::ThreadsView => {
-                if let Some(thread_ts) = &msg.thread_ts {
+                if origin_ws == self.workspace
+                    && let Some(thread_ts) = &msg.thread_ts
+                {
                     self.threads.update(cx, |view, cx| {
                         view.rollback_pending_reply(&msg.channel, thread_ts, &msg.content.text, cx);
                     });
+                } else if let Some(thread_ts) = &msg.thread_ts {
+                    if let Some(thread) = self
+                        .slots
+                        .get(origin_ws)
+                        .and_then(|slot| slot.parked.as_ref())
+                        .map(|parked| parked.views.thread.clone())
+                    {
+                        thread.update(cx, |panel, cx| {
+                            panel.restore_reply_draft(
+                                &msg.channel,
+                                thread_ts,
+                                &msg.content.text,
+                                cx,
+                            );
+                        });
+                    }
+                    let is_sample = self
+                        .workspace_fixtures(origin_ws)
+                        .map_or(self.fixtures.sample, |fx| fx.sample);
+                    if !is_sample
+                        && !thread_ts.as_str().is_empty()
+                        && let Some(bridge) = self.workspace_bridge(origin_ws)
+                    {
+                        bridge.send(MessagingCommand::SyncThreadDraft {
+                            channel: msg.channel,
+                            thread_ts: thread_ts.clone(),
+                            text: msg.content.text,
+                        });
+                    }
                 }
             }
             OutgoingOrigin::Scheduled(entry) => {
@@ -2047,25 +2250,37 @@ impl App {
         });
     }
 
-    fn send_to_conversation(
+    fn send_to_conversation_in(
         &mut self,
+        origin_ws: usize,
         channel: ChannelId,
         content: MessageContent,
         cx: &mut Context<Self>,
     ) {
+        let is_active = origin_ws == self.workspace;
+        let fixtures = self
+            .workspace_fixtures(origin_ws)
+            .unwrap_or_else(|| self.fixtures.clone());
         // When offline in live mode, skip the synthetic optimistic echo so the durable V13
         // inline outbox card ("Queued — will send when online") renders cleanly without
         // duplicating the message.
-        if self.fixtures.sample || !self.is_connection_offline() {
-            let mut message = self
-                .fixtures
-                .local_message(&channel, content.text.clone(), None);
+        if fixtures.sample || !self.is_workspace_offline(origin_ws) {
+            let mut message = fixtures.local_message(&channel, content.text.clone(), None);
             message.blocks = content.blocks.clone();
             message.attachments = content.attachments.clone();
-            self.messages
-                .update(cx, |list, cx| list.append(channel.clone(), message, cx));
+            let target_messages = if is_active {
+                Some(self.messages.clone())
+            } else {
+                self.slots
+                    .get(origin_ws)
+                    .and_then(|slot| slot.parked.as_ref())
+                    .map(|parked| parked.views.messages.clone())
+            };
+            if let Some(messages) = target_messages {
+                messages.update(cx, |list, cx| list.append(channel.clone(), message, cx));
+            }
         }
-        if channel == self.channel {
+        if is_active && channel == self.channel {
             // Like Slack, sending brings the conversation back to its newest message.
             self.messages.update(cx, |list, cx| list.show_latest(cx));
         }
@@ -2078,26 +2293,64 @@ impl App {
         } else {
             content.text.clone()
         };
-        self.ws.explicit_unread.remove(&channel);
+        if is_active {
+            self.ws.explicit_unread.remove(&channel);
+        } else if let Some(slot) = self.slots.get_mut(origin_ws) {
+            slot.state.explicit_unread.remove(&channel);
+        }
         let entry = Entry {
             id: None,
-            workspace: self.workspace,
+            workspace: origin_ws,
             channel: channel.clone(),
             thread_ts: None,
-            label: self.label(&channel),
+            label: self.label_in(origin_ws, &channel),
             text: sent_text,
             at: now_secs(),
         };
         self.drafts
             .update(cx, |drafts, cx| drafts.record_sent(entry, cx));
-        self.bridge.send(MessagingCommand::SendMessage {
-            channel,
-            content,
-            thread_ts: None,
-            broadcast: false,
-        });
+        if let Some(bridge) = self.workspace_bridge(origin_ws) {
+            bridge.send(MessagingCommand::SendMessage {
+                channel: channel.clone(),
+                content,
+                thread_ts: None,
+                broadcast: false,
+            });
+        }
         // The composer is empty now: drop any saved draft for this conversation.
-        self.save_draft(cx);
+        if is_active {
+            self.save_draft(cx);
+        } else if self.drafts.read(cx).draft(origin_ws, &channel).is_some() {
+            let clear = Entry {
+                id: None,
+                workspace: origin_ws,
+                channel: channel.clone(),
+                thread_ts: None,
+                label: self.label_in(origin_ws, &channel),
+                text: String::new(),
+                at: now_secs(),
+            };
+            self.drafts
+                .update(cx, |drafts, cx| drafts.set_draft(clear, cx));
+            if let Some(sidebar) = self
+                .slots
+                .get(origin_ws)
+                .and_then(|slot| slot.parked.as_ref())
+                .map(|parked| parked.views.sidebar.clone())
+            {
+                let count = self.drafts.read(cx).draft_count_for(origin_ws);
+                sidebar.update(cx, |sidebar, cx| sidebar.set_draft_count(count, cx));
+            }
+            self.persist_drafts_for(origin_ws, cx);
+            if !fixtures.sample
+                && let Some(bridge) = self.workspace_bridge(origin_ws)
+            {
+                bridge.send(MessagingCommand::SyncDraft {
+                    channel,
+                    text: String::new(),
+                });
+            }
+        }
     }
 
     /// Upload staged files (with optional message text) into `channel` (or `thread_ts`).
@@ -2139,6 +2392,7 @@ impl App {
             OutgoingOrigin::External
         };
         let msg = OutgoingMessage {
+            workspace: self.workspace,
             channel,
             thread_ts,
             broadcast: false,
@@ -2158,8 +2412,8 @@ impl App {
         self.save_draft(cx);
     }
 
-    /// Upload `files` with `msg`'s text (if any) to its channel or thread, or echo them in
-    /// sample mode.
+    /// Upload `files` with `msg`'s text (if any) to its channel or thread in `msg.workspace`, or
+    /// echo them in sample mode.
     fn upload(
         &mut self,
         msg: OutgoingMessage,
@@ -2168,36 +2422,55 @@ impl App {
     ) {
         let files = Rc::try_unwrap(files).unwrap_or_else(|shared| (*shared).clone());
         let OutgoingMessage {
+            workspace: origin_ws,
             channel,
             thread_ts,
             content,
             ..
         } = msg;
+        if origin_ws != self.workspace && !self.rail.contains(&origin_ws) {
+            return;
+        }
         let content = (content != MessageContent::default()).then_some(content);
         if let Some(root_ts) = &thread_ts {
-            self.ws
-                .explicit_unread_threads
-                .remove(&(channel.clone(), root_ts.clone()));
+            if origin_ws == self.workspace {
+                self.ws
+                    .explicit_unread_threads
+                    .remove(&(channel.clone(), root_ts.clone()));
+            } else if let Some(slot) = self.slots.get_mut(origin_ws) {
+                slot.state
+                    .explicit_unread_threads
+                    .remove(&(channel.clone(), root_ts.clone()));
+            }
         }
-        let shown = thread_ts.is_none() && channel == self.channel;
-        if self.bridge.store().is_some() {
-            let uploads = files
-                .into_iter()
-                .map(|f| slackless_core::api::UploadFile {
-                    filename: f.filename,
-                    bytes: f.bytes.into(),
-                })
-                .collect();
-            self.bridge.send(CollabCommand::UploadFiles {
-                channel,
-                thread_ts,
-                content,
-                files: uploads,
-            });
+        let is_active = origin_ws == self.workspace;
+        let shown = is_active && thread_ts.is_none() && channel == self.channel;
+        let is_live = self
+            .workspace_bridge(origin_ws)
+            .is_some_and(|bridge| bridge.store().is_some());
+        if is_live {
+            if let Some(bridge) = self.workspace_bridge(origin_ws) {
+                let uploads = files
+                    .into_iter()
+                    .map(|f| slackless_core::api::UploadFile {
+                        filename: f.filename,
+                        bytes: f.bytes.into(),
+                    })
+                    .collect();
+                bridge.send(CollabCommand::UploadFiles {
+                    channel,
+                    thread_ts,
+                    content,
+                    files: uploads,
+                });
+            }
         } else {
             // Fixture mode: echo the message locally with stub file entries.
+            let fixtures = self
+                .workspace_fixtures(origin_ws)
+                .unwrap_or_else(|| self.fixtures.clone());
             let text = content.as_ref().map(|c| c.text.clone()).unwrap_or_default();
-            let mut message = self.fixtures.local_message(&channel, text, thread_ts);
+            let mut message = fixtures.local_message(&channel, text, thread_ts);
             if let Some(content) = content {
                 message.blocks = content.blocks;
                 message.attachments = content.attachments;
@@ -2213,8 +2486,17 @@ impl App {
                     ..Default::default()
                 })
                 .collect();
-            self.messages
-                .update(cx, |list, cx| list.append(channel, message, cx));
+            let target_messages = if is_active {
+                Some(self.messages.clone())
+            } else {
+                self.slots
+                    .get(origin_ws)
+                    .and_then(|slot| slot.parked.as_ref())
+                    .map(|parked| parked.views.messages.clone())
+            };
+            if let Some(messages) = target_messages {
+                messages.update(cx, |list, cx| list.append(channel, message, cx));
+            }
         }
         if shown {
             self.messages.update(cx, |list, cx| list.show_latest(cx));
@@ -2499,6 +2781,7 @@ impl App {
                 // Only a thread card can broadcast its reply to the channel.
                 if let (MessageSurface::Threads, Some(thread_ts)) = (surface, thread_ts) {
                     let msg = OutgoingMessage {
+                        workspace: self.workspace,
                         channel: channel.clone(),
                         thread_ts: Some(thread_ts),
                         broadcast: true,
@@ -4423,5 +4706,304 @@ mod tests {
             )),
             "pick_emoji must emit AddReaction when added to Pins despite stale SearchView hit: {cmds:?}"
         );
+    }
+
+    #[gpui_kit::gpui::test]
+    fn switch_workspace_restores_pending_secret_send_guards_for_scheduled_and_composer(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+        use std::rc::Rc;
+        use std::sync::{Arc, Mutex};
+
+        use gpui_kit::base::Root;
+        use gpui_kit::component::WindowExt as _;
+        use slackless_core::api::MessageContent;
+        use slackless_core::auth::Session;
+        use slackless_core::store::Store;
+        use slackless_core::types::{Team, TeamId};
+        use slackless_core::{Command, MessagingCommand, SharedStore};
+
+        use super::{App, CoreBridge, OutgoingMessage, OutgoingOrigin};
+        use crate::drafts::{DraftsEvent, Entry};
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let make_bridge = |team: &str, name: &str, ch_id: &str, cx: &mut gpui::App| {
+            let mut store = Store::open_in_memory().expect("in-memory store");
+            let team_id = TeamId::from(team);
+            store
+                .upsert_team(
+                    &team_id,
+                    &Team {
+                        id: team_id.clone(),
+                        name: name.into(),
+                        domain: name.to_ascii_lowercase(),
+                        ..Default::default()
+                    },
+                )
+                .expect("upsert team");
+            store
+                .upsert_conversation(
+                    &team_id,
+                    &Conversation {
+                        id: ChannelId::from(ch_id),
+                        name: Some("general".into()),
+                        is_channel: true,
+                        is_member: true,
+                        ..Default::default()
+                    },
+                )
+                .expect("upsert channel");
+            let shared: SharedStore = Arc::new(Mutex::new(store));
+            let session = Session {
+                team_id,
+                user_id: UserId::from("U0ME"),
+                workspace_url: format!("https://{}.slack.com", name.to_ascii_lowercase()),
+                xoxc_token: "xoxc-test".into(),
+                d_cookie: "xoxd-test".into(),
+            };
+            CoreBridge::test_harness(session, shared, cx)
+        };
+
+        let ch_a = ChannelId::from("C0GUARD_A");
+        let ch_b = ChannelId::from("C0GUARD_B");
+        let (bridge_a, handle_a) =
+            cx.update(|cx| make_bridge("T0GUARD_A", "Alpha", "C0GUARD_A", cx));
+        let (bridge_b, handle_b) =
+            cx.update(|cx| make_bridge("T0GUARD_B", "Beta", "C0GUARD_B", cx));
+
+        let mut fx_a = bridge_a.snapshot(&HashMap::new()).expect("snapshot A");
+        fx_a.set_rail_workspaces(vec![
+            Team {
+                id: TeamId::from("T0GUARD_A"),
+                name: "Alpha".into(),
+                domain: "alpha".into(),
+                ..Default::default()
+            },
+            Team {
+                id: TeamId::from("T0GUARD_B"),
+                name: "Beta".into(),
+                domain: "beta".into(),
+                ..Default::default()
+            },
+        ]);
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new_multi(Arc::new(fx_a), vec![bridge_a, bridge_b], window, cx);
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted App");
+        vcx.run_until_parked();
+        handle_a.drain_commands();
+        handle_b.drain_commands();
+
+        let secret_scheduled = format!("scheduled AKIA{}", "IOSFODNN7EXAMPLE");
+        let secret_composer = format!("composer AKIA{}", "IOSFODNN7EXAMPLE");
+
+        // 1. Trigger `confirm_secret_send` from `DraftsEvent::SendNow` in Workspace 0, then
+        //    switch to Workspace 1: Workspace 0's scheduled entry must be restored in DraftsView.
+        vcx.update(|_, cx| {
+            let drafts = app.read(cx).drafts.clone();
+            drafts.update(cx, |d, cx| {
+                d.schedule(
+                    Entry {
+                        id: Some("Q_SEC".into()),
+                        workspace: 0,
+                        channel: ch_a.clone(),
+                        thread_ts: None,
+                        label: "#general".into(),
+                        text: secret_scheduled.clone(),
+                        at: 1_900_001_000,
+                    },
+                    cx,
+                );
+            });
+            let entry = drafts
+                .update(cx, |d, cx| d.take_scheduled(0, cx))
+                .expect("take scheduled entry");
+            drafts.update(cx, |_, cx| cx.emit(DraftsEvent::SendNow(entry)));
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(
+                window.has_active_dialog(cx),
+                "DraftsEvent::SendNow with secret must open confirm_secret_send dialog"
+            );
+            assert!(
+                app.read(cx)
+                    .drafts
+                    .read(cx)
+                    .scheduled_for_channel(0, &ch_a)
+                    .is_empty(),
+                "SendNow removes scheduled entry while confirmation dialog is open"
+            );
+
+            app.update(cx, |a, cx| a.switch_workspace(1, window, cx));
+            let _ = window.draw(cx);
+            assert!(!window.has_active_dialog(cx));
+            assert_eq!(app.read(cx).workspace, 1);
+            let restored = app.read(cx).drafts.read(cx).scheduled_for_channel(0, &ch_a);
+            assert_eq!(
+                restored.len(),
+                1,
+                "switching workspace while SendNow secret guard is open must restore scheduled entry"
+            );
+            assert_eq!(restored[0].1.id.as_deref(), Some("Q_SEC"));
+            assert_eq!(restored[0].1.text, secret_scheduled);
+        });
+        vcx.run_until_parked();
+        assert!(
+            !handle_a.drain_commands().iter().any(|c| matches!(
+                c,
+                Command::Messaging(
+                    MessagingCommand::SendMessage { .. }
+                        | MessagingCommand::DeleteScheduledMessage { .. }
+                )
+            )),
+            "switching workspace must not dispatch or delete the guarded scheduled message"
+        );
+        handle_b.drain_commands();
+
+        // 2. Switch back to Workspace 0, trigger `confirm_secret_send` from Composer, then switch
+        //    to Workspace 1: Workspace 0's composer draft must be preserved without leaking into
+        //    Workspace 1.
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.switch_workspace(0, window, cx);
+                assert_eq!(a.workspace, 0);
+                a.send(MessageContent::plain(secret_composer.clone()), window, cx);
+            });
+            let _ = window.draw(cx);
+            assert!(
+                window.has_active_dialog(cx),
+                "Composer send with secret must open confirm_secret_send dialog"
+            );
+
+            app.update(cx, |a, cx| a.switch_workspace(1, window, cx));
+            let _ = window.draw(cx);
+            assert!(!window.has_active_dialog(cx));
+            assert_eq!(app.read(cx).workspace, 1);
+            assert_eq!(
+                app.read(cx).composer.read(cx).text(),
+                "",
+                "Workspace 0's restored draft must not leak into Workspace 1's composer"
+            );
+            assert_eq!(
+                app.read(cx).drafts.read(cx).draft(0, &ch_a).as_deref(),
+                Some(secret_composer.as_str()),
+                "Workspace 0's composer draft must be preserved in DraftsView across workspace switch"
+            );
+            // Scheduled entry from step 1 must still be intact too.
+            assert_eq!(
+                app.read(cx)
+                    .drafts
+                    .read(cx)
+                    .scheduled_for_channel(0, &ch_a)
+                    .len(),
+                1
+            );
+        });
+        vcx.run_until_parked();
+        assert!(
+            !handle_a
+                .drain_commands()
+                .iter()
+                .any(|c| matches!(c, Command::Messaging(MessagingCommand::SendMessage { .. }))),
+            "switching workspace must not send the guarded composer message"
+        );
+        handle_b.drain_commands();
+
+        // Returning to Workspace 0 reloads the preserved draft right into the active composer.
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.switch_workspace(0, window, cx);
+                assert_eq!(a.composer.read(cx).text(), secret_composer);
+                // Switch back to Workspace 1 to verify direct cross-workspace dispatch/restore
+                // isolation on `OutgoingMessage.workspace`.
+                a.switch_workspace(1, window, cx);
+                a.composer
+                    .update(cx, |c, cx| c.load_draft("ws B active composer", cx));
+            });
+        });
+        vcx.run_until_parked();
+        handle_a.drain_commands();
+        handle_b.drain_commands();
+
+        // 3. Direct `dispatch` and `restore_canceled_send` for parked workspace 0 while viewing
+        //    workspace 1 must target workspace 0's bridge & drafts without touching workspace 1.
+        vcx.update(|_, cx| {
+            app.update(cx, |a, cx| {
+                a.dispatch(
+                    OutgoingMessage {
+                        workspace: 0,
+                        channel: ch_a.clone(),
+                        thread_ts: None,
+                        broadcast: false,
+                        content: MessageContent::plain("dispatched to ws A"),
+                        files: None,
+                        origin: OutgoingOrigin::External,
+                    },
+                    cx,
+                );
+                a.restore_canceled_send(
+                    OutgoingMessage {
+                        workspace: 0,
+                        channel: ch_a.clone(),
+                        thread_ts: None,
+                        broadcast: false,
+                        content: MessageContent::plain("restored to ws A draft"),
+                        files: None,
+                        origin: OutgoingOrigin::MainComposer,
+                    },
+                    cx,
+                );
+            });
+        });
+        vcx.run_until_parked();
+        let cmds_a = handle_a.drain_commands();
+        let cmds_b = handle_b.drain_commands();
+        assert!(
+            cmds_a.iter().any(|c| matches!(
+                c,
+                Command::Messaging(MessagingCommand::SendMessage { channel, content, .. })
+                    if channel == &ch_a && content.text == "dispatched to ws A"
+            )),
+            "dispatch with workspace: 0 must send via workspace 0 bridge: {cmds_a:?}"
+        );
+        assert!(
+            cmds_a.iter().any(|c| matches!(
+                c,
+                Command::Messaging(MessagingCommand::SyncDraft { channel, text })
+                    if channel == &ch_a && text == "restored to ws A draft"
+            )),
+            "restore_canceled_send with workspace: 0 must SyncDraft via workspace 0 bridge: {cmds_a:?}"
+        );
+        assert!(
+            !cmds_b.iter().any(|c| matches!(
+                c,
+                Command::Messaging(
+                    MessagingCommand::SendMessage { .. } | MessagingCommand::SyncDraft { .. }
+                )
+            )),
+            "workspace 0 dispatch/restore must never emit commands on workspace 1 bridge: {cmds_b:?}"
+        );
+        vcx.read(|cx| {
+            let a = app.read(cx);
+            assert_eq!(a.composer.read(cx).text(), "ws B active composer");
+            assert_eq!(
+                a.drafts.read(cx).draft(0, &ch_a).as_deref(),
+                Some("restored to ws A draft")
+            );
+            assert!(a.drafts.read(cx).draft(1, &ch_b).is_none());
+        });
     }
 }

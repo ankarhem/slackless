@@ -187,7 +187,7 @@ impl App {
         self.post_notification(&tag, title, body, window, cx);
     }
 
-    /// A notification mirrored as an in-app toast (Later reminders).
+    /// A notification mirrored as an in-app toast (Daily Catch-Up, demo).
     pub(in crate::app) fn post_notification(
         &mut self,
         tag: &str,
@@ -197,6 +197,21 @@ impl App {
         cx: &mut Context<Self>,
     ) {
         self.system_notification(tag, title, body, cx);
+        notify(title, body.to_owned(), window, cx);
+    }
+
+    /// A notification mirrored as an in-app toast (Later reminders), checking DND and focus
+    /// suppression against `ws_index` instead of the currently active workspace.
+    pub(in crate::app) fn post_notification_for_workspace(
+        &mut self,
+        ws_index: usize,
+        tag: &str,
+        title: &str,
+        body: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.system_notification_with_sound(ws_index, tag, title, body, false, false, None, cx);
         notify(title, body.to_owned(), window, cx);
     }
 
@@ -445,7 +460,14 @@ impl App {
         } else {
             raw_title
         };
-        let tag = format!("msg:{channel}:{}", message.ts);
+        let tag = match message
+            .thread_ts
+            .as_ref()
+            .filter(|t| !t.as_str().is_empty() && **t != message.ts)
+        {
+            Some(thread_ts) => format!("msg:{channel}:{}:{thread_ts}", message.ts),
+            None => format!("msg:{channel}:{}", message.ts),
+        };
         let vip_sound = decision
             .sender_is_vip
             .then(|| self.preferences.read(cx).settings().vip_sound);

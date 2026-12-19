@@ -2194,6 +2194,7 @@ fn sending_brings_the_conversation_back_to_its_newest_message(cx: &mut gpui::Tes
         app.update(cx, |app, cx| {
             app.submit(
                 messaging::OutgoingMessage {
+                    workspace: app.workspace,
                     channel: eng.clone(),
                     thread_ts: None,
                     broadcast: false,
@@ -2325,7 +2326,7 @@ fn message_posted_typing_cleanup_thread_reply_rules_and_multi_workspace_sync_bad
             assert_eq!(dm_counts.mention_count, 1);
 
             // 4. Multi-workspace sync_badge aggregates the active workspace with the background
-            // ones' counts and Activity unreads.
+            // ones' DM counts and Activity unreads (without double-counting channel mentions).
             assert!(app.slots.len() >= 2, "the sample has several workspaces");
             app.slots[1].state.counts.insert(
                 ChannelId::from("C_BG"),
@@ -2336,10 +2337,20 @@ fn message_posted_typing_cleanup_thread_reply_rules_and_multi_workspace_sync_bad
                     ..Default::default()
                 },
             );
+            app.slots[1].state.counts.insert(
+                ChannelId::from("D_BG"),
+                ConversationCounts {
+                    id: ChannelId::from("D_BG"),
+                    has_unreads: true,
+                    dm_count: 3,
+                    ..Default::default()
+                },
+            );
             app.slots[1].activity_unread = 2;
 
             app.sync_badge(cx);
-            // Active sidebar has 1 unread DM (count=1) + bg workspace has 3 mentions + 2 activity = 6.
+            // Active sidebar has 1 unread DM (count=1) + bg workspace has 3 DM unreads + 2 activity = 6
+            // (C_BG's 3 channel mentions are already represented in activity_unread, not double-counted).
             assert_eq!(app.badge, Some(6));
             assert_eq!(app.badge_label, Some(Some("6".to_owned())));
 
@@ -5850,6 +5861,7 @@ fn unreads_modified_shortcuts_and_search_drafts_thread_routing(cx: &mut gpui::Te
             assert!(!app.right_pane.is_thread());
             let ok = app.submit(
                 messaging::OutgoingMessage {
+                    workspace: app.workspace,
                     channel: thread_ch.clone(),
                     thread_ts: Some(root_ts.clone()),
                     broadcast: false,

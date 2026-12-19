@@ -1147,6 +1147,42 @@ impl App {
         }
     }
 
+    /// Handle `menu_bar::CloseWindow` (Cmd+W / File -> Close Window): hide on platforms that
+    /// keep the app alive in the Dock/tray, otherwise tear down any active huddle, quit cleanly,
+    /// and remove the main window (matching `window.on_window_should_close` in `bootstrap.rs`).
+    pub(super) fn handle_close_window_with_platform(
+        &mut self,
+        is_mac: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if super::bootstrap::should_hide_main_window_on_close(
+            is_mac,
+            self.os.supports_status_bar(),
+            self.preferences.read(cx).settings().close_to_tray,
+        ) {
+            #[cfg(test)]
+            if cx.try_global::<tests::CloseWindowQuitHook>().is_none() {
+                cx.hide();
+            }
+            #[cfg(not(test))]
+            cx.hide();
+        } else {
+            if self.huddle_session.is_some() {
+                self.leave_huddle(cx);
+            }
+            #[cfg(test)]
+            if let Some(hook) = cx.try_global::<tests::CloseWindowQuitHook>() {
+                hook.0.set(true);
+            } else {
+                cx.quit();
+            }
+            #[cfg(not(test))]
+            cx.quit();
+            window.remove_window();
+        }
+    }
+
     fn bind_root_actions(&self, root: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
         root.on_action(
             cx.listener(|this, _: &QuickSwitch, window, cx| this.open_switcher(window, cx)),
@@ -1179,15 +1215,7 @@ impl App {
         )
         .on_action(
             cx.listener(|this, _: &crate::menu_bar::CloseWindow, window, cx| {
-                if super::bootstrap::should_hide_main_window_on_close(
-                    cx.platform_info().is_mac(),
-                    this.os.supports_status_bar(),
-                    this.preferences.read(cx).settings().close_to_tray,
-                ) {
-                    cx.hide();
-                } else {
-                    window.remove_window();
-                }
+                this.handle_close_window_with_platform(cx.platform_info().is_mac(), window, cx);
             }),
         )
         .on_action(
@@ -1272,7 +1300,20 @@ impl App {
         )
         .on_action(cx.listener(|this, _: &MarkConversationRead, window, cx| {
             if !window.has_active_dialog(cx) {
-                this.mark_open_read(cx);
+                if this.page == MainPage::Drafts {
+                    if !this.search_menu_open
+                        && this.picker.is_none()
+                        && this.remind_menu.is_none()
+                        && this.image_viewer.is_none()
+                        && !this.user_menu_open
+                    {
+                        this.close_full_column_views(cx);
+                        this.sync_window_title(cx);
+                        cx.notify();
+                    }
+                } else {
+                    this.mark_open_read(cx);
+                }
             }
         }))
         // A focused field passes Esc on when it has nothing to close (the composer's menu,
@@ -1368,6 +1409,8 @@ impl App {
             }
             if this.page == MainPage::Activity {
                 this.activity.update(cx, |a, cx| a.step(false, cx));
+            } else if this.page == MainPage::Drafts {
+                this.drafts.update(cx, |d, cx| d.step(false, cx));
             } else if this.showing_transcript() {
                 this.messages.update(cx, |m, cx| m.step_focus(false, cx));
             }
@@ -1378,6 +1421,8 @@ impl App {
             }
             if this.page == MainPage::Activity {
                 this.activity.update(cx, |a, cx| a.step(true, cx));
+            } else if this.page == MainPage::Drafts {
+                this.drafts.update(cx, |d, cx| d.step(true, cx));
             } else if this.showing_transcript() {
                 this.messages.update(cx, |m, cx| m.step_focus(true, cx));
             }
@@ -1388,6 +1433,8 @@ impl App {
             }
             if this.page == MainPage::Activity {
                 this.activity.update(cx, |a, cx| a.open_selected(cx));
+            } else if this.page == MainPage::Drafts {
+                this.drafts.update(cx, |d, cx| d.open_selected(cx));
             } else if this.showing_transcript() {
                 this.focus_message(MessageAction::ReplyInThread, window, cx);
             }
@@ -2364,6 +2411,11 @@ mod tests {
     use gpui_kit::gpui::{self, Bounds, TestAppContext, VisualTestContext};
     use std::cell::{Cell, RefCell};
 
+    /// Intercepts `cx.quit()` inside headless `TestAppContext`, where `TestPlatform::quit` panics
+    /// with `not implemented`.
+    pub(super) struct CloseWindowQuitHook(pub(super) Rc<Cell<bool>>);
+    impl gpui::Global for CloseWindowQuitHook {}
+
     /// A pane wrapped so a test can count how often GPUI rebuilt its subtree: the host caches
     /// this view (through [`cached_pane`], as the root does) and the real pane renders inside it,
     /// so `renders` is exactly the number of frames the pane's subtree was laid out again.
@@ -2714,5 +2766,277 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[gpui::test]
+    fn close_window_non_hide_tears_down_huddle_quits_and_removes_window(cx: &mut TestAppContext) {
+        use slackless_core::auth::Session;
+        use slackless_core::store::Store;
+        use slackless_core::types::{TeamId, User};
+        use std::sync::Mutex;
+
+        let quit_fired = Rc::new(Cell::new(false));
+        let quit_hook = quit_fired.clone();
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            cx.set_global(CloseWindowQuitHook(quit_hook));
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+
+        let team_id = TeamId::from("T0CLOSE");
+        let ch = ChannelId::from("C0CLOSE");
+        let mut store = Store::open_in_memory().expect("in-memory store");
+        store
+            .upsert_team(
+                &team_id,
+                &Team {
+                    id: team_id.clone(),
+                    name: "Close Co".into(),
+                    domain: "closeco".into(),
+                    ..Default::default()
+                },
+            )
+            .expect("upsert team");
+        store
+            .upsert_conversation(
+                &team_id,
+                &Conversation {
+                    id: ch.clone(),
+                    name: Some("general".into()),
+                    is_channel: true,
+                    is_member: true,
+                    ..Default::default()
+                },
+            )
+            .expect("upsert channel");
+        store
+            .upsert_users(
+                &team_id,
+                &[User {
+                    id: UserId::from("U0ME"),
+                    name: "me".into(),
+                    real_name: Some("Me".into()),
+                    ..Default::default()
+                }],
+            )
+            .expect("upsert users");
+        let shared: SharedStore = Arc::new(Mutex::new(store));
+        let session = Session {
+            team_id,
+            user_id: UserId::from("U0ME"),
+            workspace_url: "https://closeco.slack.com".into(),
+            xoxc_token: "xoxc-test".into(),
+            d_cookie: "xoxd-test".into(),
+        };
+        let (bridge, core) = cx.update(|cx| CoreBridge::test_harness(session, shared, cx));
+        let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new_multi(Arc::new(fx), vec![bridge], window, cx);
+            *slot.borrow_mut() = Some(app.clone());
+            gpui_kit::base::Root::new(app, window, cx)
+        });
+        let app = mounted
+            .borrow_mut()
+            .take()
+            .expect("the root view mounted App");
+        vcx.run_until_parked();
+        let _ = core.drain_commands();
+
+        let win_handle = vcx.update(|window, _| window.window_handle());
+
+        // Seed an active huddle and disable close_to_tray.
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.preferences.update(cx, |prefs, cx| {
+                    let mut s = prefs.settings().clone();
+                    s.close_to_tray = false;
+                    prefs.load_settings(s, window, cx);
+                });
+                a.huddle_owner = Some(0);
+                a.huddle_session = Some(slackless_core::huddle::HuddleSessionSnapshot {
+                    phase: slackless_core::huddle::HuddlePhase::Connected,
+                    channel: ch.clone(),
+                    call_id: "R0CLOSE".into(),
+                    ..Default::default()
+                });
+            });
+        });
+
+        // 1. Hide path (macOS): must keep the huddle alive, skip quit, and keep the window open.
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.handle_close_window_with_platform(true, window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert!(!quit_fired.get(), "hide path must not call cx.quit()");
+        assert!(
+            core.drain_commands().is_empty(),
+            "hide path must not leave an active huddle"
+        );
+        vcx.read(|cx| {
+            assert!(app.read(cx).huddle_session.is_some());
+            assert!(cx.windows().contains(&win_handle));
+        });
+
+        // 2. Non-hide path (non-macOS with close_to_tray = false): must leave the active huddle,
+        //    call cx.quit(), and remove the main window.
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.handle_close_window_with_platform(false, window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        let _ = vcx;
+
+        assert!(
+            quit_fired.get(),
+            "CloseWindow non-hide path must call cx.quit()"
+        );
+        let cmds = core.drain_commands();
+        assert!(
+            cmds.iter()
+                .any(|cmd| matches!(cmd, Command::Huddle(HuddleCommand::Leave))),
+            "CloseWindow non-hide path must send HuddleCommand::Leave for active huddle, got {cmds:?}"
+        );
+        assert!(
+            cx.update(|cx| app.read(cx).huddle_session.is_none()),
+            "CloseWindow non-hide path must clear huddle_session"
+        );
+        assert!(
+            !cx.update(|cx| cx.windows().contains(&win_handle)),
+            "CloseWindow non-hide path must remove the main window"
+        );
+    }
+
+    #[gpui::test]
+    fn drafts_root_keybindings_navigate_open_and_close(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+        let fixtures = Arc::new(crate::fixtures::load());
+        let ch0 = fixtures.channels[0].id.clone();
+        let ch1 = fixtures.channels[1].id.clone();
+        let ch2 = fixtures.channels[2].id.clone();
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new(fixtures, CoreBridge::offline(), window, cx);
+            *slot.borrow_mut() = Some(app.clone());
+            gpui_kit::base::Root::new(app, window, cx)
+        });
+        let app = mounted
+            .borrow_mut()
+            .take()
+            .expect("the root view mounted App");
+        vcx.run_until_parked();
+
+        // Seed drafts on ch2 (row 1) and ch1 (row 0) while viewing ch0, then open Drafts.
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.select(ch0.clone(), cx);
+                a.drafts.update(cx, |d, cx| {
+                    d.set_draft(
+                        Entry {
+                            id: None,
+                            workspace: 0,
+                            channel: ch2.clone(),
+                            thread_ts: None,
+                            label: "# second".into(),
+                            text: "draft for ch2".into(),
+                            at: 100,
+                        },
+                        cx,
+                    );
+                    d.set_draft(
+                        Entry {
+                            id: None,
+                            workspace: 0,
+                            channel: ch1.clone(),
+                            thread_ts: None,
+                            label: "# first".into(),
+                            text: "draft for ch1".into(),
+                            at: 200,
+                        },
+                        cx,
+                    );
+                });
+                a.open_drafts(cx);
+            });
+            let _ = window.draw(cx);
+        });
+
+        vcx.read(|cx| {
+            assert_eq!(app.read(cx).page, MainPage::Drafts);
+            assert_eq!(app.read(cx).drafts.read(cx).selected_index(), None);
+        });
+
+        // Root `BrowseDown` / `BrowseUp` steer DraftsView selection while App owns focus.
+        vcx.simulate_keystrokes("down");
+        vcx.run_until_parked();
+        vcx.read(|cx| assert_eq!(app.read(cx).drafts.read(cx).selected_index(), Some(0)));
+
+        vcx.simulate_keystrokes("down");
+        vcx.run_until_parked();
+        vcx.read(|cx| assert_eq!(app.read(cx).drafts.read(cx).selected_index(), Some(1)));
+
+        vcx.simulate_keystrokes("up");
+        vcx.run_until_parked();
+        vcx.read(|cx| assert_eq!(app.read(cx).drafts.read(cx).selected_index(), Some(0)));
+
+        vcx.simulate_keystrokes("down");
+        vcx.run_until_parked();
+        vcx.read(|cx| assert_eq!(app.read(cx).drafts.read(cx).selected_index(), Some(1)));
+
+        // Root `BrowseOpen` (Enter) opens row 1 (ch2) and returns to MainPage::Channel.
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        vcx.read(|cx| {
+            let a = app.read(cx);
+            assert_eq!(a.page, MainPage::Channel);
+            assert_eq!(a.channel, ch2);
+        });
+
+        // Re-open Drafts with ch2 marked unread; root Escape closes Drafts without marking ch2 read.
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.apply_local_mark_unread(&ch2, Ts::from("0"), cx);
+                a.open_drafts(cx);
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.read(|cx| {
+            let a = app.read(cx);
+            assert_eq!(a.page, MainPage::Drafts);
+            assert!(a.ws.explicit_unread.contains(&ch2));
+        });
+
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.read(|cx| {
+            let a = app.read(cx);
+            assert_eq!(a.page, MainPage::Channel);
+            assert_eq!(a.channel, ch2);
+            assert!(
+                a.ws.explicit_unread.contains(&ch2),
+                "Escape while viewing Drafts must close Drafts without marking the underlying channel read"
+            );
+        });
+
+        // Pressing Escape again now that the channel transcript is visible marks ch2 read.
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.read(|cx| {
+            assert!(
+                !app.read(cx).ws.explicit_unread.contains(&ch2),
+                "Escape on MainPage::Channel should still mark the open conversation read"
+            );
+        });
     }
 }

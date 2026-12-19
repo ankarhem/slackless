@@ -449,6 +449,12 @@ impl DirectoryView {
         cx.notify();
     }
 
+    /// Clear optimistic session-local channel joins (called when `conversations.join` fails).
+    pub fn rollback_joins(&mut self, cx: &mut Context<Self>) {
+        self.joined.clear();
+        cx.notify();
+    }
+
     pub(super) fn is_group_expanded(&self, id: &str) -> bool {
         self.expanded_group.as_deref() == Some(id)
     }
@@ -507,6 +513,7 @@ impl Render for DirectoryView {
         let (tab, joined) = (self.tab, &self.joined);
         let DirectoryMemo {
             list,
+            needle,
             disabled_count,
             show_disabled,
             ..
@@ -514,6 +521,7 @@ impl Render for DirectoryView {
             .memo
             .as_ref()
             .expect("refresh_memo computed the matches");
+        let needle_empty = needle.is_empty();
         let show_disabled = *show_disabled;
         let disabled_count = *disabled_count;
         let count = match list {
@@ -725,13 +733,25 @@ impl Render for DirectoryView {
                     .when(count == 0, |list| {
                         list.child(
                             div()
+                                .debug_selector(|| "directory-empty-state".to_owned())
                                 .p_6()
                                 .text_sm()
                                 .text_color(muted)
-                                .child("Nothing matches your search."),
+                                .child(empty_state_label(tab, needle_empty)),
                         )
                     }),
             )
+    }
+}
+
+fn empty_state_label(tab: DirectoryTab, needle_empty: bool) -> &'static str {
+    if !needle_empty {
+        return "Nothing matches your search.";
+    }
+    match tab {
+        DirectoryTab::People => "No people in this workspace yet.",
+        DirectoryTab::Channels => "No channels available.",
+        DirectoryTab::UserGroups => "No user groups yet.",
     }
 }
 
@@ -1377,5 +1397,101 @@ mod tests {
                 "pressing Enter in DirectoryView filter must not insert a newline; got {val:?}"
             );
         });
+    }
+
+    #[gpui_kit::gpui::test]
+    fn directory_rollback_joins_clears_joined_and_empty_usergroups_uses_tab_empty_label(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::component::Root;
+        use std::cell::RefCell;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let c_unjoined = ChannelId::from("C_ROLLBACK");
+        let mut fx = crate::fixtures::load();
+        fx.channels.clear();
+        fx.usergroups.clear();
+        fx.directory = vec![Conversation {
+            id: c_unjoined.clone(),
+            name: Some("rollback-channel".into()),
+            is_channel: true,
+            is_member: false,
+            is_archived: false,
+            ..Default::default()
+        }];
+        let fx_arc = Arc::new(fx);
+
+        let slot: Rc<RefCell<Option<Entity<DirectoryView>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let view = DirectoryView::new(fx_arc.clone(), window, cx);
+            *slot_in.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = slot.borrow_mut().take().expect("DirectoryView");
+
+        // 1. Optimistic join marks the channel joined; rollback_joins clears it and restores Join button.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.tab = DirectoryTab::Channels;
+                v.join(c_unjoined.clone(), cx);
+                assert!(v.joined.contains(&c_unjoined));
+            });
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("directory-join-C_ROLLBACK").is_none(),
+            "optimistically joined channel should hide Join button before rollback"
+        );
+
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.rollback_joins(cx);
+                assert!(v.joined.is_empty());
+            });
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("directory-join-C_ROLLBACK").is_some(),
+            "rollback_joins must restore the Join button"
+        );
+
+        // 2. Empty UserGroups tab with empty query uses tab-appropriate empty copy (not search copy).
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.tab = DirectoryTab::UserGroups;
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+            let v = view.read(cx);
+            let memo = v.memo.as_ref().expect("DirectoryMemo computed");
+            assert!(memo.needle.is_empty());
+            assert!(matches!(&memo.list, TabList::UserGroups(groups) if groups.is_empty()));
+        });
+        assert!(
+            vcx.debug_bounds("directory-empty-state").is_some(),
+            "empty UserGroups tab must render empty state"
+        );
+        assert_eq!(
+            empty_state_label(DirectoryTab::People, true),
+            "No people in this workspace yet."
+        );
+        assert_eq!(
+            empty_state_label(DirectoryTab::Channels, true),
+            "No channels available."
+        );
+        assert_eq!(
+            empty_state_label(DirectoryTab::UserGroups, true),
+            "No user groups yet."
+        );
+        assert_eq!(
+            empty_state_label(DirectoryTab::UserGroups, false),
+            "Nothing matches your search."
+        );
     }
 }

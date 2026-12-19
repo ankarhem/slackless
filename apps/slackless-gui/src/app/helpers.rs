@@ -91,18 +91,49 @@ pub(super) fn first_conversation(fixtures: &Fixtures) -> ChannelId {
         .unwrap_or_default()
 }
 
+/// Whether a `ConversationCounts` entry represents a DM or group DM (MPIM) from counts data alone.
+pub(super) fn is_dm_count(entry: &ConversationCounts) -> bool {
+    entry.dm_count > 0 || entry.id.as_str().starts_with('D')
+}
+
 /// Derive a workspace switcher tile's badge from a background workspace's `client.counts`
-/// and Activity unread count (`F-CORE-006`).
+/// and Activity unread count (`F-CORE-006`). Mirrors `Sidebar::badge_count`
+/// (`activity_unread + dm_unreads`) so channel `@mentions` (already counted in
+/// `activity_unread`) are never double-counted across workspace switches.
+#[cfg(test)]
 pub(super) fn workspace_badge_from_counts(
     counts: &HashMap<ChannelId, ConversationCounts>,
     activity_unread: u32,
 ) -> WorkspaceBadge {
+    workspace_badge_from_counts_with(
+        counts,
+        activity_unread,
+        |_, entry| is_dm_count(entry),
+        |_| false,
+    )
+}
+
+/// Same as [`workspace_badge_from_counts`], using `is_dm` to classify conversations (for
+/// example from `WorkspaceState::dm_channels` and parked fixtures) and `is_muted` to suppress
+/// muted conversations without mentions (matching `Sidebar::unread_in`).
+pub(super) fn workspace_badge_from_counts_with(
+    counts: &HashMap<ChannelId, ConversationCounts>,
+    activity_unread: u32,
+    is_dm: impl Fn(&ChannelId, &ConversationCounts) -> bool,
+    is_muted: impl Fn(&ChannelId) -> bool,
+) -> WorkspaceBadge {
     let mut mentions = activity_unread;
     let mut has_unreads = activity_unread > 0;
-    for entry in counts.values() {
-        mentions = mentions.saturating_add(entry.effective_mentions());
+    for (id, entry) in counts {
+        if is_muted(id) && entry.effective_mentions() == 0 {
+            continue;
+        }
         if entry.is_unread() {
             has_unreads = true;
+        }
+        if is_dm(id, entry) {
+            let dm_unreads = entry.effective_mentions().max(u32::from(entry.is_unread()));
+            mentions = mentions.saturating_add(dm_unreads);
         }
     }
     WorkspaceBadge {
@@ -124,6 +155,12 @@ pub(super) enum NotificationTarget {
         workspace: Option<usize>,
         channel: ChannelId,
         ts: Ts,
+        thread_ts: Option<Ts>,
+    },
+    Later {
+        workspace: Option<usize>,
+        channel: ChannelId,
+        ts: Ts,
     },
     HuddleInvite {
         workspace: Option<usize>,
@@ -133,9 +170,11 @@ pub(super) enum NotificationTarget {
     },
 }
 
-/// Decode a system notification tag (`msg:<channel>:<ts>`, `later:<channel>:<ts>`,
-/// `bg:<workspace_index>:<channel>:<ts>`, `huddle-invite:<workspace_index>:<channel>:<call_id>`,
-/// or legacy `huddle-invite:<channel>:<call_id>`) (`F-SHELL-171`).
+/// Decode a system notification tag (`msg:<channel>:<ts>[:<thread_ts>]`,
+/// `bg:<workspace_index>:<channel>:<ts>[:<thread_ts>]`,
+/// `later:<workspace_index>:<channel>:<ts>`, legacy `later:<channel>:<ts>`,
+/// `huddle-invite:<workspace_index>:<channel>:<call_id>`, or legacy
+/// `huddle-invite:<channel>:<call_id>`) (`F-SHELL-171`).
 pub(super) fn parse_notification_target(tag: &str) -> Option<NotificationTarget> {
     if let Some(rest) = tag.strip_prefix("huddle-invite:") {
         let mut parts = rest.splitn(3, ':');
@@ -161,25 +200,68 @@ pub(super) fn parse_notification_target(tag: &str) -> Option<NotificationTarget>
             }),
         };
     }
+    if let Some(rest) = tag.strip_prefix("later:") {
+        let mut parts = rest.split(':');
+        let first = parts.next()?;
+        let second = parts.next()?;
+        return match (parts.next(), parts.next()) {
+            (Some(third), None) => {
+                let ws: usize = first.parse().ok()?;
+                (!second.is_empty() && !third.is_empty()).then(|| NotificationTarget::Later {
+                    workspace: Some(ws),
+                    channel: ChannelId::from(second),
+                    ts: Ts::from(third),
+                })
+            }
+            (None, None) => {
+                (!first.is_empty() && !second.is_empty()).then(|| NotificationTarget::Later {
+                    workspace: None,
+                    channel: ChannelId::from(first),
+                    ts: Ts::from(second),
+                })
+            }
+            _ => None,
+        };
+    }
     if let Some(rest) = tag.strip_prefix("bg:") {
-        let (ws_str, tail) = rest.split_once(':')?;
+        let mut parts = rest.split(':');
+        let ws_str = parts.next()?;
         let ws: usize = ws_str.parse().ok()?;
-        let (channel, ts) = tail.split_once(':')?;
+        let channel = parts.next()?;
+        let ts = parts.next()?;
+        let thread_ts = match (parts.next(), parts.next()) {
+            (None, None) => None,
+            (Some(root), None) if !root.is_empty() => Some(Ts::from(root)),
+            _ => return None,
+        };
         return (!channel.is_empty() && !ts.is_empty()).then(|| NotificationTarget::Message {
             workspace: Some(ws),
             channel: ChannelId::from(channel),
             ts: Ts::from(ts),
+            thread_ts,
         });
     }
-    let (channel, ts) = parse_notification_tag(tag)?;
-    Some(NotificationTarget::Message {
-        workspace: None,
-        channel,
-        ts,
-    })
+    if let Some(rest) = tag.strip_prefix("msg:") {
+        let mut parts = rest.split(':');
+        let channel = parts.next()?;
+        let ts = parts.next()?;
+        let thread_ts = match (parts.next(), parts.next()) {
+            (None, None) => None,
+            (Some(root), None) if !root.is_empty() => Some(Ts::from(root)),
+            _ => return None,
+        };
+        return (!channel.is_empty() && !ts.is_empty()).then(|| NotificationTarget::Message {
+            workspace: None,
+            channel: ChannelId::from(channel),
+            ts: Ts::from(ts),
+            thread_ts,
+        });
+    }
+    None
 }
 
 /// Decode a system notification tag (`msg:<channel>:<ts>` or `later:<channel>:<ts>`).
+#[cfg(test)]
 pub(super) fn parse_notification_tag(tag: &str) -> Option<(ChannelId, Ts)> {
     let rest = tag
         .strip_prefix("msg:")
@@ -401,6 +483,16 @@ mod notification_tag_tests {
                 workspace: Some(2),
                 channel: ChannelId::from("C0ABC"),
                 ts: Ts::from("1700000001.000100"),
+                thread_ts: None,
+            })
+        );
+        assert_eq!(
+            parse_notification_target("bg:1:C1:1700.002:1700.001"),
+            Some(NotificationTarget::Message {
+                workspace: Some(1),
+                channel: ChannelId::from("C1"),
+                ts: Ts::from("1700.002"),
+                thread_ts: Some(Ts::from("1700.001")),
             })
         );
         assert_eq!(
@@ -409,11 +501,37 @@ mod notification_tag_tests {
                 workspace: None,
                 channel: ChannelId::from("D0XYZ"),
                 ts: Ts::from("1700000002.000200"),
+                thread_ts: None,
+            })
+        );
+        assert_eq!(
+            parse_notification_target("msg:C1:1700.002:1700.001"),
+            Some(NotificationTarget::Message {
+                workspace: None,
+                channel: ChannelId::from("C1"),
+                ts: Ts::from("1700.002"),
+                thread_ts: Some(Ts::from("1700.001")),
+            })
+        );
+        assert_eq!(
+            parse_notification_target("later:1:C_WS1:1700000003.000300"),
+            Some(NotificationTarget::Later {
+                workspace: Some(1),
+                channel: ChannelId::from("C_WS1"),
+                ts: Ts::from("1700000003.000300"),
+            })
+        );
+        assert_eq!(
+            parse_notification_target("later:1:F0123:file"),
+            Some(NotificationTarget::Later {
+                workspace: Some(1),
+                channel: ChannelId::from("F0123"),
+                ts: Ts::from("file"),
             })
         );
         assert_eq!(
             parse_notification_target("later:C0ENG:1700000003.000300"),
-            Some(NotificationTarget::Message {
+            Some(NotificationTarget::Later {
                 workspace: None,
                 channel: ChannelId::from("C0ENG"),
                 ts: Ts::from("1700000003.000300"),
@@ -444,9 +562,176 @@ mod notification_tag_tests {
         assert_eq!(parse_notification_target("huddle-invite:C0ENG:"), None);
         assert_eq!(parse_notification_target("huddle-invite:onlyone"), None);
         assert_eq!(parse_notification_target("bg:bad:C0:1.0"), None);
+        assert_eq!(parse_notification_target("bg:1:C1:1700.002:"), None);
+        assert_eq!(parse_notification_target("msg:C1:1700.002:"), None);
+        assert_eq!(
+            parse_notification_target("msg:C1:1700.002:1700.001:extra"),
+            None
+        );
+        assert_eq!(parse_notification_target("later:bad:C1:1700.003"), None);
+        assert_eq!(parse_notification_target("later:1::1700.003"), None);
+        assert_eq!(parse_notification_target("later:1:C1:"), None);
+        assert_eq!(parse_notification_target("later:C1:"), None);
+        assert_eq!(parse_notification_target("later:onlyone"), None);
         assert!(is_catchup_notification_tag("catchup:2026-11-26"));
         assert!(!is_catchup_notification_tag("catchup:"));
         assert!(!is_catchup_notification_tag("msg:C0:1.0"));
+    }
+
+    #[test]
+    fn workspace_badge_from_counts_mirrors_sidebar_without_double_counting_channel_mentions() {
+        use super::{is_dm_count, workspace_badge_from_counts, workspace_badge_from_counts_with};
+        use crate::sidebar::WorkspaceBadge;
+        use slackless_core::api::{ClientCounts, ConversationCounts};
+        use std::collections::{HashMap, HashSet};
+
+        // Channel @mentions are already included in `activity_unread` and must not be added twice.
+        let mut counts = HashMap::new();
+        counts.insert(
+            ChannelId::from("C0ENG"),
+            ConversationCounts {
+                id: ChannelId::from("C0ENG"),
+                has_unreads: true,
+                mention_count: 2,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            workspace_badge_from_counts(&counts, 2),
+            WorkspaceBadge {
+                mentions: 2,
+                has_unreads: true,
+            }
+        );
+
+        // DMs (`D...`) and MPIMs (`C...` recorded in `WorkspaceState::dm_channels`) add on top of
+        // `activity_unread` without stamping `ConversationCounts::extra`.
+        let mut ws = crate::app::WorkspaceState::default();
+        ws.fold_counts(&ClientCounts {
+            channels: vec![ConversationCounts {
+                id: ChannelId::from("C0ENG"),
+                has_unreads: true,
+                mention_count: 2,
+                ..Default::default()
+            }],
+            ims: vec![ConversationCounts {
+                id: ChannelId::from("D0ALICE"),
+                has_unreads: true,
+                dm_count: 2,
+                ..Default::default()
+            }],
+            mpims: vec![ConversationCounts {
+                id: ChannelId::from("C0MPIM"),
+                has_unreads: true,
+                mention_count: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert!(ws.dm_channels.contains(&ChannelId::from("D0ALICE")));
+        assert!(ws.dm_channels.contains(&ChannelId::from("C0MPIM")));
+        assert!(!ws.dm_channels.contains(&ChannelId::from("C0ENG")));
+        assert!(
+            ws.counts
+                .get(&ChannelId::from("C0MPIM"))
+                .expect("mpim count")
+                .extra
+                .is_empty(),
+            "folding counts must not mutate ConversationCounts::extra"
+        );
+        assert_eq!(
+            workspace_badge_from_counts_with(
+                &ws.counts,
+                1,
+                |id, entry| ws.dm_channels.contains(id) || is_dm_count(entry),
+                |_| false,
+            ),
+            WorkspaceBadge {
+                mentions: 4,
+                has_unreads: true,
+            }
+        );
+
+        // Muted channels and muted DMs without mentions must not flip `has_unreads` or bump
+        // `mentions`; muted entries WITH mentions still surface (matching `Sidebar::unread_in`).
+        let mut muted_counts = HashMap::new();
+        muted_counts.insert(
+            ChannelId::from("C0MUTED_CH"),
+            ConversationCounts {
+                id: ChannelId::from("C0MUTED_CH"),
+                has_unreads: true,
+                mention_count: 0,
+                ..Default::default()
+            },
+        );
+        muted_counts.insert(
+            ChannelId::from("D0MUTED_DM"),
+            ConversationCounts {
+                id: ChannelId::from("D0MUTED_DM"),
+                has_unreads: true,
+                mention_count: 0,
+                dm_count: 0,
+                ..Default::default()
+            },
+        );
+        let muted: HashSet<ChannelId> = [
+            ChannelId::from("C0MUTED_CH"),
+            ChannelId::from("D0MUTED_DM"),
+            ChannelId::from("C0MUTED_MPIM"),
+        ]
+        .into_iter()
+        .collect();
+        let dm_channels: HashSet<ChannelId> = [
+            ChannelId::from("D0MUTED_DM"),
+            ChannelId::from("C0MUTED_MPIM"),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            workspace_badge_from_counts_with(
+                &muted_counts,
+                0,
+                |id, entry| dm_channels.contains(id) || is_dm_count(entry),
+                |id| muted.contains(id),
+            ),
+            WorkspaceBadge {
+                mentions: 0,
+                has_unreads: false,
+            }
+        );
+
+        // Muted MPIM with a mention still surfaces its mention count and `has_unreads`.
+        muted_counts.insert(
+            ChannelId::from("C0MUTED_MPIM"),
+            ConversationCounts {
+                id: ChannelId::from("C0MUTED_MPIM"),
+                has_unreads: true,
+                mention_count: 2,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            workspace_badge_from_counts_with(
+                &muted_counts,
+                0,
+                |id, entry| dm_channels.contains(id) || is_dm_count(entry),
+                |id| muted.contains(id),
+            ),
+            WorkspaceBadge {
+                mentions: 2,
+                has_unreads: true,
+            }
+        );
+
+        // Empty counts still preserve non-zero `activity_unread`.
+        let empty = HashMap::new();
+        assert_eq!(
+            workspace_badge_from_counts(&empty, 3),
+            WorkspaceBadge {
+                mentions: 3,
+                has_unreads: true,
+            }
+        );
     }
 
     #[test]

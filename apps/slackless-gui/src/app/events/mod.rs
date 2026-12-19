@@ -500,8 +500,19 @@ impl App {
             .update(cx, |later, cx| later.take_due(now_secs(), cx));
         for item in due {
             let title = format!("Reminder: {} in {}", item.author, item.label);
-            let tag = format!("later:{}:{}", item.channel, item.ts);
-            self.post_notification(&tag, &title, &item.text, window, cx);
+            let tag = if item.is_file() {
+                format!("later:{}:{}:file", item.workspace, item.channel)
+            } else {
+                format!("later:{}:{}:{}", item.workspace, item.channel, item.ts)
+            };
+            self.post_notification_for_workspace(
+                item.workspace,
+                &tag,
+                &title,
+                &item.text,
+                window,
+                cx,
+            );
         }
     }
 
@@ -607,8 +618,35 @@ impl App {
         let Some(slot) = self.slots.get(ix) else {
             return WorkspaceBadge::default();
         };
-        if !slot.state.counts.is_empty() {
-            return workspace_badge_from_counts(&slot.state.counts, slot.activity_unread);
+        if !slot.state.counts.is_empty()
+            || (slot.activity_unread > 0
+                && !slot.parked.as_ref().is_some_and(|p| p.fixtures.sample))
+        {
+            return helpers::workspace_badge_from_counts_with(
+                &slot.state.counts,
+                slot.activity_unread,
+                |id, entry| {
+                    slot.state.dm_channels.contains(id)
+                        || slot
+                            .parked
+                            .as_ref()
+                            .and_then(|parked| parked.fixtures.conversation(id))
+                            .is_some_and(|conv| {
+                                matches!(conv.kind(), ConversationKind::Im | ConversationKind::Mpim)
+                            })
+                        || helpers::is_dm_count(entry)
+                },
+                |id| {
+                    let level = match slot.state.notify_levels.as_ref() {
+                        Some(levels) => levels.get(id),
+                        None => slot
+                            .parked
+                            .as_ref()
+                            .and_then(|parked| parked.fixtures.notify_levels.get(id)),
+                    };
+                    level == Some(&NotifyLevel::Muted)
+                },
+            );
         }
         (slot.parked.as_ref())
             .map_or_else(WorkspaceBadge::default, |p| sidebar_badge(&p.views.sidebar))

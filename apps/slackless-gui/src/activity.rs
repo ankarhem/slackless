@@ -2454,8 +2454,22 @@ impl ActivityFeed {
             .collect()
     }
 
+    /// True when any Activity popover or the "Save this view" modal dialog is open.
+    fn has_open_overlay(&self) -> bool {
+        self.filter_popover_open
+            || self.notifications_from_menu_open
+            || self.in_picker_open
+            || self.add_menu_open
+            || self.select_menu_open
+            || self.settings_menu_open
+            || self.custom_view_dialog_open
+    }
+
     /// Move keyboard selection up or down across visible Activity items (`F-SHELL-276`).
     pub fn step(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if self.has_open_overlay() {
+            return;
+        }
         if self.visible_cache.is_empty() {
             self.selected = None;
             return;
@@ -2481,6 +2495,9 @@ impl ActivityFeed {
 
     /// Open the currently keyboard-selected Activity item (`Enter`).
     pub fn open_selected(&mut self, cx: &mut Context<Self>) {
+        if self.has_open_overlay() {
+            return;
+        }
         if self.visible_cache.is_empty() {
             self.selected = None;
             return;
@@ -2876,6 +2893,64 @@ impl ActivityFeed {
         cx.notify();
     }
 
+    /// Like [`Self::show_remote`], but ignores stale responses whose server-side `filter` no
+    /// longer matches the view's active [`Self::feed_filter`].
+    pub fn show_remote_for_filter(
+        &mut self,
+        filter: &ActivityFeedFilter,
+        feed: SlackFeed,
+        cx: &mut Context<Self>,
+    ) {
+        if *filter != self.feed_filter() {
+            return;
+        }
+        self.show_remote(feed, cx);
+    }
+
+    /// Like [`Self::show_error`], but ignores stale errors whose server-side `filter` no longer
+    /// matches the view's active [`Self::feed_filter`].
+    pub fn show_error_for_filter(
+        &mut self,
+        filter: &ActivityFeedFilter,
+        err: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if *filter != self.feed_filter() {
+            return;
+        }
+        self.show_error(err, cx);
+    }
+
+    /// Like [`Self::append_remote`], but ignores stale continuation pages whose server-side
+    /// `filter` no longer matches the view's active [`Self::feed_filter`].
+    pub fn append_remote_for_filter(
+        &mut self,
+        filter: &ActivityFeedFilter,
+        cursor: &str,
+        feed: SlackFeed,
+        cx: &mut Context<Self>,
+    ) {
+        if *filter != self.feed_filter() {
+            return;
+        }
+        self.append_remote(cursor, feed, cx);
+    }
+
+    /// Like [`Self::show_more_error`], but ignores stale continuation errors whose server-side
+    /// `filter` no longer matches the view's active [`Self::feed_filter`].
+    pub fn show_more_error_for_filter(
+        &mut self,
+        filter: &ActivityFeedFilter,
+        cursor: &str,
+        err: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if *filter != self.feed_filter() {
+            return;
+        }
+        self.show_more_error(cursor, err, cx);
+    }
+
     /// Unread rows across every tab (the rail and dock badges).
     pub fn unread_count(&self) -> u32 {
         self.unread_count
@@ -3158,11 +3233,13 @@ impl ActivityFeed {
                 read: true,
             });
         }
-        cx.emit(ActivityEvent::Open {
-            channel,
-            thread_ts,
-            ts,
-        });
+        if !channel.as_str().is_empty() {
+            cx.emit(ActivityEvent::Open {
+                channel,
+                thread_ts,
+                ts,
+            });
+        }
         self.rebuild_visible(false);
         self.selected = self.visible_cache.iter().position(|&visible| visible == ix);
         self.clamp_selection();
@@ -14605,5 +14682,321 @@ mod tests {
             f.restore_unread_count(0, cx);
             assert_eq!(f.unread_count(), 0);
         });
+    }
+
+    #[gpui::test]
+    fn show_remote_for_filter_ignores_stale_responses_when_cleared_filter_active(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let mut fx_live = crate::fixtures::load();
+        fx_live.sample = false;
+        let ch = fx_live.channels[0].id.clone();
+        let fx_live = Arc::new(fx_live);
+        let feed = cx.update(|cx| ActivityFeed::new(fx_live, cx));
+
+        let mk = |key: &str, ts: &str, unread: bool| ActivityItem {
+            kind: ActivityKind::Mention,
+            unread,
+            feed_ts: Ts::from(ts),
+            key: key.into(),
+            channel: ch.clone(),
+            ts: Ts::from(ts),
+            message: Some(Message {
+                ts: Ts::from(ts),
+                text: format!("body {key}"),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let cleared_filter = ActivityFeedFilter {
+            archive_only: true,
+            ..ActivityFeedFilter::default()
+        };
+
+        feed.update(cx, |f, cx| {
+            // 1. Default page one establishes 2 unread items on the badge.
+            f.show_remote_for_filter(
+                &ActivityFeedFilter::default(),
+                SlackFeed {
+                    items: vec![
+                        mk("m1", "1795200020.000100", true),
+                        mk("m2", "1795200010.000100", true),
+                    ],
+                    next_cursor: None,
+                },
+                cx,
+            );
+            assert_eq!(f.items.len(), 2);
+            assert_eq!(f.unread_count(), 2);
+            assert!(matches!(f.load, Load::Idle));
+
+            // 2. Switch to Cleared filter: live rows clear and load enters Loading while badge stays 2.
+            f.filters.cleared = true;
+            f.on_server_filter_changed(cx);
+            assert_eq!(f.feed_filter(), cleared_filter);
+            assert!(f.items.is_empty());
+            assert!(matches!(f.load, Load::Loading));
+            assert_eq!(f.unread_count(), 2);
+
+            // 3. Stale default-filter page-one response and error must be ignored completely.
+            f.show_remote_for_filter(
+                &ActivityFeedFilter::default(),
+                SlackFeed {
+                    items: vec![mk("stale", "1795200030.000100", true)],
+                    next_cursor: Some("stale_c2".into()),
+                },
+                cx,
+            );
+            assert!(
+                f.items.is_empty(),
+                "stale default-filter page must not populate Cleared view rows"
+            );
+            assert!(
+                matches!(f.load, Load::Loading),
+                "stale default-filter page must leave load state untouched"
+            );
+            assert_eq!(
+                f.unread_count(),
+                2,
+                "stale default-filter page must leave unread count untouched"
+            );
+
+            f.show_error_for_filter(&ActivityFeedFilter::default(), "stale boom", cx);
+            assert!(
+                matches!(f.load, Load::Loading),
+                "stale default-filter error must not overwrite Cleared view load state"
+            );
+
+            // 4. Matching Cleared page lands and stale continuation responses are also ignored.
+            f.show_remote_for_filter(
+                &cleared_filter,
+                SlackFeed {
+                    items: vec![mk("cleared-1", "1795200005.000100", false)],
+                    next_cursor: Some("cleared_c2".into()),
+                },
+                cx,
+            );
+            assert_eq!(f.items.len(), 1);
+            assert!(matches!(f.load, Load::Idle));
+            assert_eq!(f.unread_count(), 2);
+
+            assert!(f.request_next_page(cx));
+            f.append_remote_for_filter(
+                &ActivityFeedFilter::default(),
+                "cleared_c2",
+                SlackFeed {
+                    items: vec![mk("stale-p2", "1795200001.000100", true)],
+                    next_cursor: None,
+                },
+                cx,
+            );
+            assert_eq!(f.items.len(), 1);
+            assert!(matches!(f.more_load, MoreLoad::Loading));
+
+            f.show_more_error_for_filter(
+                &ActivityFeedFilter::default(),
+                "cleared_c2",
+                "stale p2 err",
+                cx,
+            );
+            assert!(matches!(f.more_load, MoreLoad::Loading));
+
+            f.append_remote_for_filter(
+                &cleared_filter,
+                "cleared_c2",
+                SlackFeed {
+                    items: vec![mk("cleared-2", "1795200001.000100", false)],
+                    next_cursor: None,
+                },
+                cx,
+            );
+            assert_eq!(f.items.len(), 2);
+            assert!(matches!(f.more_load, MoreLoad::Idle));
+            assert_eq!(f.unread_count(), 2);
+        });
+    }
+
+    #[gpui::test]
+    fn open_marks_empty_channel_invitation_and_reminder_read_without_emitting_open(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let mut fx_live = crate::fixtures::load();
+        fx_live.sample = false;
+        let feed = cx.update(|cx| ActivityFeed::new(Arc::new(fx_live), cx));
+
+        let opens = std::rc::Rc::new(std::cell::RefCell::new(Vec::<ChannelId>::new()));
+        let marks = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(String, bool)>::new()));
+        let opens_sub = opens.clone();
+        let marks_sub = marks.clone();
+        cx.update(|cx| {
+            cx.subscribe(&feed, move |_, ev: &ActivityEvent, _| match ev {
+                ActivityEvent::Open { channel, .. } => {
+                    opens_sub.borrow_mut().push(channel.clone());
+                }
+                ActivityEvent::Mark { entries, read } => {
+                    for e in entries {
+                        marks_sub.borrow_mut().push((e.key.clone(), *read));
+                    }
+                }
+                _ => {}
+            })
+            .detach();
+        });
+
+        feed.update(cx, |f, cx| {
+            f.show_remote(
+                SlackFeed {
+                    items: vec![
+                        ActivityItem {
+                            kind: ActivityKind::Invitation,
+                            unread: true,
+                            feed_ts: Ts::from("1795200020.000100"),
+                            key: "invite-empty-ch".into(),
+                            channel: ChannelId::from(""),
+                            ts: Ts::from("1795200020.000100"),
+                            ..Default::default()
+                        },
+                        ActivityItem {
+                            kind: ActivityKind::Reminder,
+                            unread: true,
+                            feed_ts: Ts::from("1795200010.000100"),
+                            key: "reminder-empty-ch".into(),
+                            channel: ChannelId::from(""),
+                            ts: Ts::from("1795200010.000100"),
+                            ..Default::default()
+                        },
+                    ],
+                    next_cursor: None,
+                },
+                cx,
+            );
+            assert_eq!(f.unread_count(), 2);
+
+            f.open(0, cx);
+            f.open(1, cx);
+
+            assert!(!f.items[0].unread);
+            assert!(!f.items[1].unread);
+            assert_eq!(f.unread_count(), 0);
+        });
+
+        assert!(
+            opens.borrow().is_empty(),
+            "opening Invitation/Reminder with empty channel must not emit ActivityEvent::Open: {:?}",
+            *opens.borrow()
+        );
+        assert_eq!(
+            *marks.borrow(),
+            vec![
+                ("invite-empty-ch".to_owned(), true),
+                ("reminder-empty-ch".to_owned(), true),
+            ],
+            "opening unread empty-channel rows must still emit ActivityEvent::Mark read"
+        );
+    }
+
+    #[gpui::test]
+    fn step_and_open_selected_noop_while_popover_or_custom_view_dialog_open(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let mut fx_live = crate::fixtures::load();
+        fx_live.sample = false;
+        let ch = fx_live.channels[0].id.clone();
+        let feed = cx.update(|cx| ActivityFeed::new(Arc::new(fx_live), cx));
+
+        let opens = std::rc::Rc::new(std::cell::RefCell::new(Vec::<ChannelId>::new()));
+        let opens_sub = opens.clone();
+        cx.update(|cx| {
+            cx.subscribe(&feed, move |_, ev: &ActivityEvent, _| {
+                if let ActivityEvent::Open { channel, .. } = ev {
+                    opens_sub.borrow_mut().push(channel.clone());
+                }
+            })
+            .detach();
+        });
+
+        feed.update(cx, |f, cx| {
+            f.show_remote(
+                SlackFeed {
+                    items: vec![
+                        ActivityItem {
+                            kind: ActivityKind::Mention,
+                            unread: true,
+                            feed_ts: Ts::from("1795200020.000100"),
+                            key: "row-0".into(),
+                            channel: ch.clone(),
+                            ts: Ts::from("1795200020.000100"),
+                            ..Default::default()
+                        },
+                        ActivityItem {
+                            kind: ActivityKind::Mention,
+                            unread: true,
+                            feed_ts: Ts::from("1795200010.000100"),
+                            key: "row-1".into(),
+                            channel: ch.clone(),
+                            ts: Ts::from("1795200010.000100"),
+                            ..Default::default()
+                        },
+                    ],
+                    next_cursor: None,
+                },
+                cx,
+            );
+
+            // Baseline: stepping selects row 0.
+            f.step(true, cx);
+            assert_eq!(f.selected, Some(0));
+
+            // Every popover and the custom view dialog must block `step` and `open_selected`.
+            type OverlaySetter = (&'static str, fn(&mut ActivityFeed, bool));
+            let setters: [OverlaySetter; 7] = [
+                ("filter_popover_open", |f, v| f.filter_popover_open = v),
+                ("notifications_from_menu_open", |f, v| {
+                    f.notifications_from_menu_open = v
+                }),
+                ("in_picker_open", |f, v| f.in_picker_open = v),
+                ("add_menu_open", |f, v| f.add_menu_open = v),
+                ("select_menu_open", |f, v| f.select_menu_open = v),
+                ("settings_menu_open", |f, v| f.settings_menu_open = v),
+                ("custom_view_dialog_open", |f, v| {
+                    f.custom_view_dialog_open = v
+                }),
+            ];
+            for (name, set_flag) in setters {
+                set_flag(f, true);
+                f.step(true, cx);
+                assert_eq!(
+                    f.selected,
+                    Some(0),
+                    "step(true) must no-op while {name} is open"
+                );
+                f.open_selected(cx);
+                assert!(
+                    opens.borrow().is_empty(),
+                    "open_selected must no-op while {name} is open"
+                );
+                set_flag(f, false);
+            }
+
+            // Once all overlays are closed, navigation and opening work again.
+            f.step(true, cx);
+            assert_eq!(f.selected, Some(1));
+            f.open_selected(cx);
+        });
+
+        assert_eq!(*opens.borrow(), vec![ch]);
     }
 }

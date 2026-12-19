@@ -667,6 +667,20 @@ impl Sidebar {
         }
     }
 
+    /// Clear optimistically joined channels after a `conversations.join` failure.
+    pub fn rollback_joins(&mut self, cx: &mut Context<Self>) {
+        if !self.joined.is_empty() {
+            self.joined.clear();
+            self.bump_unread_rev();
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_joined(&self, id: &ChannelId) -> bool {
+        self.joined.iter().any(|c| c.id == *id)
+    }
+
     pub(crate) fn select_row(&mut self, id: ChannelId, cx: &mut Context<Self>) {
         self.hover_prefetch = None;
         let cleared_explicit = self.explicit_unread.remove(&id);
