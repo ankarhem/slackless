@@ -204,10 +204,12 @@ pub enum Event {
     /// The followed threads of `MessagingCommand::FetchThreads`.
     ThreadsView(Box<api::ThreadsView>),
     /// The answer to `MessagingCommand::FetchActivity`. `cursor` is the cursor that page was
-    /// requested with (`None` for page one, `Some(cursor)` for a continuation page).
+    /// requested with (`None` for page one, `Some(cursor)` for a continuation page), and `filter`
+    /// echoes the server-side filter that produced this page.
     ActivityView {
         feed: Result<Box<api::ActivityFeed>, String>,
         cursor: Option<String>,
+        filter: api::ActivityFeedFilter,
     },
     /// The DM of `ChannelCommand::OpenDm` opened (or was already open): its conversation id.
     ConversationOpened(ChannelId),

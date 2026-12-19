@@ -4460,7 +4460,10 @@ async fn fetch_activity_hydrates_rows_and_marks_route() {
         filter: api::ActivityFeedFilter::default(),
     }))
     .await;
-    let Event::ActivityView { feed, cursor: None } = next(&mut rx).await else {
+    let Event::ActivityView {
+        feed, cursor: None, ..
+    } = next(&mut rx).await
+    else {
         panic!("expected the activity view");
     };
     let feed = feed.expect("the fake feed answers");
@@ -4477,7 +4480,10 @@ async fn fetch_activity_hydrates_rows_and_marks_route() {
         filter: api::ActivityFeedFilter::default(),
     }))
     .await;
-    let Event::ActivityView { feed, cursor: None } = next(&mut rx).await else {
+    let Event::ActivityView {
+        feed, cursor: None, ..
+    } = next(&mut rx).await
+    else {
         panic!("expected the hydrated activity view");
     };
     let feed = feed.expect("the fake feed answers");
@@ -4556,6 +4562,7 @@ async fn fetch_activity_hydrates_rows_and_marks_route() {
         Event::ActivityView {
             feed: Ok(_),
             cursor: None,
+            ..
         }
     ));
     let marks = core.backend.activity_marks();
@@ -4578,6 +4585,7 @@ async fn fetch_activity_hydrates_rows_and_marks_route() {
         Event::ActivityView {
             feed: Ok(_),
             cursor: None,
+            ..
         }
     ));
     let archived = core.backend.activity_archives();
@@ -4630,7 +4638,10 @@ async fn boot_activity_fetch_never_overwrites_the_hydrated_page_one() {
         filter: api::ActivityFeedFilter::default(),
     }))
     .await;
-    let Event::ActivityView { feed, cursor: None } = next(&mut rx).await else {
+    let Event::ActivityView {
+        feed, cursor: None, ..
+    } = next(&mut rx).await
+    else {
         panic!("expected the hydrated activity view");
     };
     assert_eq!(
@@ -4717,9 +4728,15 @@ async fn a_stale_page_one_answer_never_replaces_a_newer_filter_page() {
         filter: cleared.clone(),
     }))
     .await;
-    let Event::ActivityView { cursor: None, .. } = next(&mut rx).await else {
+    let Event::ActivityView {
+        cursor: None,
+        filter,
+        ..
+    } = next(&mut rx).await
+    else {
         panic!("expected the filtered activity page");
     };
+    assert_eq!(filter, cleared);
 
     // The older unfiltered answer now arrives: it must be dropped, not replace the filtered rows.
     gate.notify_one();
@@ -4757,7 +4774,8 @@ async fn fetch_activity_forwards_filter_and_boot_uses_default() {
     // Boot hydration issues activity_feed with ActivityFeedFilter::default().
     core.hydrate().await;
     loop {
-        if let Event::ActivityView { .. } = next(&mut rx).await {
+        if let Event::ActivityView { filter, .. } = next(&mut rx).await {
+            assert_eq!(filter, api::ActivityFeedFilter::default());
             break;
         }
     }
@@ -4796,7 +4814,8 @@ async fn fetch_activity_forwards_filter_and_boot_uses_default() {
         }))
         .await;
         loop {
-            if let Event::ActivityView { .. } = next(&mut rx).await {
+            if let Event::ActivityView { filter, .. } = next(&mut rx).await {
+                assert_eq!(filter, expected);
                 break;
             }
         }
@@ -4932,11 +4951,22 @@ async fn fetch_activity_cursor_marks_continuation_and_hydrates_bodies() {
             filter: api::ActivityFeedFilter::default(),
         }))
         .await;
-        let (feed, event_cursor) = loop {
-            if let Event::ActivityView { feed, cursor } = next(&mut rx).await {
-                break (feed, cursor);
+        let (feed, event_cursor, event_filter) = loop {
+            if let Event::ActivityView {
+                feed,
+                cursor,
+                filter,
+            } = next(&mut rx).await
+            {
+                break (feed, cursor, filter);
             }
         };
+        assert_eq!(
+            event_filter,
+            api::ActivityFeedFilter::default(),
+            "event filter: {}",
+            case.name
+        );
         assert_eq!(
             fake.state.lock().unwrap().activity_feed_cursors,
             vec![case.expected_backend_cursor.map(str::to_owned)],

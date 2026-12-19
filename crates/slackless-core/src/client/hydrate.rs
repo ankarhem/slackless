@@ -436,6 +436,7 @@ fn spawn_fetch_activity<B: Backend>(
     let cursor = cursor.filter(|c| !c.is_empty());
     spawn_tracked(tasks, &events.clone(), "activity.feed", async move {
         let requested_cursor = cursor.clone();
+        let requested_filter = filter.clone();
         // A page-one answer is only good while its ticket is the newest: a boot answer (ticket
         // 0) or an older filter's page one must not overwrite the rows a newer request owns.
         let superseded = || {
@@ -455,6 +456,7 @@ fn spawn_fetch_activity<B: Backend>(
                 events.emit(Event::ActivityView {
                     feed: Ok(Box::new(feed)),
                     cursor: requested_cursor,
+                    filter: requested_filter,
                 });
                 Ok(())
             }
@@ -466,6 +468,7 @@ fn spawn_fetch_activity<B: Backend>(
                 events.emit(Event::ActivityView {
                     feed: Err(e.to_string()),
                     cursor: requested_cursor,
+                    filter: requested_filter,
                 });
                 Err(e.into())
             }
