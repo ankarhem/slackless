@@ -4,7 +4,9 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, Size, h_flex, v_flex,
+};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     AnyElement, App, AppContext as _, Context, Div, Entity, EventEmitter, FontWeight,
@@ -75,14 +77,24 @@ impl CatchUpView {
         self.all_workspaces
     }
 
-    pub fn set_multi_workspace_available(&mut self, available: bool, cx: &mut Context<Self>) {
+    /// Update whether multi-workspace Catch-Up is available. Returns `true` if `all_workspaces`
+    /// was forced from `true` back to `false` without emitting [`CatchUpEvent::ScopeChanged`],
+    /// so callers like `refresh_catchup` can run a single refresh directly.
+    pub fn set_multi_workspace_available(
+        &mut self,
+        available: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut scope_reset = false;
         if self.multi_workspace_available != available {
             self.multi_workspace_available = available;
             if !available && self.all_workspaces {
                 self.all_workspaces = false;
+                scope_reset = true;
             }
             cx.notify();
         }
+        scope_reset
     }
 
     pub fn set_loading(&mut self, loading: bool, cx: &mut Context<Self>) {
@@ -689,13 +701,22 @@ impl Render for CatchUpView {
                             .gap_1p5()
                             .child(
                                 Button::new("catchup-summarize")
+                                    .debug_selector(|| "catchup-summarize".to_owned())
                                     .outline()
                                     .with_size(Size::Small)
                                     .icon(IconName::Sparkles)
                                     .label("Summarize")
                                     .tooltip("Summarize Catch-Up briefing")
+                                    .disabled(
+                                        self.loading
+                                            || self.error.is_some()
+                                            || self.briefing.is_empty(),
+                                    )
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        if !this.loading && this.error.is_none() {
+                                        if !this.loading
+                                            && this.error.is_none()
+                                            && !this.briefing.is_empty()
+                                        {
                                             cx.emit(CatchUpEvent::Summarize);
                                         }
                                     })),
@@ -1295,5 +1316,183 @@ mod tests {
         assert!(log.contains(&"ch:C1".to_owned()), "got {log:?}");
         assert!(log.contains(&"huddle:R1".to_owned()), "got {log:?}");
         assert!(log.contains(&"ch:C2".to_owned()), "got {log:?}");
+    }
+
+    #[gpui_kit::gpui::test]
+    fn set_multi_workspace_available_false_flips_all_workspaces_without_emitting_scope_changed(
+        cx: &mut TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let view = cx.update(CatchUpView::new);
+        let scope_events: Rc<RefCell<Vec<bool>>> = Rc::new(RefCell::new(Vec::new()));
+        let scope_sub = scope_events.clone();
+        cx.update(|cx| {
+            cx.subscribe(&view, move |view, ev: &CatchUpEvent, cx| {
+                if matches!(ev, CatchUpEvent::ScopeChanged) {
+                    scope_sub.borrow_mut().push(view.read(cx).all_workspaces());
+                }
+            })
+            .detach();
+        });
+
+        view.update(cx, |v, cx| {
+            assert!(!v.set_multi_workspace_available(true, cx));
+            v.select_scope(true, cx);
+            assert!(v.all_workspaces());
+        });
+        view.update(cx, |v, cx| {
+            // Losing multi-workspace availability resets `all_workspaces` and returns `true`
+            // without emitting `ScopeChanged` (so `refresh_catchup` does not trigger a duplicate refresh).
+            assert!(v.set_multi_workspace_available(false, cx));
+            assert!(!v.all_workspaces());
+        });
+        view.update(cx, |v, cx| {
+            // Calling again while already false returns `false`.
+            assert!(!v.set_multi_workspace_available(false, cx));
+            // Toggling availability when `all_workspaces` is already false returns `false`.
+            assert!(!v.set_multi_workspace_available(true, cx));
+            assert!(!v.set_multi_workspace_available(false, cx));
+        });
+        cx.run_until_parked();
+
+        assert_eq!(*scope_events.borrow(), vec![true]);
+    }
+
+    #[gpui_kit::gpui::test]
+    fn summarize_button_is_disabled_when_empty_loading_or_errored_and_emits_with_items(
+        cx: &mut TestAppContext,
+    ) {
+        use std::cell::Cell;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use gpui_kit::Modifiers;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let summarize_clicks = Rc::new(Cell::new(0usize));
+        let clicks_sub = summarize_clicks.clone();
+        let slot: Rc<RefCell<Option<Entity<CatchUpView>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let win = cx.open_window(
+            gpui_kit::size(gpui_kit::px(900.), gpui_kit::px(600.)),
+            move |window, cx| {
+                let v = CatchUpView::new(cx);
+                *slot_in.borrow_mut() = Some(v.clone());
+                gpui_kit::component::Root::new(v, window, cx)
+            },
+        );
+        let view = slot.borrow_mut().take().expect("mounted CatchUpView");
+        let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+        vcx.update(|window, cx| {
+            cx.subscribe(&view, move |_, ev: &CatchUpEvent, _| {
+                if matches!(ev, CatchUpEvent::Summarize) {
+                    clicks_sub.set(clicks_sub.get() + 1);
+                }
+            })
+            .detach();
+            let _ = window.draw(cx);
+        });
+
+        // 1. Empty briefing: clicking Summarize must NOT emit CatchUpEvent::Summarize.
+        let btn_pt = vcx
+            .debug_bounds("catchup-summarize")
+            .expect("catchup-summarize button must render")
+            .center();
+        vcx.simulate_click(btn_pt, Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(
+            summarize_clicks.get(),
+            0,
+            "empty briefing must disable Summarize"
+        );
+
+        let now = 1_750_000_000;
+        let populated = CatchUpBriefing {
+            generated_at_secs: now,
+            window: CatchUpWindow::Last24h,
+            cutoff_secs: now - 86_400,
+            workspaces: vec![CatchUpWorkspaceSummary {
+                team_id: TeamId::from("T1"),
+                name: Some("Acme".into()),
+                cutoff_secs: now - 86_400,
+            }],
+            mentions: vec![CatchUpMention {
+                workspace: TeamId::from("T1"),
+                workspace_name: Some("Acme".into()),
+                channel: ChannelId::from("C1"),
+                channel_label: "#general".into(),
+                ts: Ts::from("1749999000.000100"),
+                thread_ts: None,
+                author_id: None,
+                author_name: "Alice".into(),
+                excerpt: "Check the release notes".into(),
+                created_at: now - 1000,
+                kind: MentionKind::DirectMention,
+            }],
+            unread_channels: Vec::new(),
+            active_threads: Vec::new(),
+            transcripts: Vec::new(),
+        };
+
+        // 2. Populated briefing while loading: clicking Summarize must NOT emit.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.set_briefing(populated.clone(), cx);
+                v.set_loading(true, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        let btn_pt = vcx
+            .debug_bounds("catchup-summarize")
+            .expect("catchup-summarize button")
+            .center();
+        vcx.simulate_click(btn_pt, Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(
+            summarize_clicks.get(),
+            0,
+            "loading state must disable Summarize"
+        );
+
+        // 3. Populated briefing with error: clicking Summarize must NOT emit.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.set_error("sqlite busy".into(), cx));
+            let _ = window.draw(cx);
+        });
+        let btn_pt = vcx
+            .debug_bounds("catchup-summarize")
+            .expect("catchup-summarize button")
+            .center();
+        vcx.simulate_click(btn_pt, Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(
+            summarize_clicks.get(),
+            0,
+            "error state must disable Summarize"
+        );
+
+        // 4. Populated briefing (ready): clicking Summarize MUST emit CatchUpEvent::Summarize.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.set_briefing(populated, cx));
+            let _ = window.draw(cx);
+        });
+        let btn_pt = vcx
+            .debug_bounds("catchup-summarize")
+            .expect("catchup-summarize button")
+            .center();
+        vcx.simulate_click(btn_pt, Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(
+            summarize_clicks.get(),
+            1,
+            "ready non-empty briefing must emit Summarize"
+        );
     }
 }

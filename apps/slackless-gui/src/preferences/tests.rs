@@ -1933,7 +1933,7 @@ fn camera_preview_guards_double_start_and_bumps_gen_on_restart(cx: &mut gpui::Te
         std::rc::Rc::new(std::cell::RefCell::new(None));
     let slot_in = prefs_slot.clone();
     let win = cx.open_window(
-        gpui::size(gpui::px(1100.), gpui::px(900.)),
+        gpui::size(gpui::px(1100.), gpui::px(3000.)),
         move |window, cx| {
             let p = Preferences::new(window, cx);
             *slot_in.borrow_mut() = Some(p.clone());
@@ -2002,7 +2002,7 @@ fn single_line_preferences_inputs_do_not_insert_newline_on_enter(cx: &mut gpui::
         std::rc::Rc::new(std::cell::RefCell::new(None));
     let slot_in = prefs_slot.clone();
     let win = cx.open_window(
-        gpui::size(gpui::px(1100.), gpui::px(900.)),
+        gpui::size(gpui::px(1100.), gpui::px(3000.)),
         move |window, cx| {
             let p = Preferences::new(window, cx);
             *slot_in.borrow_mut() = Some(p.clone());
@@ -2035,4 +2035,103 @@ fn single_line_preferences_inputs_do_not_insert_newline_on_enter(cx: &mut gpui::
         );
         assert_eq!(val, "http://127.0.0.1:8080");
     });
+}
+
+#[gpui::test]
+fn software_updates_install_error_retries_install_instead_of_recheck(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui_kit::gpui::Modifiers;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let events: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+    let prefs_slot: Rc<RefCell<Option<Entity<Preferences>>>> = Rc::new(RefCell::new(None));
+    let slot_in = prefs_slot.clone();
+    let ev_sub = events.clone();
+    let win = cx.open_window(
+        gpui::size(gpui::px(1100.), gpui::px(3000.)),
+        move |window, cx| {
+            let p = Preferences::new(window, cx);
+            cx.subscribe(&p, move |_, _, ev: &PreferencesEvent, _| {
+                let tag = match ev {
+                    PreferencesEvent::CheckForUpdates => "check_updates",
+                    PreferencesEvent::InstallUpdate => "install_update",
+                    _ => "other",
+                };
+                ev_sub.borrow_mut().push(tag);
+            })
+            .detach();
+            *slot_in.borrow_mut() = Some(p.clone());
+            gpui_kit::base::Root::new(p, window, cx)
+        },
+    );
+    let prefs = prefs_slot.borrow_mut().take().expect("Preferences");
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+    let sample_release = crate::updater::ReleaseInfo {
+        version: "2099.01.01-1".into(),
+        html_url: "https://example.invalid/rel".into(),
+        download_url: "https://example.invalid/app.tar.gz".into(),
+        asset_name: "Slackless.tar.gz".into(),
+        sha256_url: None,
+        notes: vec!["Fix crash".into()],
+        is_prerelease: false,
+    };
+
+    // 1. Install error with cached release renders the install-retry button and emits InstallUpdate.
+    vcx.update(|window, cx| {
+        set_update_install_error(true, cx);
+        prefs.update(cx, |p, cx| {
+            p.show(Section::Advanced, cx);
+            p.set_update_state(
+                crate::updater::UpdateState::Error("checksum mismatch".into()),
+                Some(sample_release.clone()),
+                cx,
+            );
+        });
+        let _ = window.draw(cx);
+    });
+    assert!(
+        vcx.debug_bounds("adv-upd-retry").is_none(),
+        "install error must not render the check-error retry button"
+    );
+    let install_retry_pt = vcx
+        .debug_bounds("adv-upd-retry-install")
+        .expect("install error retry button must render")
+        .center();
+    vcx.simulate_click(install_retry_pt, Modifiers::default());
+    vcx.run_until_parked();
+    assert_eq!(events.borrow().as_slice(), &["install_update"]);
+
+    // 2. Check error (even with a cached release) renders the check-retry button and emits CheckForUpdates.
+    events.borrow_mut().clear();
+    vcx.update(|window, cx| {
+        set_update_install_error(false, cx);
+        prefs.update(cx, |p, cx| {
+            p.set_update_state(
+                crate::updater::UpdateState::Error("network unreachable".into()),
+                Some(sample_release),
+                cx,
+            );
+        });
+        let _ = window.draw(cx);
+    });
+    assert!(
+        vcx.debug_bounds("adv-upd-retry-install").is_none(),
+        "check error must not render the install-error retry button"
+    );
+    let check_retry_pt = vcx
+        .debug_bounds("adv-upd-retry")
+        .expect("check error retry button must render")
+        .center();
+    vcx.simulate_click(check_retry_pt, Modifiers::default());
+    vcx.run_until_parked();
+    assert_eq!(events.borrow().as_slice(), &["check_updates"]);
 }

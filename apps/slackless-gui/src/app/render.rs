@@ -804,9 +804,6 @@ impl App {
             });
         let column = v_flex()
             .size_full()
-            .children(self.update_banner(cx))
-            .children(self.connection_banner(cx))
-            .children(self.failed_mutations_banner(cx))
             .child(header)
             .child(tabs)
             .children(bookmark_bar);
@@ -965,7 +962,7 @@ impl App {
         cx: &mut Context<Self>,
     ) -> Div {
         let page = |pane: AnyElement| v_flex().size_full().child(pane);
-        match self.page {
+        let body = match self.page {
             MainPage::CatchUp => page(cached_pane(self.catchup.clone())),
             MainPage::Search => page(media_pane(self.results.clone(), cx)),
             MainPage::Drafts => page(cached_pane(self.drafts.clone())),
@@ -1054,7 +1051,13 @@ impl App {
                     self.render_channel_column(title, topic, conversation, window, cx)
                 }
             }
-        }
+        };
+        v_flex()
+            .size_full()
+            .children(self.update_banner(cx))
+            .children(self.connection_banner(cx))
+            .children(self.failed_mutations_banner(cx))
+            .child(div().flex_1().min_h_0().w_full().child(body))
     }
 
     fn render_side_panel(
@@ -2624,5 +2627,92 @@ mod tests {
         });
         measure(cx, "clip loaded, window refreshed (the old tick)", true);
         measure(cx, "clip loaded, root notified (the new tick)", false);
+    }
+
+    #[gpui::test]
+    fn global_banners_render_across_non_channel_views(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new(
+                Arc::new(crate::fixtures::load()),
+                CoreBridge::offline(),
+                window,
+                cx,
+            );
+            *slot.borrow_mut() = Some(app.clone());
+            gpui_kit::base::Root::new(app, window, cx)
+        });
+        let app = mounted
+            .borrow_mut()
+            .take()
+            .expect("the root view mounted App");
+        vcx.run_until_parked();
+
+        vcx.update(|_, cx| {
+            app.update(cx, |a, cx| {
+                a.update_state = crate::updater::UpdateState::Checking;
+                a.ws.connection = Some(slackless_core::rtm::ConnectionState::Reconnecting {
+                    attempt: 2,
+                    delay: Duration::from_secs(3),
+                    reason: "socket closed".into(),
+                });
+                a.ws.failed_mutations = vec![slackless_core::FailedMutation {
+                    id: 7,
+                    summary: "Send message".into(),
+                    error: "rate_limited".into(),
+                }];
+                cx.notify();
+            });
+        });
+
+        let cases = [
+            (
+                "Activity (Closed)",
+                MainPage::Activity,
+                ActivitySplit::Closed,
+            ),
+            (
+                "Activity (Channel split)",
+                MainPage::Activity,
+                ActivitySplit::Channel,
+            ),
+            (
+                "Activity (Thread split)",
+                MainPage::Activity,
+                ActivitySplit::Thread,
+            ),
+            ("Search", MainPage::Search, ActivitySplit::Closed),
+            ("Unreads", MainPage::Unreads, ActivitySplit::Closed),
+            ("Channel", MainPage::Channel, ActivitySplit::Closed),
+        ];
+        for (label, page, split) in cases {
+            vcx.update(|window, cx| {
+                app.update(cx, |a, cx| {
+                    a.page = page;
+                    a.activity_split = split;
+                    cx.notify();
+                });
+                let _ = window.draw(cx);
+            });
+            for selector in [
+                "update-banner-checking",
+                "connection-banner",
+                "failed-mutations-banner",
+            ] {
+                let bounds = vcx
+                    .debug_bounds(selector)
+                    .unwrap_or_else(|| panic!("{selector} must render on {label}"));
+                assert!(
+                    bounds.size.width > px(0.) && bounds.size.height > px(0.),
+                    "{selector} must have non-zero bounds on {label}: {bounds:?}"
+                );
+            }
+        }
     }
 }

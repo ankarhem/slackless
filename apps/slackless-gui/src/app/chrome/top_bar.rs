@@ -334,6 +334,8 @@ impl App {
         let this = cx.entity().downgrade();
         let recent = self.recent_entries();
         let nav = h_flex()
+            .debug_selector(|| "top-bar-nav".to_owned())
+            .flex_none()
             .items_center()
             .gap_1()
             .text_color(chrome_fg)
@@ -382,8 +384,11 @@ impl App {
         // change, never per frame).
         let menu = self.search_menu.downgrade();
         let search_pill = div()
+            .debug_selector(|| "top-bar-search-pill".to_owned())
+            .flex_shrink_1()
             .w(px(820.))
-            .min_w(px(200.))
+            .min_w(px(120.))
+            .overflow_hidden()
             .on_children_prepainted(move |children, _, cx| {
                 if let Some(bounds) = children.first() {
                     let _ = menu.update(cx, |menu, _| menu.set_pill_bounds(*bounds));
@@ -392,6 +397,8 @@ impl App {
             .child(
                 h_flex()
                     .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .h(px(26.))
                     .items_center()
                     .gap_2()
@@ -413,6 +420,7 @@ impl App {
                     )
                     .child(
                         Icon::new(IconName::Search)
+                            .flex_none()
                             .text_color(chrome_muted)
                             .size(px(14.)),
                     )
@@ -572,54 +580,69 @@ impl App {
         })
         .on_click(cx.listener(|this, _, window, cx| this.toggle_workspace_rail(window, cx)));
 
+        let right_controls = h_flex()
+            .debug_selector(|| "top-bar-right-controls".to_owned())
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .children(outbox_badge)
+            .children(stealth_pill)
+            .child(status_button)
+            .child(
+                chrome_icon(
+                    "help",
+                    IconName::CircleQuestionMark,
+                    chrome_muted,
+                    chrome_hover,
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.open_shortcuts(window, cx))),
+            );
+
         // Slack's 40px top bar: workspace-rail toggle next to the traffic lights, the history
-        // arrows hugging the left of a search pill centred in the window, with status pill and
-        // help pinned to the right edge.
+        // arrows hugging the left of a search pill centred in the window, and the right-side
+        // badges/status/help pinned to the right edge inside their own flex slot so `search_pill`
+        // shrinks cleanly on narrow windows instead of colliding with controls.
         TitleBar::new()
             .h(px(40.))
             .bg(gpui_kit::gpui::transparent_black())
             .border_b_0()
             .child(
+                // `TitleBar`'s internal `#bar` has default `min-width: auto` / `overflow: visible`.
+                // Giving this row an explicit `px(0.)` flex-basis (definite even when `#bar` is
+                // measured under `min-content`) + `overflow_hidden()` keeps `#bar`'s intrinsic
+                // minimum width at its padding instead of inflating to `search_pill`'s 820px width
+                // and pushing `right_controls` off-screen on narrow windows.
                 h_flex()
-                    .relative()
                     .flex_1()
+                    .flex_basis(px(0.))
+                    .min_w_0()
+                    .overflow_hidden()
                     .h_full()
                     .items_center()
-                    .pr(px(80.))
+                    .pl_1()
+                    .pr_2()
                     .child(
                         h_flex()
-                            .absolute()
-                            .left_1()
-                            .top_0()
+                            .debug_selector(|| "top-bar-left-slot".to_owned())
+                            .flex_1()
                             .h_full()
                             .items_center()
-                            .child(rail_toggle),
-                    )
-                    .child(h_flex().flex_1().min_w_0().justify_end().pr_2().child(nav))
-                    .child(search_pill)
-                    .child(div().flex_1().min_w_0())
-                    .child(
-                        h_flex()
-                            .absolute()
-                            .right_2()
-                            .top_0()
-                            .h_full()
-                            .items_center()
+                            .justify_between()
                             .gap_1()
-                            .children(outbox_badge)
-                            .children(stealth_pill)
-                            .child(status_button)
-                            .child(
-                                chrome_icon(
-                                    "help",
-                                    IconName::CircleQuestionMark,
-                                    chrome_muted,
-                                    chrome_hover,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| this.open_shortcuts(window, cx),
-                                )),
-                            ),
+                            .pr_2()
+                            .child(rail_toggle)
+                            .child(nav),
+                    )
+                    .child(search_pill)
+                    .child(
+                        h_flex()
+                            .debug_selector(|| "top-bar-right-slot".to_owned())
+                            .flex_1()
+                            .h_full()
+                            .items_center()
+                            .justify_end()
+                            .pl_2()
+                            .child(right_controls),
                     ),
             )
     }
@@ -628,4 +651,186 @@ impl App {
 /// Whether the conversation header's `⋮` menu should offer `"Leave channel"`.
 pub(in crate::app) fn can_leave_channel(conversation: Option<&Conversation>) -> bool {
     conversation.is_some_and(|c| c.is_member && !c.is_general && !c.is_archived)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use gpui_kit::base::Root;
+    use gpui_kit::gpui::size;
+    use slackless_core::store::{OutboxItem, OutboxKind, OutboxStatus};
+    use slackless_core::types::TeamId;
+
+    use super::*;
+
+    #[::gpui::test]
+    fn top_bar_right_controls_do_not_overlap_search_pill_on_narrow_windows(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+        let slot: Rc<RefCell<Option<Entity<App>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new(
+                Arc::new(crate::fixtures::load()),
+                CoreBridge::offline(),
+                window,
+                cx,
+            );
+            *slot_in.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = slot.borrow_mut().take().expect("App");
+        vcx.run_until_parked();
+
+        // Enable both optional top-bar badges (outbox + stealth) so right_controls is at maximum width.
+        vcx.update(|_, cx| {
+            app.update(cx, |a, cx| {
+                a.preferences
+                    .update(cx, |prefs, cx| prefs.set_stealth_mode(true, cx));
+                let ch = a.channel.clone();
+                a.ws.outbox = vec![OutboxItem {
+                    id: 1,
+                    workspace_id: TeamId::from("T0SAMPLE"),
+                    channel_id: ch,
+                    thread_ts: None,
+                    kind: OutboxKind::Message,
+                    payload_json: r#"{"text":"queued message"}"#.to_owned(),
+                    status: OutboxStatus::Pending,
+                    attempts: 0,
+                    last_error: None,
+                    created_at: 1_700_000_000,
+                    updated_at: 1_700_000_000,
+                }];
+                cx.notify();
+            });
+        });
+
+        // Narrow widths: search_pill must shrink cleanly without overlapping nav or right_controls.
+        for width in [720., 900.] {
+            vcx.simulate_resize(size(px(width), px(640.)));
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            let nav = vcx.debug_bounds("top-bar-nav").expect("top-bar-nav bounds");
+            let pill = vcx
+                .debug_bounds("top-bar-search-pill")
+                .expect("top-bar-search-pill bounds");
+            let right = vcx
+                .debug_bounds("top-bar-right-controls")
+                .expect("top-bar-right-controls bounds");
+            let stealth = vcx
+                .debug_bounds("stealth-mode-pill")
+                .expect("stealth-mode-pill bounds");
+
+            assert!(
+                pill.size.width >= px(120.),
+                "search_pill must respect its minimum width at {width}px: {pill:?}"
+            );
+            assert!(
+                nav.right() <= pill.left() + px(0.5),
+                "nav must not overlap search_pill at {width}px (nav={nav:?}, pill={pill:?})"
+            );
+            assert!(
+                pill.right() <= right.left() + px(0.5),
+                "search_pill must not overlap right controls at {width}px (pill={pill:?}, right={right:?})"
+            );
+            assert!(
+                pill.right() <= stealth.left() + px(0.5),
+                "search_pill must not overlap stealth pill at {width}px (pill={pill:?}, stealth={stealth:?})"
+            );
+            assert!(
+                right.right() <= px(width) + px(1.),
+                "right controls must stay inside the {width}px viewport (right={right:?})"
+            );
+        }
+
+        // Wide width with all optional right-side badges active: `search_pill` reaches 820px
+        // without overflowing or colliding, and centers once both flex slots fit comfortably.
+        vcx.simulate_resize(size(px(1440.), px(800.)));
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let nav = vcx.debug_bounds("top-bar-nav").expect("top-bar-nav bounds");
+        let pill = vcx
+            .debug_bounds("top-bar-search-pill")
+            .expect("top-bar-search-pill bounds");
+        let right = vcx
+            .debug_bounds("top-bar-right-controls")
+            .expect("top-bar-right-controls bounds");
+        assert!(
+            (pill.size.width - px(820.)).abs() <= px(1.),
+            "search_pill should reach 820px on 1440px windows: {pill:?}"
+        );
+        assert!(
+            nav.right() <= pill.left() + px(0.5),
+            "nav must not overlap search_pill at 1440px (nav={nav:?}, pill={pill:?})"
+        );
+        assert!(
+            pill.right() <= right.left() + px(0.5),
+            "search_pill must not overlap right controls at 1440px (pill={pill:?}, right={right:?})"
+        );
+        assert!(
+            right.right() <= px(1440.) + px(1.),
+            "right controls must stay inside the 1440px viewport (right={right:?})"
+        );
+
+        vcx.simulate_resize(size(px(1600.), px(800.)));
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let left_slot = vcx
+            .debug_bounds("top-bar-left-slot")
+            .expect("top-bar-left-slot bounds");
+        let pill = vcx
+            .debug_bounds("top-bar-search-pill")
+            .expect("top-bar-search-pill bounds");
+        let right_slot = vcx
+            .debug_bounds("top-bar-right-slot")
+            .expect("top-bar-right-slot bounds");
+        assert!(
+            (pill.size.width - px(820.)).abs() <= px(1.),
+            "search_pill should reach 820px on 1600px windows: {pill:?}"
+        );
+        assert!(
+            (left_slot.size.width - right_slot.size.width).abs() <= px(2.),
+            "search_pill should stay centered between left and right flex slots on wide windows (left={left_slot:?}, right={right_slot:?})"
+        );
+
+        // Standard 1440px chrome (without optional outbox/stealth badges): centered at 820px.
+        vcx.update(|_, cx| {
+            app.update(cx, |a, cx| {
+                a.preferences
+                    .update(cx, |prefs, cx| prefs.set_stealth_mode(false, cx));
+                a.ws.outbox.clear();
+                cx.notify();
+            });
+        });
+        vcx.simulate_resize(size(px(1440.), px(800.)));
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let left_slot = vcx
+            .debug_bounds("top-bar-left-slot")
+            .expect("top-bar-left-slot bounds");
+        let pill = vcx
+            .debug_bounds("top-bar-search-pill")
+            .expect("top-bar-search-pill bounds");
+        let right_slot = vcx
+            .debug_bounds("top-bar-right-slot")
+            .expect("top-bar-right-slot bounds");
+        assert!(
+            (pill.size.width - px(820.)).abs() <= px(1.),
+            "search_pill should reach 820px on standard 1440px windows: {pill:?}"
+        );
+        assert!(
+            (left_slot.size.width - right_slot.size.width).abs() <= px(2.),
+            "search_pill should stay centered between left and right flex slots on standard 1440px windows (left={left_slot:?}, right={right_slot:?})"
+        );
+    }
 }

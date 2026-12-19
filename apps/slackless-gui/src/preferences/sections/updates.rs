@@ -2,6 +2,14 @@
 
 use super::*;
 
+fn update_error_card_title(is_install_error: bool) -> &'static str {
+    if is_install_error {
+        "Update failed"
+    } else {
+        "Update check failed"
+    }
+}
+
 impl Preferences {
     // Each action row is built in its own function: a `Button` is large, and building all of
     // them in `software_updates_group` gives it an oversized stack frame.
@@ -35,6 +43,26 @@ impl Preferences {
             )
             .on_click(cx.listener(|_, _, _, cx| {
                 cx.emit(PreferencesEvent::CheckForUpdates);
+            })),
+        )
+    }
+
+    /// The update card's retry button when an update installation fails.
+    fn update_install_retry_action(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        h_flex().gap_1p5().child(
+            self.btn(
+                Button::new(id)
+                    .debug_selector(|| id.to_owned())
+                    .outline()
+                    .label(label),
+            )
+            .on_click(cx.listener(|_, _, _, cx| {
+                cx.emit(PreferencesEvent::InstallUpdate);
             })),
         )
     }
@@ -137,14 +165,22 @@ impl Preferences {
                 false,
                 self.update_check_action("adv-upd-check-again", "Check for updates", cx),
             ),
-            UpdateState::Error(err) => (
-                danger,
-                "Update check failed".to_owned(),
-                Some(SharedString::from(current)),
-                err.clone(),
-                true,
-                self.update_check_action("adv-upd-retry", "Try again", cx),
-            ),
+            UpdateState::Error(err) => {
+                let is_install_error = self.available_update.is_some() && update_install_error(cx);
+                let actions = if is_install_error {
+                    self.update_install_retry_action("adv-upd-retry-install", "Try again", cx)
+                } else {
+                    self.update_check_action("adv-upd-retry", "Try again", cx)
+                };
+                (
+                    danger,
+                    update_error_card_title(is_install_error).to_owned(),
+                    Some(SharedString::from(current)),
+                    err.clone(),
+                    true,
+                    actions,
+                )
+            }
             UpdateState::Idle => match &self.available_update {
                 Some(rel) => {
                     let ver = rel.version.clone();
@@ -445,5 +481,16 @@ impl Preferences {
             body,
             cx,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::update_error_card_title;
+
+    #[test]
+    fn update_error_card_title_distinguishes_install_and_check_errors() {
+        assert_eq!(update_error_card_title(true), "Update failed");
+        assert_eq!(update_error_card_title(false), "Update check failed");
     }
 }

@@ -1137,7 +1137,7 @@ impl App {
                 }
             });
         }
-        // Fast path: when every conversation in `counts` is already known in memory,
+        // Fast path: when every conversation in `counts` is already known in the sidebar,
         // update counts + `last_read` in-place without re-reading the whole SQLite store.
         let all_known = !self.fixtures.sample
             && !self.fixtures.channels.is_empty()
@@ -1145,7 +1145,7 @@ impl App {
                 .ws
                 .counts
                 .keys()
-                .all(|id| self.fixtures.conversation(id).is_some());
+                .all(|id| self.fixtures.is_sidebar_conversation(id));
         if all_known {
             self.sync_counts_to_views(cx);
             self.keep_or_pick_conversation(cx);

@@ -431,11 +431,8 @@ impl App {
         self.window_state_save = cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(SETTLE).await;
             let _ = this.update_in(cx, |app, window, cx| {
-                let write = window
-                    .native_window_state()
-                    .and_then(|state| app.bridge.remember(&WINDOW_STATE, &state));
-                if let Some(write) = write {
-                    cx.background_executor().spawn(write).detach();
+                if let Some(state) = window.native_window_state() {
+                    app.remember_all_workspaces(&WINDOW_STATE, state.as_slice(), cx);
                 }
             });
         });

@@ -51,6 +51,32 @@ impl App {
         }
     }
 
+    /// Persist an app-wide `local_state` key across every workspace slot's bridge (including the
+    /// active workspace, without double-writing) so cold launch reading `bridges[0]` always sees
+    /// the latest value regardless of which workspace was active when it changed.
+    pub(in crate::app) fn remember_all_workspaces<W: ?Sized + 'static, R: 'static>(
+        &self,
+        key: &crate::bridge::LocalKey<W, R>,
+        value: &W,
+        cx: &Context<Self>,
+    ) {
+        let mut wrote_active = false;
+        for ix in 0..self.slots.len() {
+            if ix == self.workspace {
+                wrote_active = true;
+            }
+            if let Some(write) = self
+                .workspace_bridge(ix)
+                .and_then(|bridge| bridge.remember(key, value))
+            {
+                cx.background_executor().spawn(write).detach();
+            }
+        }
+        if !wrote_active && let Some(write) = self.bridge.remember(key, value) {
+            cx.background_executor().spawn(write).detach();
+        }
+    }
+
     pub(super) fn apply_preferences(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ensure_usergroup_router(cx);
         let settings = self.preferences.read(cx).settings().clone();
@@ -81,9 +107,7 @@ impl App {
             .is_some_and(|stored| stored != settings.mode)
         {
             self.color_mode = Some(settings.mode);
-            if let Some(write) = self.bridge.remember(&COLOR_MODE, &settings.mode) {
-                cx.background_executor().spawn(write).detach();
-            }
+            self.remember_all_workspaces(&COLOR_MODE, &settings.mode, cx);
         }
         let theme_key = (
             theme,
@@ -104,16 +128,12 @@ impl App {
             );
         }
         self.sync_focus_theme(cx);
-        if crate::zoom::set_level(settings.zoom, cx)
-            && let Some(write) = self.bridge.remember(&ZOOM, &settings.zoom)
-        {
-            cx.background_executor().spawn(write).detach();
+        if crate::zoom::set_level(settings.zoom, cx) {
+            self.remember_all_workspaces(&ZOOM, &settings.zoom, cx);
         }
         if theme::font(cx) != settings.font {
             theme::set_font(settings.font, cx);
-            if let Some(write) = self.bridge.remember(&FONT, &settings.font) {
-                cx.background_executor().spawn(write).detach();
-            }
+            self.remember_all_workspaces(&FONT, &settings.font, cx);
         }
         let enter_sends = settings.enter_sends;
         let format_markup = settings.format_markup;
@@ -1828,6 +1848,94 @@ mod tests {
                 Some(SharedString::from("")),
                 "reopening ChannelBrowser must clear stale filter query"
             );
+        });
+    }
+
+    #[::gpui::test]
+    fn app_wide_settings_changed_on_secondary_workspace_persist_to_primary_bridge(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+        let (b0, _c0) = cx.update(|cx| make_live_ws("T0ALPHA_AP", "Alpha", "C0ALPHA", cx));
+        let (b1, _c1) = cx.update(|cx| make_live_ws("T0BETA_AP", "Beta", "C0BETA", cx));
+        let mut fx = b0.snapshot(&HashMap::new()).expect("snapshot");
+        fx.set_rail_workspaces(vec![
+            Team {
+                id: TeamId::from("T0ALPHA_AP"),
+                name: "Alpha".into(),
+                domain: "t0alpha_ap".into(),
+                ..Default::default()
+            },
+            Team {
+                id: TeamId::from("T0BETA_AP"),
+                name: "Beta".into(),
+                domain: "t0beta_ap".into(),
+                ..Default::default()
+            },
+        ]);
+        let slot: Rc<RefCell<Option<Entity<App>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new_multi(Arc::new(fx), vec![b0, b1], window, cx);
+            *slot_in.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = slot.borrow_mut().take().expect("App");
+        vcx.run_until_parked();
+
+        // Switch to workspace 1 and change app-wide settings (Color Mode, Zoom, Font, Window State).
+        let target_zoom = crate::zoom::ACTUAL_SIZE + 1;
+        let target_font = 1; // "Comic Sans MS", distinct from DEFAULT_FONT (3)
+        let target_frame: &[u8] = &[0xde, 0xad, 0xbe, 0xef];
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.switch_workspace(1, window, cx);
+                assert_eq!(app.workspace, 1, "must be on secondary workspace");
+                let mut next = app.preferences.read(cx).settings().clone();
+                next.mode = AppearanceMode::Dark;
+                next.zoom = target_zoom;
+                next.font = target_font;
+                app.preferences
+                    .update(cx, |prefs, cx| prefs.load_settings(next, window, cx));
+                app.apply_preferences(window, cx);
+                app.remember_all_workspaces(&WINDOW_STATE, target_frame, cx);
+            });
+        });
+        vcx.run_until_parked();
+
+        // Cold launch reads bridges[0]: workspace 0 AND workspace 1 must both have the updated values.
+        vcx.update(|_, cx| {
+            let a = app.read(cx);
+            for ix in [0, 1] {
+                let local = a
+                    .workspace_bridge(ix)
+                    .expect("workspace bridge")
+                    .all_local();
+                assert_eq!(
+                    COLOR_MODE.read(&local),
+                    Some(AppearanceMode::Dark),
+                    "workspace {ix} must persist COLOR_MODE"
+                );
+                assert_eq!(
+                    ZOOM.read(&local),
+                    Some(target_zoom),
+                    "workspace {ix} must persist ZOOM"
+                );
+                assert_eq!(
+                    FONT.read(&local),
+                    Some(target_font),
+                    "workspace {ix} must persist FONT"
+                );
+                assert_eq!(
+                    WINDOW_STATE.read(&local).as_deref(),
+                    Some(target_frame),
+                    "workspace {ix} must persist WINDOW_STATE"
+                );
+            }
         });
     }
 }

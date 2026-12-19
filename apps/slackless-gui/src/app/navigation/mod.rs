@@ -1532,13 +1532,14 @@ impl App {
 
     /// Recompute the Local Catch-Up briefing off the UI thread against SQLite read-only stores.
     pub(super) fn refresh_catchup(&mut self, cx: &mut Context<Self>) {
-        let window = self.catchup.read(cx).window();
-        let all_workspaces = self.catchup.read(cx).all_workspaces();
-        let (targets, multi_available) = self.catchup_workspace_targets(all_workspaces);
+        let multi_available = self.rail.len() > 1;
         self.catchup.update(cx, |view, cx| {
-            view.set_multi_workspace_available(multi_available, cx);
+            let _ = view.set_multi_workspace_available(multi_available, cx);
             view.set_loading(true, cx);
         });
+        let window = self.catchup.read(cx).window();
+        let all_workspaces = self.catchup.read(cx).all_workspaces();
+        let (targets, _) = self.catchup_workspace_targets(all_workspaces);
         self.catchup_generation = self.catchup_generation.wrapping_add(1);
         let generation = self.catchup_generation;
         let now_secs = slackless_core::types::time::now_epoch_secs();

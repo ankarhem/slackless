@@ -158,14 +158,10 @@ pub fn live(
         tracing::warn!(error = %e, "could not read people from the local store");
         Vec::new()
     });
-    // Archived conversations never list; archived channels stay nameable.
-    let (archived, conversations): (Vec<_>, Vec<_>) =
-        conversations.into_iter().partition(|c| c.is_archived);
-    let archived: Vec<Conversation> = archived
-        .into_iter()
-        .filter(|c| !matches!(c.kind(), ConversationKind::Im | ConversationKind::Mpim))
-        .collect();
-    let (dms, rooms): (Vec<_>, Vec<_>) = conversations
+    // Archived conversations never list; archived channels stay nameable, and archived/closed DMs
+    // stay indexed in `hidden_dms` so Search, Catch-Up, Bookmarks, and permalinks still resolve
+    // them with names, avatars, and external badges.
+    let (archived_all, conversations): (Vec<_>, Vec<_>) = conversations
         .into_iter()
         .map(|mut c| {
             // `client.userBoot` omits read cursors; `client.counts` has them.
@@ -174,6 +170,12 @@ pub fn live(
             }
             c
         })
+        .partition(|c| c.is_archived);
+    let (mut hidden_dms, archived): (Vec<_>, Vec<_>) = archived_all
+        .into_iter()
+        .partition(|c| matches!(c.kind(), ConversationKind::Im | ConversationKind::Mpim));
+    let (dms, rooms): (Vec<_>, Vec<_>) = conversations
+        .into_iter()
         .partition(|c| matches!(c.kind(), ConversationKind::Im | ConversationKind::Mpim));
     // Sidebar membership: `client.counts` lists exactly the sidebar's conversations hosted in
     // this workspace; until counts arrive, every stored channel is listed. Membership
@@ -186,10 +188,10 @@ pub fn live(
             || counts.contains_key(&c.id)
             || (c.is_member && (!c.is_ext_shared || hosted_elsewhere(c)))
     });
-    let dms: Vec<Conversation> = dms
-        .into_iter()
-        .filter(|c| c.kind() == ConversationKind::Mpim || c.is_open || counts.contains_key(&c.id))
-        .collect();
+    let (dms, closed_dms): (Vec<_>, Vec<_>) = dms.into_iter().partition(|c| {
+        c.kind() == ConversationKind::Mpim || c.is_open || counts.contains_key(&c.id)
+    });
+    hidden_dms.extend(closed_dms);
     // Each DM's latest top-level message in one query: the DM list's previews, stamps and
     // order without loading any history.
     let latest = store
@@ -298,6 +300,7 @@ pub fn live(
             app_commands: Vec::new(),
             channels,
             dms,
+            hidden_dms,
             messages: HashMap::new(),
             latest,
             threads: HashMap::new(),
@@ -692,5 +695,328 @@ mod tests {
             status_presets_from_prefs(&Map::new(), &json!({"custom_status_presets": "bad"}))
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn clearing_file_transcript_clears_landed_and_snapshot_cues() {
+        use slackless_core::types::TranscriptCue;
+
+        let cue = TranscriptCue {
+            start_secs: 0.0,
+            end_secs: 2.5,
+            text: "Hello world".into(),
+        };
+
+        // 1. Landed transcript with timed cues cleared to empty text drops its cues too.
+        let base = load();
+        let fid = FileId::from("F_CUES_LANDED");
+        let with_cues =
+            base.with_file_transcript_cues(fid.clone(), "Hello world".into(), vec![cue.clone()]);
+        assert_eq!(with_cues.file_transcript(&fid), Some("Hello world"));
+        assert_eq!(
+            with_cues.file_transcript_cues(&fid).map(<[_]>::len),
+            Some(1)
+        );
+
+        let cleared = with_cues.with_file_transcript_cues(fid.clone(), String::new(), vec![]);
+        assert_eq!(cleared.file_transcript(&fid), None);
+        assert_eq!(cleared.file_transcript_cues(&fid), None);
+
+        // Re-inserting text-only after clearing does not resurrect stale cues.
+        let retranscribed = cleared.with_file_transcript_cues(
+            fid.clone(),
+            "Fresh text without cues".into(),
+            vec![],
+        );
+        assert_eq!(
+            retranscribed.file_transcript(&fid),
+            Some("Fresh text without cues")
+        );
+        assert_eq!(retranscribed.file_transcript_cues(&fid), None);
+
+        // 2. Snapshot-backed cues in `WorkspaceData::file_transcript_cues` are also hidden when
+        //    the transcript is cleared (including whitespace-only text).
+        let mut with_snapshot = load();
+        let fid_snap = FileId::from("F_CUES_SNAPSHOT");
+        with_snapshot
+            .file_transcripts
+            .insert(fid_snap.clone(), "Snapshot text".into());
+        with_snapshot
+            .file_transcript_cues
+            .insert(fid_snap.clone(), vec![cue]);
+        assert_eq!(
+            with_snapshot.file_transcript(&fid_snap),
+            Some("Snapshot text")
+        );
+        assert_eq!(
+            with_snapshot
+                .file_transcript_cues(&fid_snap)
+                .map(<[_]>::len),
+            Some(1)
+        );
+
+        // Text-only update on an uncleared snapshot-backed transcript preserves snapshot cues.
+        let edited_snap = with_snapshot.with_file_transcript_cues(
+            fid_snap.clone(),
+            "Edited snapshot text".into(),
+            vec![],
+        );
+        assert_eq!(
+            edited_snap.file_transcript(&fid_snap),
+            Some("Edited snapshot text")
+        );
+        assert_eq!(
+            edited_snap.file_transcript_cues(&fid_snap).map(<[_]>::len),
+            Some(1)
+        );
+
+        let cleared_snap =
+            with_snapshot.with_file_transcript_cues(fid_snap.clone(), "   ".into(), vec![]);
+        assert_eq!(cleared_snap.file_transcript(&fid_snap), None);
+        assert_eq!(cleared_snap.file_transcript_cues(&fid_snap), None);
+
+        // Re-transcribing a cleared snapshot-backed transcript with text-only does NOT
+        // resurrect the deleted snapshot cues.
+        let retranscribed_snap = cleared_snap.with_file_transcript_cues(
+            fid_snap.clone(),
+            "Fresh snapshot text without cues".into(),
+            vec![],
+        );
+        assert_eq!(
+            retranscribed_snap.file_transcript(&fid_snap),
+            Some("Fresh snapshot text without cues")
+        );
+        assert_eq!(retranscribed_snap.file_transcript_cues(&fid_snap), None);
+    }
+
+    #[test]
+    fn live_keeps_closed_and_archived_dms_resolvable_outside_sidebar() {
+        use slackless_core::types::{Profile, TeamId};
+
+        let team = TeamId::from("T0LIVE");
+        let session = Session::new(
+            "https://live.slack.com/",
+            team.clone(),
+            "xoxc-test",
+            "xoxd-test",
+            "U0SELF",
+        );
+        let mut store = Store::open_in_memory().expect("in-memory store");
+        let make_user = |id: &str, name: &str, display: &str| User {
+            id: UserId::from(id),
+            name: name.into(),
+            profile: Profile {
+                display_name: Some(display.into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for u in [
+            make_user("U0SELF", "self", "Sam"),
+            make_user("U0ALICE", "alice", "Alice"),
+            make_user("U0BOB", "bob", "Bob"),
+            make_user("U0CARA", "cara", "Cara"),
+        ] {
+            store.upsert_user(&team, &u).expect("upsert user");
+        }
+        let convs = [
+            Conversation {
+                id: ChannelId::from("D0OPEN"),
+                is_im: true,
+                is_open: true,
+                user: Some(UserId::from("U0ALICE")),
+                ..Default::default()
+            },
+            Conversation {
+                id: ChannelId::from("D0CLOSED"),
+                is_im: true,
+                is_open: false,
+                user: Some(UserId::from("U0BOB")),
+                ..Default::default()
+            },
+            Conversation {
+                id: ChannelId::from("D0ARCH_IM"),
+                is_im: true,
+                is_archived: true,
+                is_open: false,
+                user: Some(UserId::from("U0CARA")),
+                ..Default::default()
+            },
+            Conversation {
+                id: ChannelId::from("G0ARCH_MPIM"),
+                is_mpim: true,
+                is_archived: true,
+                members: vec![
+                    UserId::from("U0SELF"),
+                    UserId::from("U0ALICE"),
+                    UserId::from("U0BOB"),
+                ],
+                ..Default::default()
+            },
+            Conversation {
+                id: ChannelId::from("C0ARCH_CH"),
+                name: Some("old-project".into()),
+                is_archived: true,
+                ..Default::default()
+            },
+        ];
+        for conv in &convs {
+            store
+                .upsert_conversation(&team, conv)
+                .expect("upsert conversation");
+        }
+
+        let fixtures = live(&session, &store, &HashMap::new());
+
+        // Sidebar DMs contain only the open IM; archived channels contain only the channel.
+        let dm_ids: Vec<&str> = fixtures.dms.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(dm_ids, vec!["D0OPEN"]);
+        let archived_ids: Vec<&str> = fixtures.archived.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(archived_ids, vec!["C0ARCH_CH"]);
+
+        // Closed and archived DMs still resolve via `conversation()` and format real labels.
+        let closed = fixtures
+            .conversation(&ChannelId::from("D0CLOSED"))
+            .expect("closed IM must be resolvable");
+        assert_eq!(fixtures.conversation_label(closed), "Bob");
+
+        let arch_im = fixtures
+            .conversation(&ChannelId::from("D0ARCH_IM"))
+            .expect("archived IM must be resolvable");
+        assert_eq!(fixtures.conversation_label(arch_im), "Cara");
+
+        let arch_mpim = fixtures
+            .conversation(&ChannelId::from("G0ARCH_MPIM"))
+            .expect("archived MPIM must be resolvable");
+        assert_eq!(fixtures.conversation_label(arch_mpim), "Alice, Bob");
+    }
+
+    #[test]
+    fn is_sidebar_conversation_excludes_hidden_dms_and_archived_channels() {
+        use slackless_core::types::{Profile, TeamId};
+
+        let team = TeamId::from("T0SIDEBAR");
+        let session = Session::new(
+            "https://sidebar.slack.com/",
+            team.clone(),
+            "xoxc-test",
+            "xoxd-test",
+            "U0SELF",
+        );
+        let mut store = Store::open_in_memory().expect("in-memory store");
+        store
+            .upsert_user(
+                &team,
+                &User {
+                    id: UserId::from("U0ALICE"),
+                    name: "alice".into(),
+                    profile: Profile {
+                        display_name: Some("Alice".into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .expect("upsert user");
+        let convs = [
+            Conversation {
+                id: ChannelId::from("C0JOINED"),
+                name: Some("general".into()),
+                is_channel: true,
+                is_member: true,
+                ..Default::default()
+            },
+            Conversation {
+                id: ChannelId::from("C0UNJOINED"),
+                name: Some("random".into()),
+                is_channel: true,
+                is_member: false,
+                ..Default::default()
+            },
+            Conversation {
+                id: ChannelId::from("C0ARCHIVED"),
+                name: Some("old-room".into()),
+                is_channel: true,
+                is_archived: true,
+                ..Default::default()
+            },
+            Conversation {
+                id: ChannelId::from("D0OPEN"),
+                is_im: true,
+                is_open: true,
+                user: Some(UserId::from("U0ALICE")),
+                ..Default::default()
+            },
+            Conversation {
+                id: ChannelId::from("D0CLOSED"),
+                is_im: true,
+                is_open: false,
+                user: Some(UserId::from("U0ALICE")),
+                ..Default::default()
+            },
+            Conversation {
+                id: ChannelId::from("D0ARCH_IM"),
+                is_im: true,
+                is_archived: true,
+                is_open: false,
+                user: Some(UserId::from("U0ALICE")),
+                ..Default::default()
+            },
+        ];
+        for conv in &convs {
+            store
+                .upsert_conversation(&team, conv)
+                .expect("upsert conversation");
+        }
+
+        // Supply a count for C0JOINED so unjoined channels partition into `directory`.
+        let mut counts = HashMap::new();
+        counts.insert(ChannelId::from("C0JOINED"), ConversationCounts::default());
+        let fixtures = live(&session, &store, &counts);
+
+        // Joined channels and open DMs are sidebar conversations.
+        assert!(fixtures.is_sidebar_conversation(&ChannelId::from("C0JOINED")));
+        assert!(fixtures.is_sidebar_conversation(&ChannelId::from("D0OPEN")));
+
+        // Closed/archived DMs (`hidden_dms`), unjoined `directory`, `archived` channels, and
+        // unknown IDs are NOT sidebar conversations (even though known ones resolve via `conversation`).
+        for non_sidebar in ["D0CLOSED", "D0ARCH_IM", "C0UNJOINED", "C0ARCHIVED"] {
+            let id = ChannelId::from(non_sidebar);
+            assert!(
+                fixtures.conversation(&id).is_some(),
+                "{non_sidebar} should remain resolvable via conversation()"
+            );
+            assert!(
+                !fixtures.is_sidebar_conversation(&id),
+                "{non_sidebar} must not be reported as a sidebar conversation"
+            );
+        }
+        assert!(!fixtures.is_sidebar_conversation(&ChannelId::from("C0UNKNOWN")));
+    }
+
+    #[test]
+    fn sample_workspace_switches_own_team_to_selected_workspace() {
+        use slackless_core::types::TeamId;
+
+        let ws0 = workspace(0);
+        assert_eq!(
+            ws0.own_team().expect("ws0 own team").id,
+            TeamId::from("T0ACME")
+        );
+
+        let ws1 = workspace(1);
+        let own1 = ws1.own_team().expect("ws1 own team");
+        assert_eq!(own1.id, TeamId::from("T0SIDE"));
+        assert_eq!(own1.name, "Side Project");
+        assert_eq!(own1.domain, "side");
+
+        // Rail still lists both workspaces in display order and resolves T0ACME by ID.
+        let rail_ids: Vec<&str> = ws1
+            .rail_workspaces()
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        assert_eq!(rail_ids, vec!["T0ACME", "T0SIDE"]);
+        assert!(ws1.workspace_by_id(&TeamId::from("T0ACME")).is_some());
     }
 }

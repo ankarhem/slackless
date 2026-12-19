@@ -94,15 +94,18 @@ fn chrome_state(cx: &App) -> ThemeChrome {
 }
 
 /// Whether the sidebar and window chrome currently have a dark surface (either Dark mode,
-/// any dark tinted named/custom theme, or Darker sidebars in Light mode).
+/// any dark tinted named/custom theme, or Darker sidebars producing a dark surface in Light mode).
 pub fn sidebar_is_dark(cx: &App) -> bool {
     let chrome = chrome_state(cx);
-    if cx.theme().mode.is_dark() || chrome.darker_sidebars {
+    if cx.theme().mode.is_dark() {
         return true;
     }
     match chrome.palette.colors() {
-        Some((sidebar_hex, _)) => !is_light_hex(sidebar_hex),
-        None => false,
+        Some((sidebar_hex, _)) => !is_light_hsla(light_mode_tinted_sidebar(
+            sidebar_hex,
+            chrome.darker_sidebars,
+        )),
+        None => chrome.darker_sidebars,
     }
 }
 
@@ -423,11 +426,31 @@ pub fn swatch_color(hex: u32) -> Hsla {
     color(hex)
 }
 
+fn is_light_rgb(r: f32, g: f32, b: f32) -> bool {
+    (0.2126 * r + 0.7152 * g + 0.0722 * b) > 0.58
+}
+
 fn is_light_hex(hex: u32) -> bool {
     let r = ((hex >> 16) & 0xFF) as f32 / 255.0;
     let g = ((hex >> 8) & 0xFF) as f32 / 255.0;
     let b = (hex & 0xFF) as f32 / 255.0;
-    (0.2126 * r + 0.7152 * g + 0.0722 * b) > 0.58
+    is_light_rgb(r, g, b)
+}
+
+fn is_light_hsla(hsla: Hsla) -> bool {
+    let rgb = hsla.to_rgb();
+    is_light_rgb(rgb.r, rgb.g, rgb.b)
+}
+
+/// Effective Light-mode sidebar surface for a tinted/custom `sidebar_hex`, after applying the
+/// 32% dark blend when `darker_sidebars` is enabled.
+fn light_mode_tinted_sidebar(sidebar_hex: u32, darker_sidebars: bool) -> Hsla {
+    let base = color(sidebar_hex);
+    if darker_sidebars {
+        base.blend(color(0x0B_0D_10).opacity(0.32))
+    } else {
+        base
+    }
 }
 
 /// Pick a legible foreground (`#1D1C1D` vs `#FFFFFF`) for a hex accent fill using relative
@@ -475,14 +498,11 @@ fn tint(palette: Palette, dark: bool, darker_sidebars: bool, theme: &mut Theme) 
         theme.sidebar_border = theme.sidebar.blend(color(0xFF_FF_FF).opacity(0.12));
     } else {
         // Light mode shows the full signature Slack sidebar color with a slightly deeper chrome
-        // band behind the title bar and workspace rail. Compute legible foreground contrast so
-        // light custom hex sidebars (e.g. `#F5F5F5`) never render white-on-white.
-        let light_sidebar = !darker_sidebars && is_light_hex(sidebar_hex);
-        theme.sidebar = if darker_sidebars {
-            base.blend(color(0x0B_0D_10).opacity(0.32))
-        } else {
-            base
-        };
+        // band behind the title bar and workspace rail. Compute legible foreground contrast from
+        // the effective post-blend sidebar luminance so light custom hex sidebars (e.g. `#F5F5F5`)
+        // keep dark text even with `darker_sidebars` enabled.
+        theme.sidebar = light_mode_tinted_sidebar(sidebar_hex, darker_sidebars);
+        let light_sidebar = is_light_hsla(theme.sidebar);
         theme.title_bar = theme
             .sidebar
             .blend(color(0x00_00_00).opacity(if light_sidebar { 0.08 } else { 0.22 }));
@@ -1216,6 +1236,70 @@ mod tests {
             assert!(
                 cx.theme().sidebar_foreground.l < 0.3,
                 "light CustomHex sidebar must use dark foreground text, got l={}",
+                cx.theme().sidebar_foreground.l
+            );
+        });
+    }
+
+    #[gpui_kit::gpui::test]
+    fn light_custom_hex_with_darker_sidebars_uses_post_blend_luminance_for_contrast(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            init(cx);
+
+            // Light #F5F5F5 blended 32% with #0B0D10 (~#AAABAC, luminance ~0.67) is still light:
+            // keep dark high-contrast sidebar_foreground and report !sidebar_is_dark.
+            let light_custom = Palette::CustomHex {
+                sidebar: 0xF5_F5_F5,
+                accent: 0x11_64_A3,
+            };
+            activate_with(SlackTheme::Light, light_custom, true, false, false, cx);
+            assert!(
+                !sidebar_is_dark(cx),
+                "post-blend light #F5F5F5 + darker_sidebars must keep !sidebar_is_dark"
+            );
+            assert!(
+                cx.theme().sidebar_foreground.l < 0.3,
+                "post-blend light #F5F5F5 + darker_sidebars must keep dark foreground, got l={}",
+                cx.theme().sidebar_foreground.l
+            );
+            assert!(
+                cx.theme().sidebar.l < color(0xF5_F5_F5).l,
+                "darker_sidebars must still darken the sidebar surface"
+            );
+
+            // A mid-light color (#A8A8A8) drops below the 0.58 luminance threshold after the 32%
+            // dark blend (~0.46), so it flips cleanly to light text and sidebar_is_dark=true.
+            let mid_custom = Palette::CustomHex {
+                sidebar: 0xA8_A8_A8,
+                accent: 0x11_64_A3,
+            };
+            activate_with(SlackTheme::Light, mid_custom, false, false, false, cx);
+            assert!(!sidebar_is_dark(cx));
+            assert!(cx.theme().sidebar_foreground.l < 0.3);
+            activate_with(SlackTheme::Light, mid_custom, true, false, false, cx);
+            assert!(
+                sidebar_is_dark(cx),
+                "post-blend darkened #A8A8A8 must flip to sidebar_is_dark=true"
+            );
+            assert!(
+                cx.theme().sidebar_foreground.l > 0.8,
+                "post-blend darkened #A8A8A8 must flip to light foreground, got l={}",
+                cx.theme().sidebar_foreground.l
+            );
+
+            // Dark custom hex stays sidebar_is_dark=true with light foreground text.
+            let dark_custom = Palette::CustomHex {
+                sidebar: 0x1F_2A_4D,
+                accent: 0x4E_5F_E6,
+            };
+            activate_with(SlackTheme::Light, dark_custom, true, false, false, cx);
+            assert!(sidebar_is_dark(cx));
+            assert!(
+                cx.theme().sidebar_foreground.l > 0.8,
+                "dark CustomHex must use light foreground text, got l={}",
                 cx.theme().sidebar_foreground.l
             );
         });

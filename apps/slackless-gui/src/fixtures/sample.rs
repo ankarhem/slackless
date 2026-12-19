@@ -800,6 +800,7 @@ pub fn load() -> Fixtures {
             app_commands: Vec::new(),
             channels,
             dms,
+            hidden_dms: Vec::new(),
             messages,
             latest,
             threads,
@@ -844,6 +845,24 @@ pub fn workspace(index: usize) -> Fixtures {
     let mut fixtures = load();
     if index == 0 {
         return fixtures;
+    }
+    if let Some(own) = fixtures
+        .rail_workspaces()
+        .get(index)
+        .or_else(|| fixtures.rail_workspaces().get(1))
+        .cloned()
+    {
+        let own_id = own.id.clone();
+        let mut teams = vec![own];
+        teams.extend(
+            fixtures
+                .teams
+                .iter()
+                .skip(1)
+                .filter(|t| t.id != own_id)
+                .cloned(),
+        );
+        fixtures.teams = teams;
     }
     let mut channels = vec![
         channel("C1GENERAL", "general", "Side Project HQ", false, 4),

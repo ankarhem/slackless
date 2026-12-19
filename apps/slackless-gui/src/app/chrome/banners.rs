@@ -9,7 +9,25 @@ struct UpdateCheckGen(u64);
 
 impl gpui::Global for UpdateCheckGen {}
 
+fn update_error_banner_text(is_install_error: bool, msg: &str) -> String {
+    if is_install_error {
+        format!("Update failed: {msg}")
+    } else {
+        format!("Update check failed: {msg}")
+    }
+}
+
 impl App {
+    fn set_update_install_error(&self, install_failed: bool, cx: &mut Context<Self>) {
+        crate::preferences::set_update_install_error(install_failed, cx);
+    }
+
+    fn is_update_install_error(&self, cx: &Context<Self>) -> bool {
+        matches!(self.update_state, crate::updater::UpdateState::Error(_))
+            && self.available_update.is_some()
+            && crate::preferences::update_install_error(cx)
+    }
+
     pub(in crate::app) fn sync_update_ui(&mut self, cx: &mut Context<Self>) {
         let state = self.update_state.clone();
         let available = self.available_update.clone();
@@ -43,13 +61,15 @@ impl App {
         match result {
             Ok(Some(release)) => {
                 self.available_update = Some(release.clone());
-                if !manual && self.update_dismissed.as_deref() == Some(&release.version) {
+                if !manual && self.update_dismissed.as_deref() == Some(release.version.as_str()) {
                     self.sync_update_ui(cx);
                     return true;
                 }
+                self.set_update_install_error(false, cx);
                 self.update_state = UpdateState::Available(release);
             }
             Ok(None) => {
+                self.set_update_install_error(false, cx);
                 self.available_update = None;
                 self.update_state = if manual {
                     UpdateState::UpToDate
@@ -74,8 +94,10 @@ impl App {
             Err(err) => {
                 tracing::debug!(error = %err, "auto-update check failed");
                 if manual {
+                    self.set_update_install_error(false, cx);
                     self.update_state = UpdateState::Error(err);
                 } else if !matches!(self.update_state, UpdateState::Available(_)) {
+                    self.set_update_install_error(false, cx);
                     self.update_state = UpdateState::Idle;
                 }
             }
@@ -97,9 +119,14 @@ impl App {
         }
         let generation = self.next_update_check_gen(cx);
         if manual {
+            self.set_update_install_error(false, cx);
             self.update_dismissed = None;
             self.update_state = UpdateState::Checking;
             self.sync_update_ui(cx);
+        }
+        #[cfg(test)]
+        if cx.try_global::<tests::SkipUpdaterIoHook>().is_some() {
+            return;
         }
         let channel = self.preferences.read(cx).settings().update_channel();
         cx.spawn(async move |this, cx| {
@@ -112,6 +139,29 @@ impl App {
             });
         })
         .detach();
+    }
+
+    /// Apply the outcome of an asynchronous update installation (`install_available_update`).
+    /// On success, quits so the relaunch helper can open the newly swapped bundle; on failure,
+    /// surfaces an install error whose Retry button retries installation rather than re-checking.
+    pub(in crate::app) fn apply_update_install_outcome(
+        &mut self,
+        result: Result<(), String>,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::updater::UpdateState;
+        match result {
+            Ok(()) => {
+                self.set_update_install_error(false, cx);
+                cx.quit();
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to install update");
+                self.set_update_install_error(true, cx);
+                self.update_state = UpdateState::Error(err);
+                self.sync_update_ui(cx);
+            }
+        }
     }
 
     /// Download, verify SHA-256 and the code signature, swap the `.app` in-process (rolling back on
@@ -129,22 +179,21 @@ impl App {
         };
         let _ = self.next_update_check_gen(cx);
         let version = release.version.clone();
+        self.available_update = Some(release.clone());
+        self.set_update_install_error(false, cx);
         self.update_state = UpdateState::Downloading(version);
         self.sync_update_ui(cx);
+        #[cfg(test)]
+        if cx.try_global::<tests::SkipUpdaterIoHook>().is_some() {
+            return;
+        }
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move { crate::updater::install_update(&release) })
                 .await;
-            let _ = this.update(cx, |app, cx| match res {
-                Ok(()) => {
-                    cx.quit();
-                }
-                Err(err) => {
-                    tracing::warn!(error = %err, "failed to install update");
-                    app.update_state = UpdateState::Error(err);
-                    app.sync_update_ui(cx);
-                }
+            let _ = this.update(cx, |app, cx| {
+                app.apply_update_install_outcome(res, cx);
             });
         })
         .detach();
@@ -314,51 +363,63 @@ impl App {
                         ),
                 )
             }
-            UpdateState::Error(msg) => Some(
-                h_flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .px_4()
-                    .py_1p5()
-                    .bg(danger.opacity(0.14))
-                    .border_b_1()
-                    .border_color(danger.opacity(0.32))
-                    .child(
-                        Icon::new(IconName::TriangleAlert)
-                            .size(px(13.))
-                            .text_color(danger),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(fg)
-                            .child(format!("Update check failed: {msg}")),
-                    )
-                    .child(
-                        Button::new("update-banner-retry")
-                            .debug_selector(|| "update-banner-retry".to_owned())
-                            .outline()
-                            .with_size(Size::XSmall)
-                            .label("Retry")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.check_for_updates(true, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("update-banner-close-err")
-                            .debug_selector(|| "update-banner-close-err".to_owned())
-                            .ghost()
-                            .with_size(Size::XSmall)
-                            .icon(IconName::Close)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.update_state = UpdateState::Idle;
-                                this.sync_update_ui(cx);
-                            })),
-                    )
-                    .child(div().text_xs().text_color(muted)),
-            ),
+            UpdateState::Error(msg) => {
+                let is_install_error = self.is_update_install_error(cx);
+                let label = update_error_banner_text(is_install_error, msg);
+                Some(
+                    h_flex()
+                        .debug_selector(move || {
+                            if is_install_error {
+                                "update-banner-install-error"
+                            } else {
+                                "update-banner-check-error"
+                            }
+                            .to_owned()
+                        })
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .px_4()
+                        .py_1p5()
+                        .bg(danger.opacity(0.14))
+                        .border_b_1()
+                        .border_color(danger.opacity(0.32))
+                        .child(
+                            Icon::new(IconName::TriangleAlert)
+                                .size(px(13.))
+                                .text_color(danger),
+                        )
+                        .child(div().text_xs().text_color(fg).child(label))
+                        .child(
+                            Button::new("update-banner-retry")
+                                .debug_selector(|| "update-banner-retry".to_owned())
+                                .outline()
+                                .with_size(Size::XSmall)
+                                .label("Retry")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if is_install_error {
+                                        this.install_available_update(cx);
+                                    } else {
+                                        this.check_for_updates(true, cx);
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new("update-banner-close-err")
+                                .debug_selector(|| "update-banner-close-err".to_owned())
+                                .ghost()
+                                .with_size(Size::XSmall)
+                                .icon(IconName::Close)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_update_install_error(false, cx);
+                                    this.update_state = UpdateState::Idle;
+                                    this.sync_update_ui(cx);
+                                })),
+                        )
+                        .child(div().text_xs().text_color(muted)),
+                )
+            }
         }
     }
 
@@ -423,6 +484,7 @@ impl App {
         let theme = cx.theme();
         Some(
             h_flex()
+                .debug_selector(|| "connection-banner".to_owned())
                 .flex_none()
                 .items_center()
                 .justify_center()
@@ -448,6 +510,7 @@ impl App {
                 .when(show_retry, |row| {
                     row.child(
                         Button::new("connection-banner-retry")
+                            .debug_selector(|| "connection-banner-retry".to_owned())
                             .outline()
                             .with_size(Size::XSmall)
                             .label("Reconnect now")
@@ -545,6 +608,7 @@ impl App {
                 .collect();
         Some(
             v_flex()
+                .debug_selector(|| "failed-mutations-banner".to_owned())
                 .flex_none()
                 .gap_1()
                 .px_4()
@@ -554,5 +618,184 @@ impl App {
                 .border_color(danger.opacity(0.35))
                 .children(rows),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use gpui_kit::base::Root;
+    use gpui_kit::gpui::Modifiers;
+
+    use crate::updater::{ReleaseInfo, UpdateState};
+
+    use super::*;
+
+    /// Prevents real network / bundle installer background tasks during banner Retry tests.
+    pub(super) struct SkipUpdaterIoHook;
+    impl gpui::Global for SkipUpdaterIoHook {}
+
+    #[test]
+    fn update_error_banner_text_distinguishes_install_and_check_errors() {
+        assert_eq!(
+            update_error_banner_text(true, "checksum mismatch"),
+            "Update failed: checksum mismatch"
+        );
+        assert_eq!(
+            update_error_banner_text(false, "network unreachable"),
+            "Update check failed: network unreachable"
+        );
+    }
+
+    #[::gpui::test]
+    fn update_install_error_banner_labels_install_failure_and_retries_install(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            cx.set_global(SkipUpdaterIoHook);
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+        let slot: Rc<RefCell<Option<Entity<App>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new(
+                Arc::new(crate::fixtures::load()),
+                CoreBridge::offline(),
+                window,
+                cx,
+            );
+            *slot_in.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = slot.borrow_mut().take().expect("App");
+        vcx.run_until_parked();
+
+        let rel = ReleaseInfo {
+            version: "2026.12.20-01".into(),
+            html_url: "https://example.invalid/releases/2026.12.20-01".into(),
+            asset_name: "Slackless.app.tar.gz".into(),
+            download_url: "https://example.invalid/Slackless.app.tar.gz".into(),
+            sha256_url: None,
+            notes: vec!["Fix bugs".into()],
+            is_prerelease: false,
+        };
+
+        // 1. Install failure marks the error as an install error and Retry invokes install_available_update.
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.available_update = Some(rel.clone());
+                a.apply_update_install_outcome(Err("checksum mismatch".to_owned()), cx);
+                assert!(a.is_update_install_error(cx));
+            });
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("update-banner-install-error").is_some(),
+            "install failure must render the install-error banner variant"
+        );
+        assert!(
+            vcx.debug_bounds("update-banner-check-error").is_none(),
+            "install failure must NOT render the check-error banner variant"
+        );
+        let retry_pt = vcx
+            .debug_bounds("update-banner-retry")
+            .expect("install error retry button")
+            .center();
+        vcx.simulate_click(retry_pt, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert_eq!(
+                app.read(cx).update_state,
+                UpdateState::Downloading("2026.12.20-01".to_owned()),
+                "clicking Retry on an install error must retry installing the update, not re-check"
+            );
+        });
+
+        // 2. Manual check failure (even when an older available_update is cached) renders the
+        //    check-error banner and Retry invokes check_for_updates(true, cx).
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                let check_gen = a.next_update_check_gen(cx);
+                a.update_state = UpdateState::Checking;
+                a.available_update = Some(rel.clone());
+                assert!(a.apply_update_check_outcome(
+                    check_gen,
+                    true,
+                    Err("network unreachable".to_owned()),
+                    cx,
+                ));
+                assert!(!a.is_update_install_error(cx));
+            });
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("update-banner-check-error").is_some(),
+            "check failure must render the check-error banner variant"
+        );
+        assert!(
+            vcx.debug_bounds("update-banner-install-error").is_none(),
+            "check failure must NOT render the install-error banner variant"
+        );
+        let retry_pt = vcx
+            .debug_bounds("update-banner-retry")
+            .expect("check error retry button")
+            .center();
+        vcx.simulate_click(retry_pt, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert_eq!(
+                app.read(cx).update_state,
+                UpdateState::Checking,
+                "clicking Retry on a check error must retry checking for updates"
+            );
+        });
+
+        // 3. A silent background check for a dismissed release must NOT corrupt an active
+        //    install-error banner back into "Update check failed".
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.update_dismissed = Some(rel.version.clone());
+                a.available_update = Some(rel.clone());
+                a.apply_update_install_outcome(Err("disk full".to_owned()), cx);
+                assert!(a.is_update_install_error(cx));
+                let bg_gen = a.next_update_check_gen(cx);
+                assert!(a.apply_update_check_outcome(
+                    bg_gen,
+                    false,
+                    Ok(Some(rel.clone())),
+                    cx,
+                ));
+                assert!(
+                    a.is_update_install_error(cx),
+                    "background check for a dismissed release must preserve the active install-error flag"
+                );
+                assert_eq!(a.update_state, UpdateState::Error("disk full".to_owned()));
+            });
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("update-banner-install-error").is_some(),
+            "dismissed-release background check must keep the install-error banner variant"
+        );
+        assert!(
+            vcx.debug_bounds("update-banner-check-error").is_none(),
+            "dismissed-release background check must NOT flip the banner to check-error"
+        );
+
+        // 4. Closing an install error clears both update_state and the install-error flag.
+        let close_pt = vcx
+            .debug_bounds("update-banner-close-err")
+            .expect("install error close button")
+            .center();
+        vcx.simulate_click(close_pt, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let a = app.read(cx);
+            assert_eq!(a.update_state, UpdateState::Idle);
+            assert!(!crate::preferences::update_install_error(cx));
+        });
     }
 }

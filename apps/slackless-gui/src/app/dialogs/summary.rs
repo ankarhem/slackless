@@ -1,6 +1,8 @@
 //! Local / BYO-key AI Summary dialog (`SummaryDialogView`) and `App` entry points for
 //! summarizing threads, channels, Catch-Up briefings, and video/audio transcripts.
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpui_kit::gpui::WeakEntity;
@@ -719,13 +721,122 @@ fn fixture_message_to_summary(
     })
 }
 
+fn hash_catchup_window<H: Hasher>(window: slackless_core::CatchUpWindow, state: &mut H) {
+    match window {
+        slackless_core::CatchUpWindow::SinceLastVisit => 0u8.hash(state),
+        slackless_core::CatchUpWindow::Last24h => 1u8.hash(state),
+        slackless_core::CatchUpWindow::Last7d => 2u8.hash(state),
+        slackless_core::CatchUpWindow::Custom { since_secs } => {
+            3u8.hash(state);
+            since_secs.hash(state);
+        }
+    }
+}
+
+fn catchup_briefing_fingerprint(
+    briefing: &slackless_core::CatchUpBriefing,
+    all_workspaces: bool,
+) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    hash_catchup_window(briefing.window, &mut hasher);
+    all_workspaces.hash(&mut hasher);
+    briefing.cutoff_secs.hash(&mut hasher);
+
+    briefing.workspaces.len().hash(&mut hasher);
+    for ws in &briefing.workspaces {
+        ws.team_id.as_str().hash(&mut hasher);
+        ws.name.hash(&mut hasher);
+        ws.cutoff_secs.hash(&mut hasher);
+    }
+
+    briefing.mentions.len().hash(&mut hasher);
+    for m in &briefing.mentions {
+        m.workspace.as_str().hash(&mut hasher);
+        m.channel.as_str().hash(&mut hasher);
+        m.ts.as_str().hash(&mut hasher);
+        m.thread_ts.as_ref().map(|t| t.as_str()).hash(&mut hasher);
+        m.author_name.hash(&mut hasher);
+        m.excerpt.hash(&mut hasher);
+        m.created_at.hash(&mut hasher);
+        m.kind.label().hash(&mut hasher);
+    }
+
+    briefing.unread_channels.len().hash(&mut hasher);
+    for u in &briefing.unread_channels {
+        u.workspace.as_str().hash(&mut hasher);
+        u.channel.as_str().hash(&mut hasher);
+        u.is_dm.hash(&mut hasher);
+        u.message_count.hash(&mut hasher);
+        u.mention_count.hash(&mut hasher);
+        u.latest_ts.as_str().hash(&mut hasher);
+        u.latest_at.hash(&mut hasher);
+        u.excerpts.len().hash(&mut hasher);
+        for ex in &u.excerpts {
+            ex.ts.as_str().hash(&mut hasher);
+            ex.author_name.hash(&mut hasher);
+            ex.text.hash(&mut hasher);
+            ex.created_at.hash(&mut hasher);
+        }
+    }
+
+    briefing.active_threads.len().hash(&mut hasher);
+    for t in &briefing.active_threads {
+        t.workspace.as_str().hash(&mut hasher);
+        t.channel.as_str().hash(&mut hasher);
+        t.thread_ts.as_str().hash(&mut hasher);
+        t.root_author.hash(&mut hasher);
+        t.root_excerpt.hash(&mut hasher);
+        t.new_reply_count.hash(&mut hasher);
+        t.total_reply_count.hash(&mut hasher);
+        t.latest_reply_ts.as_str().hash(&mut hasher);
+        t.latest_reply_author.hash(&mut hasher);
+        t.latest_reply_excerpt.hash(&mut hasher);
+        t.latest_reply_at.hash(&mut hasher);
+    }
+
+    briefing.transcripts.len().hash(&mut hasher);
+    for tr in &briefing.transcripts {
+        tr.workspace.as_str().hash(&mut hasher);
+        tr.kind.label().hash(&mut hasher);
+        tr.channel.as_ref().map(|c| c.as_str()).hash(&mut hasher);
+        tr.message_ts.as_ref().map(|t| t.as_str()).hash(&mut hasher);
+        tr.file_id.as_ref().map(|f| f.as_str()).hash(&mut hasher);
+        tr.call_id.hash(&mut hasher);
+        tr.title.hash(&mut hasher);
+        tr.source.hash(&mut hasher);
+        tr.excerpt.hash(&mut hasher);
+        tr.updated_at.hash(&mut hasher);
+    }
+
+    hasher.finish()
+}
+
 /// Stable per-workspace cache key for the most recently generated AI summary of a target.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::app) enum SummaryCacheKey {
     Channel(ChannelId),
     Thread(ChannelId, Ts),
-    CatchUp,
+    CatchUp(slackless_core::CatchUpWindow, bool, u64),
     Transcript(String),
+}
+
+impl Hash for SummaryCacheKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match self {
+            Self::Channel(ch) => ch.hash(state),
+            Self::Thread(ch, ts) => {
+                ch.hash(state);
+                ts.hash(state);
+            }
+            Self::CatchUp(window, all_workspaces, briefing_fingerprint) => {
+                hash_catchup_window(*window, state);
+                all_workspaces.hash(state);
+                briefing_fingerprint.hash(state);
+            }
+            Self::Transcript(id) => id.hash(state),
+        }
+    }
 }
 
 /// Specification of what to summarize: either an already-materialized [`SummaryTarget`] or a
@@ -733,6 +844,10 @@ pub(in crate::app) enum SummaryCacheKey {
 #[derive(Clone)]
 pub(in crate::app) enum SummaryRequest {
     Direct(SummaryTarget),
+    CatchUp {
+        briefing: slackless_core::CatchUpBriefing,
+        all_workspaces: bool,
+    },
     LiveChannel {
         store: SharedStore,
         workspace: slackless_core::types::TeamId,
@@ -755,6 +870,14 @@ impl SummaryRequest {
             Self::LiveThread {
                 channel, thread_ts, ..
             } => SummaryCacheKey::Thread(channel.clone(), thread_ts.clone()),
+            Self::CatchUp {
+                briefing,
+                all_workspaces,
+            } => SummaryCacheKey::CatchUp(
+                briefing.window,
+                *all_workspaces,
+                catchup_briefing_fingerprint(briefing, *all_workspaces),
+            ),
             Self::Direct(SummaryTarget::Channel { channel_label, .. }) => {
                 SummaryCacheKey::Channel(ChannelId::from(channel_label.as_str()))
             }
@@ -766,7 +889,14 @@ impl SummaryRequest {
                 ChannelId::from(channel_label.as_str()),
                 Ts::from(thread_ts.as_deref().unwrap_or("")),
             ),
-            Self::Direct(SummaryTarget::CatchUp { .. }) => SummaryCacheKey::CatchUp,
+            Self::Direct(SummaryTarget::CatchUp { briefing }) => {
+                let all_workspaces = briefing.workspaces.len() > 1;
+                SummaryCacheKey::CatchUp(
+                    briefing.window,
+                    all_workspaces,
+                    catchup_briefing_fingerprint(briefing, all_workspaces),
+                )
+            }
             Self::Direct(SummaryTarget::Transcript { file_id, title, .. }) => {
                 SummaryCacheKey::Transcript(file_id.clone().unwrap_or_else(|| title.clone()))
             }
@@ -776,6 +906,7 @@ impl SummaryRequest {
     fn display_title(&self) -> String {
         match self {
             Self::Direct(target) => target.display_title(),
+            Self::CatchUp { briefing, .. } => format!("Catch-Up ({})", briefing.window.label()),
             Self::LiveChannel { channel_label, .. } => channel_label.clone(),
             Self::LiveThread { channel_label, .. } => format!("Thread in {channel_label}"),
         }
@@ -785,11 +916,8 @@ impl SummaryRequest {
         match self {
             Self::Direct(SummaryTarget::Thread { messages, .. })
             | Self::Direct(SummaryTarget::Channel { messages, .. }) => messages.len(),
-            Self::Direct(SummaryTarget::CatchUp { briefing }) => {
-                briefing.mentions.len()
-                    + briefing.unread_channels.len()
-                    + briefing.active_threads.len()
-                    + briefing.transcripts.len()
+            Self::Direct(SummaryTarget::CatchUp { briefing }) | Self::CatchUp { briefing, .. } => {
+                briefing.total_items()
             }
             Self::Direct(SummaryTarget::Transcript { cues, text, .. }) => {
                 if !cues.is_empty() {
@@ -807,6 +935,7 @@ impl SummaryRequest {
     fn resolve(self) -> Result<SummaryTarget, String> {
         match self {
             Self::Direct(target) => Ok(target),
+            Self::CatchUp { briefing, .. } => Ok(SummaryTarget::CatchUp { briefing }),
             Self::LiveChannel {
                 store,
                 workspace,
@@ -982,9 +1111,15 @@ impl App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let briefing = self.catchup.read(cx).current_briefing();
+        let (briefing, all_workspaces) = {
+            let view = self.catchup.read(cx);
+            (view.current_briefing(), view.all_workspaces())
+        };
         self.run_summary_request(
-            SummaryRequest::Direct(SummaryTarget::CatchUp { briefing }),
+            SummaryRequest::CatchUp {
+                briefing,
+                all_workspaces,
+            },
             window,
             cx,
         );
@@ -1348,18 +1483,21 @@ mod tests {
             thread_ts: Some("1700.1".into()),
             messages: Vec::new(),
         });
-        let catchup_req = SummaryRequest::Direct(SummaryTarget::CatchUp {
-            briefing: slackless_core::CatchUpBriefing {
-                generated_at_secs: 0,
-                window: slackless_core::CatchUpWindow::Last24h,
-                cutoff_secs: 0,
-                workspaces: Vec::new(),
-                mentions: Vec::new(),
-                unread_channels: Vec::new(),
-                active_threads: Vec::new(),
-                transcripts: Vec::new(),
-            },
-        });
+        let catchup_briefing = slackless_core::CatchUpBriefing {
+            generated_at_secs: 0,
+            window: slackless_core::CatchUpWindow::Last24h,
+            cutoff_secs: 0,
+            workspaces: Vec::new(),
+            mentions: Vec::new(),
+            unread_channels: Vec::new(),
+            active_threads: Vec::new(),
+            transcripts: Vec::new(),
+        };
+        let expected_fp = catchup_briefing_fingerprint(&catchup_briefing, false);
+        let catchup_req = SummaryRequest::CatchUp {
+            briefing: catchup_briefing,
+            all_workspaces: false,
+        };
         let tr_req = SummaryRequest::Direct(SummaryTarget::Transcript {
             title: "clip.mp4".into(),
             file_id: Some("F99".into()),
@@ -1374,11 +1512,194 @@ mod tests {
             th_req.cache_key(),
             SummaryCacheKey::Thread(ChannelId::from("#eng"), Ts::from("1700.1"))
         );
-        assert_eq!(catchup_req.cache_key(), SummaryCacheKey::CatchUp);
+        assert_eq!(
+            catchup_req.cache_key(),
+            SummaryCacheKey::CatchUp(slackless_core::CatchUpWindow::Last24h, false, expected_fp)
+        );
         assert_eq!(
             tr_req.cache_key(),
             SummaryCacheKey::Transcript("F99".into())
         );
+    }
+
+    #[test]
+    fn catchup_cache_key_distinguishes_window_scope_cutoff_and_items() {
+        use std::collections::HashMap;
+
+        use slackless_core::catchup::{
+            CatchUpBriefing, CatchUpExcerpt, CatchUpMention, CatchUpThread, CatchUpTranscript,
+            CatchUpUnreadChannel, CatchUpWindow, CatchUpWorkspaceSummary, MentionKind,
+            TranscriptKind,
+        };
+        use slackless_core::types::TeamId;
+
+        let base = CatchUpBriefing {
+            generated_at_secs: 1_750_000_000,
+            window: CatchUpWindow::Last24h,
+            cutoff_secs: 1_749_913_600,
+            workspaces: vec![CatchUpWorkspaceSummary {
+                team_id: TeamId::from("T1"),
+                name: Some("Acme".into()),
+                cutoff_secs: 1_749_913_600,
+            }],
+            mentions: vec![CatchUpMention {
+                workspace: TeamId::from("T1"),
+                workspace_name: Some("Acme".into()),
+                channel: ChannelId::from("C1"),
+                channel_label: "#general".into(),
+                ts: Ts::from("1749999000.000100"),
+                thread_ts: None,
+                author_id: None,
+                author_name: "Alice".into(),
+                excerpt: "Shipped v2".into(),
+                created_at: 1_749_999_000,
+                kind: MentionKind::DirectMention,
+            }],
+            unread_channels: vec![CatchUpUnreadChannel {
+                workspace: TeamId::from("T1"),
+                workspace_name: Some("Acme".into()),
+                channel: ChannelId::from("C1"),
+                channel_label: "#general".into(),
+                is_dm: false,
+                message_count: 2,
+                mention_count: 1,
+                latest_ts: Ts::from("1749999000.000100"),
+                latest_at: 1_749_999_000,
+                excerpts: vec![CatchUpExcerpt {
+                    ts: Ts::from("1749999000.000100"),
+                    author_name: "Alice".into(),
+                    text: "Shipped v2".into(),
+                    created_at: 1_749_999_000,
+                }],
+            }],
+            active_threads: Vec::new(),
+            transcripts: Vec::new(),
+        };
+
+        let key_base = SummaryRequest::CatchUp {
+            briefing: base.clone(),
+            all_workspaces: false,
+        }
+        .cache_key();
+        // Same content + same scope => identical cache key (cache hit on re-open).
+        let key_same = SummaryRequest::CatchUp {
+            briefing: base.clone(),
+            all_workspaces: false,
+        }
+        .cache_key();
+        assert_eq!(key_base, key_same);
+
+        // Switching window produces a distinct cache key.
+        let mut last_7d = base.clone();
+        last_7d.window = CatchUpWindow::Last7d;
+        let key_7d = SummaryRequest::CatchUp {
+            briefing: last_7d,
+            all_workspaces: false,
+        }
+        .cache_key();
+        assert_ne!(key_base, key_7d);
+
+        // Toggling scope produces a distinct cache key even before items differ.
+        let key_all_ws = SummaryRequest::CatchUp {
+            briefing: base.clone(),
+            all_workspaces: true,
+        }
+        .cache_key();
+        assert_ne!(key_base, key_all_ws);
+
+        // Marking caught up (advancing cutoff / clearing items) produces a distinct cache key.
+        let mut caught_up = base.clone();
+        caught_up.cutoff_secs = 1_750_000_000;
+        caught_up.mentions.clear();
+        caught_up.unread_channels.clear();
+        let key_caught_up = SummaryRequest::CatchUp {
+            briefing: caught_up,
+            all_workspaces: false,
+        }
+        .cache_key();
+        assert_ne!(key_base, key_caught_up);
+
+        // Refreshing with a new thread reply or transcript produces a distinct cache key.
+        let mut with_thread = base.clone();
+        with_thread.active_threads.push(CatchUpThread {
+            workspace: TeamId::from("T1"),
+            workspace_name: Some("Acme".into()),
+            channel: ChannelId::from("C1"),
+            channel_label: "#general".into(),
+            thread_ts: Ts::from("1749998000.000100"),
+            root_author: "Bob".into(),
+            root_excerpt: "Plan".into(),
+            new_reply_count: 1,
+            total_reply_count: 2,
+            latest_reply_ts: Ts::from("1749999500.000100"),
+            latest_reply_author: "Alice".into(),
+            latest_reply_excerpt: "Ready".into(),
+            latest_reply_at: 1_749_999_500,
+        });
+        let key_thread = SummaryRequest::CatchUp {
+            briefing: with_thread.clone(),
+            all_workspaces: false,
+        }
+        .cache_key();
+        assert_ne!(key_base, key_thread);
+
+        // Editing a thread's root excerpt or root author invalidates the Catch-Up cache key.
+        let mut edited_root = with_thread.clone();
+        edited_root.active_threads[0].root_excerpt = "Updated plan".into();
+        let key_edited_root = SummaryRequest::CatchUp {
+            briefing: edited_root,
+            all_workspaces: false,
+        }
+        .cache_key();
+        assert_ne!(key_thread, key_edited_root);
+
+        let mut edited_root_author = with_thread;
+        edited_root_author.active_threads[0].root_author = "Carol".into();
+        let key_edited_root_author = SummaryRequest::CatchUp {
+            briefing: edited_root_author,
+            all_workspaces: false,
+        }
+        .cache_key();
+        assert_ne!(key_thread, key_edited_root_author);
+
+        let mut with_transcript = base.clone();
+        with_transcript.transcripts.push(CatchUpTranscript {
+            workspace: TeamId::from("T1"),
+            workspace_name: Some("Acme".into()),
+            kind: TranscriptKind::Huddle,
+            channel: Some(ChannelId::from("C1")),
+            channel_label: Some("#general".into()),
+            message_ts: None,
+            file_id: None,
+            call_id: Some("R1".into()),
+            title: "Standup".into(),
+            source: "local".into(),
+            excerpt: "Agreed on launch".into(),
+            updated_at: 1_749_999_800,
+        });
+        let key_transcript = SummaryRequest::CatchUp {
+            briefing: with_transcript,
+            all_workspaces: false,
+        }
+        .cache_key();
+        assert_ne!(key_base, key_transcript);
+
+        // Map lookup (same semantics as DocCache) never returns a stale summary across variants.
+        let mut cache: HashMap<SummaryCacheKey, &'static str> = HashMap::new();
+        cache.insert(key_base.clone(), "base-summary");
+        assert_eq!(cache.get(&key_same), Some(&"base-summary"));
+        for stale_candidate in [
+            key_7d,
+            key_all_ws,
+            key_caught_up,
+            key_thread,
+            key_transcript,
+        ] {
+            assert!(
+                !cache.contains_key(&stale_candidate),
+                "stale summary returned for {stale_candidate:?}"
+            );
+        }
     }
 
     #[gpui_kit::gpui::test]

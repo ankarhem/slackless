@@ -51,6 +51,7 @@ pub struct ProfileExtras {
 pub(super) enum ConvBucket {
     Channel,
     Dm,
+    HiddenDm,
     Directory,
     Archived,
 }
@@ -77,8 +78,11 @@ pub struct WorkspaceData {
     /// Workspace slash commands from `client.appCommands` (merged into `/` autocomplete).
     pub app_commands: Vec<slackless_core::api::AppCommand>,
     pub channels: Vec<Conversation>,
-    /// IMs and MPIMs.
+    /// IMs and MPIMs shown in the sidebar.
     pub dms: Vec<Conversation>,
+    /// Closed or archived IMs and MPIMs: omitted from the sidebar `dms` list, yet indexed for
+    /// [`Fixtures::conversation`] lookups (Search, Catch-Up, Bookmarks, permalinks).
+    pub hidden_dms: Vec<Conversation>,
     /// Channel history, oldest first. Thread replies live in `threads`.
     pub messages: HashMap<ChannelId, Vec<Message>>,
     /// Each DM's latest top-level message: one store query in live mode ([`super::live`]), the last
@@ -149,7 +153,7 @@ pub struct WorkspaceData {
     /// Lazy O(1) lookup index into `users` by handle (`User::name`), populated only if a
     /// memberless group DM falls back to resolving its `mpdm-…` slug.
     pub(super) user_handle_index: OnceLock<HashMap<String, usize>>,
-    /// Lazy O(1) lookup index into `channels` / `dms` / `directory` / `archived`.
+    /// Lazy O(1) lookup index into `channels` / `dms` / `hidden_dms` / `directory` / `archived`.
     pub(super) conv_index: OnceLock<HashMap<ChannelId, (ConvBucket, usize)>>,
     /// Lazy O(1) lookup index into `teams`.
     pub(super) team_index: OnceLock<HashMap<TeamId, usize>>,
@@ -244,10 +248,13 @@ impl Fixtures {
         &self,
         id: &FileId,
     ) -> Option<&[slackless_core::types::TranscriptCue]> {
-        let landed = self.transcripts.get(id).map(|t| t.cues.as_slice());
-        landed
-            .filter(|cues| !cues.is_empty())
-            .or_else(|| self.file_transcript_cues.get(id).map(Vec::as_slice))
+        if let Some(landed) = self.transcripts.get(id) {
+            return (!landed.text.is_empty() && !landed.cues.is_empty())
+                .then_some(landed.cues.as_slice());
+        }
+        self.file_transcript_cues
+            .get(id)
+            .map(Vec::as_slice)
             .filter(|cues| !cues.is_empty())
     }
 
@@ -266,12 +273,22 @@ impl Fixtures {
     ) -> Self {
         let mut next = self.with_counts(self.counts.clone());
         let transcripts = Arc::make_mut(&mut next.transcripts);
-        // Text alone keeps the cues already known.
-        let cues = match transcripts.remove(&file_id) {
-            Some(earlier) if cues.is_empty() => earlier.cues,
-            _ => cues,
-        };
         let text = text.trim().to_owned();
+        let cues = if text.is_empty() {
+            transcripts.remove(&file_id);
+            Vec::new()
+        } else {
+            // Text alone keeps the cues already known (landed overlay, else uncleared snapshot).
+            match transcripts.remove(&file_id) {
+                Some(earlier) if cues.is_empty() => earlier.cues,
+                None if cues.is_empty() => self
+                    .file_transcript_cues
+                    .get(&file_id)
+                    .cloned()
+                    .unwrap_or_default(),
+                _ => cues,
+            }
+        };
         transcripts.insert(file_id, Transcript { text, cues });
         next
     }
@@ -413,13 +430,21 @@ impl Fixtures {
     fn conv_map(&self) -> &HashMap<ChannelId, (ConvBucket, usize)> {
         self.data.conv_index.get_or_init(|| {
             let mut map = HashMap::with_capacity(
-                self.channels.len() + self.dms.len() + self.directory.len() + self.archived.len(),
+                self.channels.len()
+                    + self.dms.len()
+                    + self.hidden_dms.len()
+                    + self.directory.len()
+                    + self.archived.len(),
             );
             for (ix, c) in self.channels.iter().enumerate() {
                 map.entry(c.id.clone()).or_insert((ConvBucket::Channel, ix));
             }
             for (ix, c) in self.dms.iter().enumerate() {
                 map.entry(c.id.clone()).or_insert((ConvBucket::Dm, ix));
+            }
+            for (ix, c) in self.hidden_dms.iter().enumerate() {
+                map.entry(c.id.clone())
+                    .or_insert((ConvBucket::HiddenDm, ix));
             }
             for (ix, c) in self.directory.iter().enumerate() {
                 map.entry(c.id.clone())
@@ -474,6 +499,7 @@ impl Fixtures {
             let candidate = match bucket {
                 ConvBucket::Channel => self.channels.get(ix),
                 ConvBucket::Dm => self.dms.get(ix),
+                ConvBucket::HiddenDm => self.hidden_dms.get(ix),
                 ConvBucket::Directory => self.directory.get(ix),
                 ConvBucket::Archived => self.archived.get(ix),
             };
@@ -481,18 +507,47 @@ impl Fixtures {
                 return Some(conv);
             }
         }
-        let total =
-            self.channels.len() + self.dms.len() + self.directory.len() + self.archived.len();
+        let total = self.channels.len()
+            + self.dms.len()
+            + self.hidden_dms.len()
+            + self.directory.len()
+            + self.archived.len();
         if map.len() != total {
             return self
                 .channels
                 .iter()
                 .chain(&self.dms)
+                .chain(&self.hidden_dms)
                 .chain(&self.directory)
                 .chain(&self.archived)
                 .find(|c| c.id == *id);
         }
         None
+    }
+
+    /// Whether `id` is currently listed in the sidebar (`channels` or open `dms`), excluding
+    /// closed/archived DMs (`hidden_dms`), unjoined `directory` channels, and `archived` channels.
+    pub fn is_sidebar_conversation(&self, id: &ChannelId) -> bool {
+        let map = self.conv_map();
+        if let Some(&(bucket, ix)) = map.get(id) {
+            let candidate = match bucket {
+                ConvBucket::Channel => self.channels.get(ix),
+                ConvBucket::Dm => self.dms.get(ix),
+                ConvBucket::HiddenDm | ConvBucket::Directory | ConvBucket::Archived => None,
+            };
+            if candidate.is_some_and(|c| c.id == *id) {
+                return true;
+            }
+        }
+        let total = self.channels.len()
+            + self.dms.len()
+            + self.hidden_dms.len()
+            + self.directory.len()
+            + self.archived.len();
+        if map.len() != total {
+            return self.channels.iter().chain(&self.dms).any(|c| c.id == *id);
+        }
+        false
     }
 
     pub fn user(&self, id: &UserId) -> Option<&User> {

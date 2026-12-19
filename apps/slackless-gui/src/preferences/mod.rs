@@ -51,6 +51,26 @@ pub(crate) fn set_enter_sends_pref(enter_sends: bool, cx: &mut App) {
         cx.set_global(EnterSendsPref(enter_sends));
     }
 }
+
+/// Tracks whether the active `UpdateState::Error` originated from an update installation
+/// (`install_available_update`) rather than a release check (`check_for_updates`), so both the
+/// main window banner and Preferences -> Advanced display `"Update failed"` and wire Retry to
+/// installation.
+struct UpdateInstallError(bool);
+
+impl gpui_kit::gpui::Global for UpdateInstallError {}
+
+/// Whether the active `UpdateState::Error` originated from an update installation.
+pub(crate) fn update_install_error(cx: &App) -> bool {
+    cx.try_global::<UpdateInstallError>().is_some_and(|g| g.0)
+}
+
+/// Record whether the active `UpdateState::Error` originated from an update installation.
+pub(crate) fn set_update_install_error(install_failed: bool, cx: &mut App) {
+    if cx.try_global::<UpdateInstallError>().map(|g| g.0) != Some(install_failed) {
+        cx.set_global(UpdateInstallError(install_failed));
+    }
+}
 #[cfg(test)]
 pub(crate) use settings::AiSummarySettings;
 pub use settings::{
