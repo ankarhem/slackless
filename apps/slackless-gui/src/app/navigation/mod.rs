@@ -67,33 +67,30 @@ impl App {
         }
     }
 
-    /// Load `(channel, thread_ts)` into `self.thread` (warm LRU or synchronous WAL seed, then
+    /// Load `(channel, thread_ts)` into `self.thread` (warm LRU or bounded 1-row root seed, then
     /// background store read + Slack `conversations.replies` refresh). Does not touch `right_pane`.
     fn load_thread_panel(&mut self, channel: ChannelId, thread_ts: Ts, cx: &mut Context<Self>) {
-        let seed_root = self
+        let thread_warm = self.thread.read(cx).has_cached(&channel, &thread_ts);
+        let mut seed_root = self
             .messages
             .read(cx)
             .message_by_ts(&channel, &thread_ts, cx)
             .or_else(|| self.unreads.read(cx).message_by_ts(&channel, &thread_ts));
-        let thread_warm = self.thread.read(cx).has_cached(&channel, &thread_ts);
+        // When opening a cold thread whose root isn't in memory (e.g. from Activity or a
+        // permalink), fetch only the single root row via an O(1) WAL PK lookup so frame 0 renders
+        // immediately without ever deserializing hundreds/thousands of replies on the UI thread.
+        if !thread_warm && seed_root.is_none() {
+            seed_root = self.bridge.thread_root_sync(&channel, &thread_ts);
+            if let Some(root) = seed_root.as_ref() {
+                self.resolve_named_users(std::slice::from_ref(root));
+            }
+        }
         self.thread.update(cx, |panel, cx| {
             panel.open(channel.clone(), thread_ts.clone(), seed_root, cx)
         });
-        // Seed frame 0 synchronously from the read-only WAL store (<1ms) when the thread isn't
-        // already in `ThreadPanel`'s 16-thread LRU so opening a previously archived thread shows
-        // replies immediately with zero loading flash while `OpenThread` refreshes from Slack.
-        if !thread_warm {
-            let cached_thread = self.bridge.thread_sync(&channel, &thread_ts);
-            if !cached_thread.is_empty() {
-                self.resolve_named_users(&cached_thread);
-                self.thread.update(cx, |panel, cx| {
-                    panel.set_thread(channel.clone(), thread_ts.clone(), cached_thread, cx)
-                });
-            }
-        }
         self.sync_thread_bar(cx);
-        // Live mode: show the stored thread now, then fetch its full history from Slack
-        // (fixture mode: both are no-ops and the panel keeps its fixture content).
+        // Live mode: load the full stored thread once off the UI thread (guarded by workspace
+        // epoch and thread generation), then refresh from Slack (fixture mode: both are no-ops).
         self.load_thread(&channel, &thread_ts, cx);
         self.bridge
             .send(MessagingCommand::OpenThread { channel, thread_ts });
@@ -206,8 +203,11 @@ impl App {
 
     /// Return to the Home navigation tab and current conversation (`Cmd+Shift+H`).
     pub(super) fn open_home(&mut self, cx: &mut Context<Self>) {
+        self.save_draft(cx);
+        self.record_nav(&NavPlace::Channel(self.channel.clone()), cx);
         self.close_full_column_views(cx);
         self.sidebar.update(cx, |sidebar, cx| sidebar.show_home(cx));
+        self.sync_window_title(cx);
         cx.notify();
     }
 
@@ -273,6 +273,8 @@ impl App {
     pub(super) fn current_place(&self, cx: &gpui::App) -> NavPlace {
         match self.page {
             MainPage::CatchUp => NavPlace::CatchUp,
+            MainPage::Search => NavPlace::Search,
+            MainPage::Compose => NavPlace::Compose,
             MainPage::Threads => NavPlace::Threads,
             MainPage::Unreads => NavPlace::Unreads,
             MainPage::Huddles => NavPlace::Huddles,
@@ -288,7 +290,7 @@ impl App {
             MainPage::Tools => NavPlace::Tools,
             MainPage::Activity => NavPlace::Activity,
             MainPage::Files => NavPlace::Files,
-            MainPage::Channel | MainPage::Search | MainPage::Compose => {
+            MainPage::Channel => {
                 if self.sidebar.read(cx).active_nav() == NavItem::Files {
                     NavPlace::Files
                 } else {
@@ -335,10 +337,31 @@ impl App {
         self.show_conversation(channel, cx);
     }
 
+    fn show_search(&mut self, cx: &mut Context<Self>) {
+        self.save_draft(cx);
+        self.close_full_column_views(cx);
+        self.page = MainPage::Search;
+        self.sync_window_title(cx);
+        cx.notify();
+    }
+
+    fn show_compose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_draft(cx);
+        let fixtures = self.fixtures.clone();
+        self.compose
+            .update(cx, |view, cx| view.set_fixtures(fixtures, cx));
+        self.close_full_column_views(cx);
+        self.page = MainPage::Compose;
+        self.sync_window_title_in(window);
+        cx.notify();
+    }
+
     fn go_to_place(&mut self, place: NavPlace, window: &mut Window, cx: &mut Context<Self>) {
         match place {
             NavPlace::Channel(ch) => self.navigate(ch, cx),
             NavPlace::CatchUp => self.show_catchup(window, cx),
+            NavPlace::Search => self.show_search(cx),
+            NavPlace::Compose => self.show_compose(window, cx),
             NavPlace::Threads => self.show_threads(cx),
             NavPlace::Unreads => self.show_unreads(window, cx),
             NavPlace::Huddles => self.show_huddles(cx),
@@ -356,6 +379,7 @@ impl App {
             NavPlace::Files => self.show_files(cx),
             NavPlace::Tools => self.show_tools(cx),
         }
+        self.sync_window_title_in(window);
     }
 
     /// Slack's back arrow (Cmd+[, mouse Back): the place before this one.
@@ -587,6 +611,8 @@ impl App {
     /// (and only its non-empty query) narrow the run and join its history.
     pub(super) fn run_message_search(&mut self, query: String, cx: &mut Context<Self>) {
         let query = query.trim().to_owned();
+        self.save_draft(cx);
+        self.record_nav(&NavPlace::Search, cx);
         self.sync_search_workspace_sources_inner(false, cx);
         let filters = self
             .search_menu
@@ -694,18 +720,29 @@ impl App {
             .retain(|p| *p != NavPlace::Channel(channel.clone()));
         self.reload_live(window, cx);
         if self.channel == channel {
-            let next = self.back.pop().unwrap_or_else(|| {
-                let fallback = self
-                    .fixtures
-                    .dms
-                    .iter()
-                    .chain(self.fixtures.channels.iter())
-                    .find(|c| c.id != channel)
-                    .map(|c| c.id.clone())
-                    .unwrap_or_else(|| first_conversation(&self.fixtures));
-                NavPlace::Channel(fallback)
-            });
-            self.go_to_place(next, window, cx);
+            let fallback = self
+                .fixtures
+                .dms
+                .iter()
+                .chain(self.fixtures.channels.iter())
+                .find(|c| c.id != channel)
+                .map(|c| c.id.clone())
+                .unwrap_or_else(|| first_conversation(&self.fixtures));
+            match self.back.pop() {
+                Some(NavPlace::Channel(ch)) => {
+                    self.navigate(ch, cx);
+                }
+                Some(non_channel) => {
+                    // Always move `self.channel` off the left conversation even when stepping back
+                    // to a non-channel page (Threads, Activity, Unreads, etc.) so `open_home`,
+                    // History menus, and `LAST_CONVERSATION` never remain pinned to it.
+                    self.show_conversation(fallback, cx);
+                    self.go_to_place(non_channel, window, cx);
+                }
+                None => {
+                    self.navigate(fallback, cx);
+                }
+            }
         }
         // Scrub `recent` after navigating away so `show_conversation` does not re-record the
         // channel we just left at the top of the history list.
@@ -729,8 +766,11 @@ impl App {
         /// Recent conversations kept for the history menu.
         const RECENT_MAX: usize = 50;
         let left = self.channel.clone();
-        self.recent.retain(|c| *c != left && *c != channel);
-        self.recent.insert(0, left);
+        self.recent
+            .retain(|c| !c.as_str().is_empty() && *c != left && *c != channel);
+        if !left.as_str().is_empty() {
+            self.recent.insert(0, left);
+        }
         self.recent.truncate(RECENT_MAX);
         *self.ws.visits.entry(channel.clone()).or_default() += 1;
         if let Some(write) = self.bridge.remember(&RECENT_PLACES, self.recent.as_slice()) {
@@ -1074,7 +1114,8 @@ impl App {
             &mut self.bridge,
             incoming_bridge.unwrap_or_else(CoreBridge::offline),
         );
-        if outgoing_bridge.store().is_some() {
+        let outgoing_is_live = outgoing_bridge.store().is_some();
+        if outgoing_is_live {
             self.slots[self.workspace].bridge = Some(outgoing_bridge);
         }
         if incoming_is_live {
@@ -1156,14 +1197,24 @@ impl App {
                         .update(cx, |panel, cx| panel.set_outbox(initial_outbox.clone(), cx));
                 }
                 let subscriptions = subscribe_workspace(&views, window, cx);
+                let activity_views = ACTIVITY_VIEWS.read(&local).unwrap_or_default();
+                let mut recent = RECENT_PLACES.read(&local).unwrap_or_default();
+                recent.retain(|c| !c.as_str().is_empty());
+                let search_history = SEARCH_HISTORY.read(&local).unwrap_or_default();
+                let explicit_palette = SETTINGS.read(&local).map(|s| s.palette);
                 state.chosen = chosen;
                 state.outbox = initial_outbox;
                 state.reload = reload;
+                state.explicit_palette = explicit_palette;
                 Parked {
                     fixtures,
                     channel,
                     views,
                     subscriptions,
+                    activity_views,
+                    recent,
+                    search_history,
+                    palette: explicit_palette,
                 }
             }
         };
@@ -1174,12 +1225,36 @@ impl App {
         self.set_right_pane(RightPane::None, cx);
         // The rail badge of the workspace being left shows its Activity unread count.
         let left_activity_unread = self.activity.read(cx).unread_count();
+        let outgoing_activity_views = self.activity.read(cx).added_views().to_vec();
+        let outgoing_search_history = self.search_menu.read(cx).history().to_vec();
+        if outgoing_is_live
+            && self.workspace == 0
+            && self.ws.explicit_palette.is_none()
+            && self.slots[self.workspace].parked.is_none()
+        {
+            // Workspace 0 boots outside `switch_workspace`; if its active palette differs from its
+            // synced/default fixture palette (seeded from saved `SETTINGS`), preserve it.
+            let current = self.preferences.read(cx).settings().palette;
+            if current != self.fixtures.palette.unwrap_or(Palette::Default) {
+                self.ws.explicit_palette = Some(current);
+            }
+        }
+        let outgoing_palette = self.ws.explicit_palette;
+        let incoming_activity_views = incoming.activity_views;
+        let incoming_search_history = incoming.search_history;
+        let incoming_palette = incoming.palette;
+        state.explicit_palette = incoming_palette;
         let outgoing = Parked {
             fixtures: mem::replace(&mut self.fixtures, incoming.fixtures),
             channel: mem::replace(&mut self.channel, incoming.channel),
             views: self.swap_views(incoming.views),
             subscriptions: mem::replace(&mut self.workspace_subscriptions, incoming.subscriptions),
+            activity_views: outgoing_activity_views,
+            recent: mem::replace(&mut self.recent, incoming.recent),
+            search_history: outgoing_search_history,
+            palette: outgoing_palette,
         };
+        self.ws.later_hydration_in_flight = None;
         let outgoing_state = mem::replace(&mut self.ws, state);
         let left = &mut self.slots[self.workspace];
         left.parked = Some(outgoing);
@@ -1191,6 +1266,8 @@ impl App {
         self.thread_generation = self.thread_generation.wrapping_add(1);
         self.catchup_generation = self.catchup_generation.wrapping_add(1);
         self.unreads_refresh.overtake();
+        self.prefetch_channel = None;
+        self.prefetch_task = gpui::Task::ready(());
         // The outgoing workspace's read in flight is dropped (its reload stays pending in its
         // parked state); the incoming one's pending reload resumes.
         self.start_reload(window, cx);
@@ -1214,7 +1291,6 @@ impl App {
         self.unreads_fetched.clear();
         self.back.clear();
         self.forward.clear();
-        self.recent.clear();
         self.pending_dm = None;
         self.last_right_pane = None;
         self.user_menu_open = false;
@@ -1239,7 +1315,11 @@ impl App {
         self.threads.update(cx, |view, cx| {
             view.clear_for_workspace(fixtures.clone(), cx)
         });
-        let saved_activity_views = self.bridge.activity_views();
+        self.catchup
+            .update(cx, |view, cx| view.clear_for_workspace(cx));
+        self.compose.update(cx, |view, cx| {
+            view.clear_for_workspace(fixtures.clone(), window, cx)
+        });
         let preserved_activity_unread = self.slots[index].activity_unread;
         let is_live = !fixtures.sample;
         self.activity.update(cx, |view, cx| {
@@ -1247,8 +1327,8 @@ impl App {
             if is_live {
                 view.restore_unread_count(preserved_activity_unread as usize, cx);
             }
-            if let Some(views) = saved_activity_views {
-                view.restore_added_views(views, cx);
+            if !incoming_activity_views.is_empty() {
+                view.restore_added_views(incoming_activity_views, cx);
             }
         });
         self.unreads.update(cx, |view, cx| {
@@ -1275,6 +1355,11 @@ impl App {
             }
         });
         self.fold_search_menu(window, cx);
+        self.search
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.search_menu.update(cx, |menu, cx| {
+            menu.clear_for_workspace(incoming_search_history, cx)
+        });
         // Keep every shared view (Activity, Unreads, Huddles, Directory, Compose, Details,
         // SearchMenu, Files, Tools, Composer, HuddleDock) synced with the active workspace.
         self.sync_all_views_fixtures(fixtures, cx);
@@ -1301,22 +1386,19 @@ impl App {
         self.sync_composer_placeholder(cx);
         // Apply per-workspace color theme palette (`F-SHELL-076`) without triggering a spurious
         // `SetUserPref("sidebar_theme")` write or clobbering the incoming workspace's `SETTINGS`.
-        let ws_palette = self
-            .bridge
-            .settings()
-            .map(|s| s.palette)
-            .or(self.fixtures.palette);
-        if let Some(palette) = ws_palette {
-            self.preferences.update(cx, |prefs, cx| {
-                let mut next = prefs.settings().clone();
-                if next.palette != palette {
-                    next.palette = palette;
-                    prefs.load_settings(next, window, cx);
-                }
-            });
-            if let Some(ref mut saved) = self.saved_settings {
-                saved.palette = palette;
+        let incoming_explicit_palette = self.ws.explicit_palette;
+        let palette = incoming_explicit_palette
+            .or(self.fixtures.palette)
+            .unwrap_or(Palette::Default);
+        self.preferences.update(cx, |prefs, cx| {
+            let mut next = prefs.settings().clone();
+            if next.palette != palette {
+                next.palette = palette;
+                prefs.load_settings(next, window, cx);
             }
+        });
+        if let Some(ref mut saved) = self.saved_settings {
+            saved.palette = palette;
         }
         // New thread panels / profile panes pick up Enter-to-send and the self state.
         let active_team =
@@ -1330,8 +1412,10 @@ impl App {
         self.refresh_storage_stats(cx);
         self.sync_search_workspace_sources(cx);
         self.apply_preferences(window, cx);
+        self.ws.explicit_palette = incoming_explicit_palette;
         self.update_menus(cx);
         self.sync_window_title_in(window);
+        self.focus.focus(window, cx);
         cx.notify();
     }
 
@@ -1740,6 +1824,7 @@ impl App {
         // Keep already-loaded store groups on screen while refreshing off-thread (never flash
         // empty `local_groups` placeholders).
         let fixtures = self.fixtures.clone();
+        let self_user = self.fixtures.self_user.clone();
         let epoch = self.workspace_epoch;
         self.unreads
             .update(cx, |view, cx| view.begin_live_refresh(fixtures, cx));
@@ -1750,7 +1835,7 @@ impl App {
                     let Ok(store) = store.lock() else {
                         return Vec::new();
                     };
-                    store_groups(&store, &team, &targets)
+                    crate::unreads::store_groups_for_user(&store, &team, &targets, Some(&self_user))
                 })
                 .await;
             this.update(cx, |app, cx| {
@@ -1814,6 +1899,7 @@ impl App {
         cx: &mut Context<Self>,
     ) {
         self.save_draft(cx);
+        self.record_nav(&NavPlace::Compose, cx);
         let fixtures = self.fixtures.clone();
         self.compose
             .update(cx, |view, cx| view.set_fixtures(fixtures, cx));
@@ -1821,6 +1907,7 @@ impl App {
             .update(cx, |view, cx| view.open(draft, window, cx));
         self.close_full_column_views(cx);
         self.page = MainPage::Compose;
+        self.sync_window_title_in(window);
         cx.notify();
     }
 
@@ -2288,6 +2375,914 @@ mod tests {
                     !app.user_menu_open,
                     "workspace switch must close the user menu"
                 );
+            });
+        });
+    }
+
+    fn make_live_workspace_store(
+        team: &str,
+        name: &str,
+        channels: &[(&str, &str)],
+        store: &mut slackless_core::store::Store,
+    ) -> slackless_core::auth::Session {
+        use slackless_core::types::{TeamId, User};
+        let team_id = TeamId::from(team);
+        store
+            .upsert_team(
+                &team_id,
+                &Team {
+                    id: team_id.clone(),
+                    name: name.to_owned(),
+                    domain: team.to_lowercase(),
+                    ..Default::default()
+                },
+            )
+            .expect("upsert team");
+        for (id, cname) in channels {
+            store
+                .upsert_conversation(
+                    &team_id,
+                    &Conversation {
+                        id: ChannelId::from(*id),
+                        name: Some((*cname).to_owned()),
+                        is_channel: true,
+                        is_member: true,
+                        ..Default::default()
+                    },
+                )
+                .expect("upsert conversation");
+        }
+        store
+            .upsert_users(
+                &team_id,
+                &[
+                    User {
+                        id: UserId::from("U0ME"),
+                        name: "me".into(),
+                        real_name: Some("Me".into()),
+                        ..Default::default()
+                    },
+                    User {
+                        id: UserId::from("U0PEER"),
+                        name: "peer".into(),
+                        real_name: Some("Peer".into()),
+                        ..Default::default()
+                    },
+                ],
+            )
+            .expect("upsert users");
+        slackless_core::auth::Session {
+            team_id,
+            user_id: UserId::from("U0ME"),
+            workspace_url: format!("https://{}.slack.com", team.to_lowercase()),
+            xoxc_token: "xoxc-test".into(),
+            d_cookie: "xoxd-test".into(),
+        }
+    }
+
+    #[::gpui::test]
+    fn switch_workspace_isolates_search_recent_catchup_compose_prefetch_focus_and_later(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui_kit::base::Root;
+        use slackless_core::catchup::{
+            CatchUpBriefing, CatchUpMention, CatchUpWindow, CatchUpWorkspaceSummary, MentionKind,
+        };
+        use slackless_core::store::{SearchFilters, Store};
+        use slackless_core::types::TeamId;
+        use std::cell::RefCell;
+        use std::sync::Mutex;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+
+        let mut store_a = Store::open_in_memory().expect("store A");
+        let session_a = make_live_workspace_store(
+            "T0ALPHA",
+            "Alpha",
+            &[("C0A1", "a-one"), ("C0A2", "a-two")],
+            &mut store_a,
+        );
+        let shared_a: SharedStore = Arc::new(Mutex::new(store_a));
+
+        let mut store_b = Store::open_in_memory().expect("store B");
+        let session_b = make_live_workspace_store(
+            "T0BETA",
+            "Beta",
+            &[("C0B1", "b-one"), ("C0B2", "b-two"), ("C0B3", "b-three")],
+            &mut store_b,
+        );
+        store_b
+            .set_local(
+                &TeamId::from("T0BETA"),
+                SEARCH_HISTORY.name(),
+                r#"["beta-saved-query"]"#,
+            )
+            .expect("seed B search history");
+        store_b
+            .set_local(
+                &TeamId::from("T0BETA"),
+                RECENT_PLACES.name(),
+                r#"["C0B2","C0B3"]"#,
+            )
+            .expect("seed B recent places");
+        store_b
+            .set_local(
+                &TeamId::from("T0BETA"),
+                crate::later::LATER_TODOS_LOCAL_KEY,
+                r#"{"personal":[{"ts":"1700000100.000001","text":"Beta personal todo","state":0}],"todo_keys":[]}"#,
+            )
+            .expect("seed B later todos");
+        let shared_b: SharedStore = Arc::new(Mutex::new(store_b));
+
+        let (bridge_a, _handle_a) =
+            cx.update(|cx| CoreBridge::test_harness(session_a, shared_a.clone(), cx));
+        let (bridge_b, _handle_b) =
+            cx.update(|cx| CoreBridge::test_harness(session_b, shared_b.clone(), cx));
+        let mut fx_a = bridge_a.snapshot(&HashMap::new()).expect("ws A snapshot");
+        fx_a.set_rail_workspaces(vec![
+            bridge_a.team_summary().expect("team A"),
+            bridge_b.team_summary().expect("team B"),
+        ]);
+
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new_multi(Arc::new(fx_a), vec![bridge_a, bridge_b], window, cx);
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted App");
+        vcx.run_until_parked();
+
+        // Populate Workspace A with private search history, filters, search text, recent places,
+        // CatchUp briefing, NewMessageView draft + picked recipient, prefetch, and non-root focus.
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.select(ChannelId::from("C0A2"), cx);
+                app.run_message_search("alpha-confidential".into(), cx);
+                app.search
+                    .update(cx, |s, cx| s.set_value("alpha-typing", window, cx));
+                app.search_menu.update(cx, |menu, cx| {
+                    menu.set_filters_for_test(
+                        crate::search_menu::Filters {
+                            in_channel: true,
+                            from_me: true,
+                            includes_me: false,
+                            has_link: true,
+                            threads_only: false,
+                        },
+                        cx,
+                    );
+                });
+                let briefing = CatchUpBriefing {
+                    generated_at_secs: 1_750_000_000,
+                    window: CatchUpWindow::Last24h,
+                    cutoff_secs: 1_749_913_600,
+                    workspaces: vec![CatchUpWorkspaceSummary {
+                        team_id: TeamId::from("T0ALPHA"),
+                        name: Some("Alpha".into()),
+                        cutoff_secs: 1_749_913_600,
+                    }],
+                    mentions: vec![CatchUpMention {
+                        workspace: TeamId::from("T0ALPHA"),
+                        workspace_name: Some("Alpha".into()),
+                        channel: ChannelId::from("C0A1"),
+                        channel_label: "#a-one".into(),
+                        ts: Ts::from("1749999000.000100"),
+                        thread_ts: None,
+                        author_id: Some(UserId::from("U0PEER")),
+                        author_name: "Peer".into(),
+                        excerpt: "Alpha secret mention".into(),
+                        created_at: 1_749_999_000,
+                        kind: MentionKind::DirectMention,
+                    }],
+                    unread_channels: Vec::new(),
+                    active_threads: Vec::new(),
+                    transcripts: Vec::new(),
+                };
+                app.catchup
+                    .update(cx, |view, cx| view.set_briefing(briefing, cx));
+                app.compose.update(cx, |view, cx| {
+                    view.open("Alpha secret draft", window, cx);
+                    view.picked.push(crate::compose_targets::Picked {
+                        recipient: crate::compose_targets::Recipient::Conversation(
+                            ChannelId::from("C0A1"),
+                        ),
+                        label: "#a-one".into(),
+                    });
+                });
+                app.prefetch_channel = Some(ChannelId::from("C0A1"));
+                // Focus a parked-away search field so root `app.focus` is NOT focused before switch.
+                app.search.read(cx).focus_handle(cx).focus(window, cx);
+                assert!(!app.focus.is_focused(window));
+
+                app.switch_workspace(1, window, cx);
+
+                assert_eq!(
+                    app.search_menu.read(cx).history(),
+                    &["beta-saved-query".to_owned()],
+                    "Workspace B must load its own SEARCH_HISTORY and never inherit Workspace A's"
+                );
+                assert_eq!(
+                    app.search_menu
+                        .read(cx)
+                        .search_filters(&ChannelId::from("C0B1"), &UserId::from("U0ME")),
+                    SearchFilters::default(),
+                    "workspace switch must clear active SearchMenu filter chips"
+                );
+                assert_eq!(
+                    app.search.read(cx).value().as_str(),
+                    "",
+                    "workspace switch must clear title-bar search input text"
+                );
+                assert_eq!(
+                    app.recent,
+                    vec![ChannelId::from("C0B2"), ChannelId::from("C0B3")],
+                    "workspace switch must restore Workspace B's persisted RECENT_PLACES"
+                );
+                assert!(
+                    app.catchup.read(cx).briefing().is_empty(),
+                    "workspace switch must clear Workspace A's CatchUpView briefing"
+                );
+                assert!(
+                    app.compose.read(cx).picked.is_empty(),
+                    "workspace switch must clear NewMessageView picked recipients"
+                );
+                assert_eq!(
+                    app.compose.read(cx).composer.read(cx).text(),
+                    "",
+                    "workspace switch must clear NewMessageView draft text"
+                );
+                assert_eq!(
+                    app.prefetch_channel, None,
+                    "workspace switch must clear pending prefetch_channel"
+                );
+                assert!(
+                    app.focus.is_focused(window),
+                    "workspace switch must move focus to root self.focus"
+                );
+            });
+        });
+
+        vcx.executor().advance_clock(RELOAD_DEBOUNCE);
+        vcx.run_until_parked();
+
+        // Async Later hydration must have loaded Workspace B's persisted personal to-do.
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                assert!(
+                    app.later.read(cx).todos_hydrated(1),
+                    "async hydrate_later_todos must complete on run_until_parked"
+                );
+                assert!(
+                    app.later
+                        .read(cx)
+                        .items_for_popout()
+                        .iter()
+                        .any(|item| item.is_personal_todo() && item.text == "Beta personal todo"),
+                    "Workspace B's persisted personal to-do must be imported into LaterView"
+                );
+
+                // Switching back to Workspace A restores Workspace A's parked search history and
+                // recent places without clobbering Workspace B's.
+                app.switch_workspace(0, window, cx);
+                assert_eq!(
+                    app.search_menu.read(cx).history(),
+                    &["alpha-confidential".to_owned()]
+                );
+                assert_eq!(app.recent, vec![ChannelId::from("C0A1")]);
+
+                // Switching back to Workspace B restores Workspace B's cached state from `Parked`.
+                app.switch_workspace(1, window, cx);
+                assert_eq!(
+                    app.search_menu.read(cx).history(),
+                    &["beta-saved-query".to_owned()]
+                );
+                assert_eq!(
+                    app.recent,
+                    vec![ChannelId::from("C0B2"), ChannelId::from("C0B3")]
+                );
+            });
+        });
+    }
+
+    #[::gpui::test]
+    fn open_home_records_back_history_search_compose_preserve_back_and_leave_updates_channel(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui_kit::base::Root;
+        use std::cell::RefCell;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new(
+                Arc::new(fixtures::load()),
+                CoreBridge::offline(),
+                window,
+                cx,
+            );
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted App");
+        vcx.run_until_parked();
+
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                let initial = app.channel.clone();
+                let eng = app
+                    .fixtures
+                    .channels
+                    .iter()
+                    .find(|c| c.id != initial)
+                    .expect("second channel")
+                    .id
+                    .clone();
+                let third = app
+                    .fixtures
+                    .channels
+                    .iter()
+                    .find(|c| c.id != initial && c.id != eng)
+                    .expect("third channel")
+                    .id
+                    .clone();
+
+                // 1. `open_home` records Back history and updates window title.
+                app.open_threads(cx);
+                app.sync_window_title_in(window);
+                assert!(app.window_title.starts_with("Threads"));
+                app.open_home(cx);
+                assert_eq!(app.page, MainPage::Channel);
+                assert_eq!(app.back.last(), Some(&NavPlace::Threads));
+                assert!(
+                    !app.window_title.starts_with("Threads"),
+                    "open_home must refresh window_title off Threads, got {:?}",
+                    app.window_title
+                );
+                app.go_back(window, cx);
+                assert_eq!(app.current_place(cx), NavPlace::Threads);
+
+                // 2. `Threads -> Search -> Channel B` keeps `Threads` and `Search` intact in Back.
+                app.back.clear();
+                app.forward.clear();
+                app.navigate(initial.clone(), cx);
+                app.open_threads(cx);
+                app.run_message_search("deploy".into(), cx);
+                app.select(eng.clone(), cx);
+                assert_eq!(
+                    app.back,
+                    vec![
+                        NavPlace::Channel(initial.clone()),
+                        NavPlace::Threads,
+                        NavPlace::Search,
+                    ],
+                    "Search must not overwrite Back history with Channel(self.channel)"
+                );
+                app.go_back(window, cx);
+                assert_eq!(app.current_place(cx), NavPlace::Search);
+                assert_eq!(app.page, MainPage::Search);
+                app.go_back(window, cx);
+                assert_eq!(app.current_place(cx), NavPlace::Threads);
+                app.go_back(window, cx);
+                assert_eq!(app.current_place(cx), NavPlace::Channel(initial.clone()));
+                app.go_forward(window, cx);
+                assert_eq!(app.current_place(cx), NavPlace::Threads);
+                app.go_forward(window, cx);
+                assert_eq!(app.current_place(cx), NavPlace::Search);
+                app.go_forward(window, cx);
+                assert_eq!(app.current_place(cx), NavPlace::Channel(eng.clone()));
+
+                // 3. `Threads -> Compose -> Channel C` keeps `Threads` and `Compose` in Back.
+                app.open_threads(cx);
+                app.open_compose("hello", window, cx);
+                assert_eq!(app.current_place(cx), NavPlace::Compose);
+                app.select(third.clone(), cx);
+                app.go_back(window, cx);
+                assert_eq!(app.current_place(cx), NavPlace::Compose);
+                app.go_back(window, cx);
+                assert_eq!(app.current_place(cx), NavPlace::Threads);
+
+                // 4. `leave()` must update `self.channel` even when `back.pop()` resolves to a
+                //    non-channel page (e.g. `NavPlace::Threads`).
+                app.back.clear();
+                app.forward.clear();
+                app.open_threads(cx);
+                app.select(eng.clone(), cx);
+                assert_eq!(app.channel, eng);
+                assert_eq!(app.back.last(), Some(&NavPlace::Threads));
+
+                app.leave(eng.clone(), window, cx);
+                assert_eq!(
+                    app.page,
+                    MainPage::Threads,
+                    "leave() should still step back to the prior non-channel page"
+                );
+                assert_ne!(
+                    app.channel, eng,
+                    "leave() must ALWAYS update self.channel off the left channel"
+                );
+                assert!(
+                    !app.recent.contains(&eng),
+                    "left channel must be scrubbed from recent places"
+                );
+                app.open_home(cx);
+                assert_ne!(
+                    app.channel, eng,
+                    "returning Home after leaving must not land on the left channel"
+                );
+            });
+        });
+    }
+
+    #[::gpui::test]
+    fn hydrate_later_todos_is_non_blocking_on_background_lock_and_discards_stale_switch(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui_kit::base::Root;
+        use slackless_core::store::Store;
+        use slackless_core::types::TeamId;
+        use std::cell::RefCell;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "slackless-gui-nav-later-hydration-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path_a = dir.join("T0A.sqlite");
+        let path_b = dir.join("T0B.sqlite");
+
+        let session_a = {
+            let mut store = Store::open(&path_a).expect("open A");
+            make_live_workspace_store("T0A", "Alpha", &[("C0A1", "a-one")], &mut store)
+        };
+        let session_b = {
+            let mut store = Store::open(&path_b).expect("open B");
+            let session =
+                make_live_workspace_store("T0B", "Beta", &[("C0B1", "b-one")], &mut store);
+            store
+                .set_local(
+                    &TeamId::from("T0B"),
+                    crate::later::LATER_TODOS_LOCAL_KEY,
+                    r#"{"personal":[{"ts":"1700000200.000001","text":"Async todo B","state":0}],"todo_keys":[]}"#,
+                )
+                .expect("seed B todos");
+            session
+        };
+
+        let bridge_a = CoreBridge::with_store_file(session_a, &path_a);
+        let bridge_b = CoreBridge::with_store_file(session_b, &path_b);
+        let bg_lock_b = bridge_b
+            .read_store_clone()
+            .expect("B background WAL reader");
+        let mut fx_a = bridge_a.snapshot(&HashMap::new()).expect("snapshot A");
+        fx_a.set_rail_workspaces(vec![
+            bridge_a.team_summary().expect("team A"),
+            bridge_b.team_summary().expect("team B"),
+        ]);
+
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new_multi(Arc::new(fx_a), vec![bridge_a, bridge_b], window, cx);
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted App");
+        vcx.run_until_parked();
+
+        // Hold Workspace B's `readers.background` lock on another OS thread to simulate a slow
+        // concurrent `snapshot_async` read; switching to Workspace B + calling `hydrate_later_todos`
+        // must return immediately on the UI thread without deadlocking or blocking.
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _guard = bg_lock_b.lock().expect("lock B background reader");
+            held_tx.send(()).expect("signal locked");
+            !matches!(
+                release_rx.recv_timeout(std::time::Duration::from_secs(5)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            )
+        });
+        held_rx.recv().expect("wait for background lock");
+
+        // Switch 0 -> 1 (triggers async `hydrate_later_todos(1)`), then immediately switch 1 -> 0
+        // BEFORE releasing the background lock or parking, so the in-flight hydration is stale.
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.switch_workspace(1, window, cx);
+                assert!(
+                    !app.later.read(cx).todos_hydrated(1),
+                    "hydration must run off the UI thread, not synchronously"
+                );
+                app.switch_workspace(0, window, cx);
+            });
+        });
+
+        drop(release_tx);
+        assert!(
+            holder.join().expect("join lock holder"),
+            "switch_workspace / hydrate_later_todos must not block on readers.background"
+        );
+
+        vcx.executor().advance_clock(RELOAD_DEBOUNCE);
+        vcx.run_until_parked();
+
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                assert!(
+                    !app.later.read(cx).todos_hydrated(1),
+                    "stale active-workspace hydration after switching away must be discarded"
+                );
+                // Switching back to Workspace B now runs a fresh hydration that lands cleanly.
+                app.switch_workspace(1, window, cx);
+            });
+        });
+        vcx.executor().advance_clock(RELOAD_DEBOUNCE);
+        vcx.run_until_parked();
+
+        vcx.update(|_, cx| {
+            assert!(
+                app.read(cx).later.read(cx).todos_hydrated(1),
+                "fresh hydration on return to Workspace B must complete deterministically"
+            );
+            assert!(
+                app.read(cx)
+                    .later
+                    .read(cx)
+                    .items_for_popout()
+                    .iter()
+                    .any(|it| it.is_personal_todo() && it.text == "Async todo B")
+            );
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[::gpui::test]
+    fn persist_later_todos_deferred_while_hydration_blocked_preserves_and_flushes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui_kit::base::Root;
+        use slackless_core::store::Store;
+        use slackless_core::types::TeamId;
+        use std::cell::RefCell;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "slackless-gui-nav-later-persist-pending-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path_a = dir.join("T0A.sqlite");
+        let path_b = dir.join("T0B.sqlite");
+
+        let session_a = {
+            let mut store = Store::open(&path_a).expect("open A");
+            make_live_workspace_store("T0A", "Alpha", &[("C0A1", "a-one")], &mut store)
+        };
+        let session_b = {
+            let mut store = Store::open(&path_b).expect("open B");
+            let session =
+                make_live_workspace_store("T0B", "Beta", &[("C0B1", "b-one")], &mut store);
+            store
+                .set_local(
+                    &TeamId::from("T0B"),
+                    crate::later::LATER_TODOS_LOCAL_KEY,
+                    r#"{"personal":[{"ts":"1700000300.000001","text":"Persisted todo B","state":0}],"todo_keys":[]}"#,
+                )
+                .expect("seed B persisted todo");
+            session
+        };
+
+        let bridge_a = CoreBridge::with_store_file(session_a, &path_a);
+        let bridge_b = CoreBridge::with_store_file(session_b, &path_b);
+        let bg_lock_b = bridge_b
+            .read_store_clone()
+            .expect("B background WAL reader");
+        let writer_b = bridge_b.store().expect("B writer store").clone();
+        let mut fx_a = bridge_a.snapshot(&HashMap::new()).expect("snapshot A");
+        fx_a.set_rail_workspaces(vec![
+            bridge_a.team_summary().expect("team A"),
+            bridge_b.team_summary().expect("team B"),
+        ]);
+
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new_multi(Arc::new(fx_a), vec![bridge_a, bridge_b], window, cx);
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted App");
+        vcx.run_until_parked();
+
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _guard = bg_lock_b.lock().expect("lock B background reader");
+            held_tx.send(()).expect("signal locked");
+            !matches!(
+                release_rx.recv_timeout(std::time::Duration::from_secs(5)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            )
+        });
+        held_rx.recv().expect("wait for background lock");
+
+        // Switch 0 -> 1 while `readers.background` is blocked, add a new personal to-do, and
+        // invoke `persist_later_todos`: it must defer (marking `later_persist_pending`) without
+        // wiping SQLite's persisted to-do.
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.switch_workspace(1, window, cx);
+                assert!(
+                    !app.later.read(cx).todos_hydrated(1),
+                    "hydration must still be blocked on readers.background"
+                );
+                app.later.update(cx, |later, cx| {
+                    later.add_todo("In-flight todo B".into(), cx)
+                });
+                app.persist_later_todos(1, cx);
+                assert!(
+                    app.ws.later_persist_pending,
+                    "persist_later_todos before hydration must set later_persist_pending"
+                );
+            });
+        });
+
+        {
+            let raw = writer_b
+                .lock()
+                .expect("lock B writer while blocked")
+                .local(&TeamId::from("T0B"), crate::later::LATER_TODOS_LOCAL_KEY)
+                .expect("read B local todos while blocked")
+                .expect("B persisted todos row must still exist");
+            assert!(
+                raw.contains("Persisted todo B"),
+                "deferred persist must NOT wipe SQLite's persisted todo, got {raw}"
+            );
+            assert!(
+                !raw.contains("In-flight todo B"),
+                "deferred persist must wait for hydration before writing SQLite, got {raw}"
+            );
+        }
+
+        // Release `readers.background` so hydration lands and flushes the merged to-dos.
+        drop(release_tx);
+        assert!(
+            holder.join().expect("join lock holder"),
+            "holder thread must release cleanly"
+        );
+
+        vcx.run_until_parked();
+        vcx.executor().advance_clock(RELOAD_DEBOUNCE);
+        vcx.run_until_parked();
+
+        vcx.update(|_, cx| {
+            let app_ref = app.read(cx);
+            assert!(
+                app_ref.later.read(cx).todos_hydrated(1),
+                "hydration must complete after releasing readers.background"
+            );
+            assert!(
+                !app_ref.ws.later_persist_pending,
+                "later_persist_pending must clear after deferred flush"
+            );
+            let items = app_ref.later.read(cx).items_for_popout();
+            assert!(
+                items
+                    .iter()
+                    .any(|it| it.is_personal_todo() && it.text == "Persisted todo B"),
+                "hydrated persisted todo must be present in LaterView"
+            );
+            assert!(
+                items
+                    .iter()
+                    .any(|it| it.is_personal_todo() && it.text == "In-flight todo B"),
+                "in-flight added todo must be preserved in LaterView"
+            );
+        });
+
+        let persisted = writer_b
+            .lock()
+            .expect("lock B writer after hydration")
+            .local(&TeamId::from("T0B"), crate::later::LATER_TODOS_LOCAL_KEY)
+            .expect("read B local todos after hydration")
+            .expect("B todos row must exist after flush");
+        assert!(
+            persisted.contains("Persisted todo B") && persisted.contains("In-flight todo B"),
+            "SQLite flush after hydration must contain both persisted and newly added todos, got {persisted}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[::gpui::test]
+    fn switch_workspace_unconfigured_live_palette_and_recent_empty_channel_guard(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui_kit::base::Root;
+        use slackless_core::store::Store;
+        use slackless_core::types::TeamId;
+        use std::cell::RefCell;
+        use std::sync::Mutex;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+
+        let mut store_a = Store::open_in_memory().expect("store A");
+        let session_a = make_live_workspace_store(
+            "T0PALA",
+            "Alpha",
+            &[("C0A1", "a-one"), ("C0A2", "a-two")],
+            &mut store_a,
+        );
+        let settings_a = crate::preferences::Settings {
+            palette: Palette::Lagoon,
+            ..Default::default()
+        };
+        store_a
+            .set_local(
+                &TeamId::from("T0PALA"),
+                SETTINGS.name(),
+                &serde_json::to_string(&settings_a).expect("serialize A settings"),
+            )
+            .expect("seed A SETTINGS palette");
+        let shared_a: SharedStore = Arc::new(Mutex::new(store_a));
+
+        let mut store_b = Store::open_in_memory().expect("store B");
+        let session_b = make_live_workspace_store(
+            "T0PALB",
+            "Beta",
+            &[("C0B1", "b-one"), ("C0B2", "b-two")],
+            &mut store_b,
+        );
+        // Workspace B has NO saved `SETTINGS` and starts with a stale empty ChannelId in
+        // `RECENT_PLACES` plus no synced `prefs` yet (placeholder palette == None).
+        store_b
+            .set_local(
+                &TeamId::from("T0PALB"),
+                RECENT_PLACES.name(),
+                r#"["","C0B2"]"#,
+            )
+            .expect("seed B recent places");
+        let shared_b: SharedStore = Arc::new(Mutex::new(store_b));
+
+        let (bridge_a, _handle_a) =
+            cx.update(|cx| CoreBridge::test_harness(session_a, shared_a.clone(), cx));
+        let (bridge_b, _handle_b) =
+            cx.update(|cx| CoreBridge::test_harness(session_b, shared_b.clone(), cx));
+        let mut fx_a = bridge_a.snapshot(&HashMap::new()).expect("snapshot A");
+        fx_a.set_rail_workspaces(vec![
+            bridge_a.team_summary().expect("team A"),
+            bridge_b.team_summary().expect("team B"),
+        ]);
+
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new_multi(Arc::new(fx_a), vec![bridge_a, bridge_b], window, cx);
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted App");
+        vcx.run_until_parked();
+
+        // Workspace A boots with saved `SETTINGS.palette == Palette::Lagoon`.
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                assert_eq!(app.preferences.read(cx).settings().palette, Palette::Lagoon);
+                assert_eq!(app.applied_theme.1, Palette::Lagoon);
+
+                // A -> B (first visit, before B's Slack prefs sync).
+                app.switch_workspace(1, window, cx);
+                assert_eq!(
+                    app.ws.explicit_palette, None,
+                    "unconfigured live workspace B must have explicit_palette == None"
+                );
+                assert_eq!(
+                    app.recent,
+                    vec![ChannelId::from("C0B2")],
+                    "restoring RECENT_PLACES must strip empty ChannelId(\"\")"
+                );
+                assert_eq!(app.channel, ChannelId::from(""));
+            });
+        });
+
+        // Simulate Slack syncing Workspace B's sidebar_theme = "jade" (`Palette::Jade`), then
+        // let the async snapshot reload land (picking C0B1 from empty `self.channel`).
+        shared_b
+            .lock()
+            .expect("lock store B")
+            .replace_prefs(
+                &TeamId::from("T0PALB"),
+                &serde_json::json!({ "sidebar_theme": "jade" }),
+            )
+            .expect("seed B synced prefs");
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| app.reload_live(window, cx));
+        });
+        vcx.run_until_parked();
+        vcx.executor().advance_clock(RELOAD_DEBOUNCE);
+        vcx.run_until_parked();
+
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                assert_eq!(
+                    app.fixtures.palette,
+                    Some(Palette::Jade),
+                    "Workspace B snapshot must carry synced Palette::Jade"
+                );
+                assert_eq!(app.channel, ChannelId::from("C0B1"));
+                assert_eq!(
+                    app.recent,
+                    vec![ChannelId::from("C0B2")],
+                    "show_conversation from empty initial channel must not insert ChannelId(\"\") into recent"
+                );
+                assert_eq!(app.ws.explicit_palette, None);
+
+                // B -> A: Workspace A restores Palette::Lagoon; B parks explicit_palette == None.
+                app.switch_workspace(0, window, cx);
+                assert_eq!(app.preferences.read(cx).settings().palette, Palette::Lagoon);
+                assert_eq!(app.applied_theme.1, Palette::Lagoon);
+                assert_eq!(app.ws.explicit_palette, Some(Palette::Lagoon));
+                assert_eq!(
+                    app.slots[1].parked.as_ref().and_then(|p| p.palette),
+                    None,
+                    "unconfigured Workspace B must park palette = None, never A's Lagoon"
+                );
+
+                // A -> B: Workspace B must apply its synced Palette::Jade.
+                app.switch_workspace(1, window, cx);
+                assert_eq!(app.preferences.read(cx).settings().palette, Palette::Jade);
+                assert_eq!(app.applied_theme.1, Palette::Jade);
+                assert_eq!(app.ws.explicit_palette, None);
+
+                // Unrelated preference edit on B must not freeze explicit_palette.
+                app.preferences.update(cx, |prefs, cx| {
+                    let mut next = prefs.settings().clone();
+                    next.show_workspace_rail = !next.show_workspace_rail;
+                    prefs.load_settings(next, window, cx);
+                });
+                app.apply_preferences(window, cx);
+                assert_eq!(
+                    app.ws.explicit_palette, None,
+                    "unrelated apply_preferences must leave explicit_palette == None"
+                );
+
+                // Full B -> A -> B round-trip keeps A on Lagoon and B on synced Jade.
+                app.switch_workspace(0, window, cx);
+                assert_eq!(app.preferences.read(cx).settings().palette, Palette::Lagoon);
+                assert_eq!(app.applied_theme.1, Palette::Lagoon);
+
+                app.switch_workspace(1, window, cx);
+                assert_eq!(app.preferences.read(cx).settings().palette, Palette::Jade);
+                assert_eq!(app.applied_theme.1, Palette::Jade);
+                assert_eq!(app.ws.explicit_palette, None);
+
+                // Explicit user palette pick on B sets explicit_palette and survives B -> A -> B.
+                app.preferences.update(cx, |prefs, cx| {
+                    let mut next = prefs.settings().clone();
+                    next.palette = Palette::Aubergine;
+                    prefs.load_settings(next, window, cx);
+                });
+                app.apply_preferences(window, cx);
+                assert_eq!(app.ws.explicit_palette, Some(Palette::Aubergine));
+
+                app.switch_workspace(0, window, cx);
+                assert_eq!(app.preferences.read(cx).settings().palette, Palette::Lagoon);
+                app.switch_workspace(1, window, cx);
+                assert_eq!(
+                    app.preferences.read(cx).settings().palette,
+                    Palette::Aubergine
+                );
+                assert_eq!(app.applied_theme.1, Palette::Aubergine);
             });
         });
     }

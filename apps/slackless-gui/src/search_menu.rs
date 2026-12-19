@@ -260,6 +260,29 @@ impl SearchMenu {
         cx.notify();
     }
 
+    /// Reset workspace-scoped search state on a workspace switch: swap in the incoming
+    /// workspace's own search history, clear active filter chips, and drop any stale query or
+    /// empty-query snapshot rows from the outgoing workspace.
+    pub fn clear_for_workspace(&mut self, history: Vec<String>, cx: &mut Context<Self>) {
+        self.history = history;
+        self.filters = Filters::default();
+        self.query.clear();
+        self.display_query.clear();
+        self.snapshot = Snapshot::default();
+        self.expanded = false;
+        self.selected = 0;
+        self.keyboard_moved = false;
+        self.rows_scroll.set_offset(Point::new(px(0.), px(0.)));
+        self.refresh();
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_filters_for_test(&mut self, filters: Filters, cx: &mut Context<Self>) {
+        self.filters = filters;
+        cx.notify();
+    }
+
     /// The history toggle's state (restored from the workspace's local state at launch).
     pub fn history_shown(&self) -> bool {
         self.show_history

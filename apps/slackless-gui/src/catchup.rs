@@ -118,6 +118,17 @@ impl CatchUpView {
         cx.notify();
     }
 
+    /// Drop the outgoing workspace's briefing, loading state, and error on a workspace switch so
+    /// Workspace A's mentions, unread channels, threads, or transcripts never flash or get
+    /// summarized in Workspace B.
+    pub fn clear_for_workspace(&mut self, cx: &mut Context<Self>) {
+        let now = slackless_core::types::time::now_epoch_secs();
+        self.briefing = CatchUpBriefing::empty(self.window, now);
+        self.loading = false;
+        self.error = None;
+        cx.notify();
+    }
+
     pub fn select_window(&mut self, window: CatchUpWindow, cx: &mut Context<Self>) {
         if self.window != window {
             self.window = window;

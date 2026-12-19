@@ -250,6 +250,27 @@ impl NewMessageView {
         cx.notify();
     }
 
+    /// Clear workspace-scoped recipients, `To:` query, and draft text/attachments on a workspace
+    /// switch without stealing window focus.
+    pub fn clear_for_workspace(
+        &mut self,
+        fixtures: Arc<Fixtures>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.fixtures = fixtures.clone();
+        self.query.clear();
+        self.selected = 0;
+        self.picked.clear();
+        self.to
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.composer.update(cx, |composer, cx| {
+            composer.set_fixtures(fixtures, cx);
+            composer.load_draft("", cx);
+        });
+        cx.notify();
+    }
+
     /// Live refresh: match the query against the conversations and people in `fixtures`.
     pub fn set_fixtures(&mut self, fixtures: Arc<Fixtures>, cx: &mut Context<Self>) {
         self.fixtures = fixtures.clone();

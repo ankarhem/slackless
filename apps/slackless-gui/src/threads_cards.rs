@@ -8,7 +8,8 @@
 //! A thread is followed when the signed-in user is among its repliers or authored its root -
 //! the store-side rule Slack's own list answers server-side.
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -33,8 +34,8 @@ use crate::actions::{self, ActionHandler, ActionSet, MenuOrigin};
 use crate::avatars::conversation_avatar;
 use crate::composer::Composer;
 use crate::fixtures::Fixtures;
-use crate::messages::{LinkHandler, message_row_linked, same_group};
-use crate::threads_view::{ThreadsEvent, ThreadsView};
+use crate::messages::{BodyCache, LinkHandler, message_row_in_thread_cached, same_group};
+use crate::threads_view::{ThreadsEvent, ThreadsFilter, ThreadsView};
 
 /// How many latest replies a collapsed card shows, matching Slack's Threads view.
 const SHOWN_REPLIES: usize = 2;
@@ -70,7 +71,7 @@ pub struct ThreadCard {
 
 impl ThreadCard {
     /// Slack's card order: unread threads first, then latest activity.
-    fn sort_key(&self) -> (bool, Ts) {
+    pub(crate) fn sort_key(&self) -> (bool, Ts) {
         (
             self.unread > 0,
             self.root
@@ -457,17 +458,205 @@ fn format_name_list(names: &[&str]) -> String {
     }
 }
 
+/// Flattened virtualized row descriptors for [`ThreadsView`]'s GPUI `ListState`.
+#[derive(Clone)]
+pub(crate) enum ThreadRow {
+    CardHeader {
+        card_ix: usize,
+        channel: ChannelId,
+        thread_ts: Ts,
+        is_first_card: bool,
+    },
+    RootMessage {
+        card_ix: usize,
+        channel: ChannelId,
+        thread_ts: Ts,
+        message: Rc<Message>,
+    },
+    ExpandBar {
+        channel: ChannelId,
+        thread_ts: Ts,
+        hidden: u32,
+    },
+    NewDivider {
+        channel: ChannelId,
+        thread_ts: Ts,
+    },
+    ReplyMessage {
+        card_ix: usize,
+        channel: ChannelId,
+        thread_ts: Ts,
+        message: Rc<Message>,
+        grouped: bool,
+    },
+    ReplyFooter {
+        channel: ChannelId,
+        thread_ts: Ts,
+        is_last_card: bool,
+    },
+}
+
+/// Logical row identity used to compute minimal `ListState::splice` diffs.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum ThreadRowKey {
+    CardHeader(ChannelId, Ts),
+    RootMessage(ChannelId, Ts),
+    ExpandBar(ChannelId, Ts),
+    NewDivider(ChannelId, Ts),
+    ReplyMessage(ChannelId, Ts, Ts),
+    ReplyFooter(ChannelId, Ts),
+}
+
+impl ThreadRow {
+    pub(crate) fn key(&self) -> ThreadRowKey {
+        match self {
+            Self::CardHeader {
+                channel, thread_ts, ..
+            } => ThreadRowKey::CardHeader(channel.clone(), thread_ts.clone()),
+            Self::RootMessage {
+                channel, thread_ts, ..
+            } => ThreadRowKey::RootMessage(channel.clone(), thread_ts.clone()),
+            Self::ExpandBar {
+                channel, thread_ts, ..
+            } => ThreadRowKey::ExpandBar(channel.clone(), thread_ts.clone()),
+            Self::NewDivider { channel, thread_ts } => {
+                ThreadRowKey::NewDivider(channel.clone(), thread_ts.clone())
+            }
+            Self::ReplyMessage {
+                channel,
+                thread_ts,
+                message,
+                ..
+            } => ThreadRowKey::ReplyMessage(channel.clone(), thread_ts.clone(), message.ts.clone()),
+            Self::ReplyFooter {
+                channel, thread_ts, ..
+            } => ThreadRowKey::ReplyFooter(channel.clone(), thread_ts.clone()),
+        }
+    }
+}
+
+pub(crate) type ThreadMessageReuseMap = HashMap<(ChannelId, Ts, Ts), Rc<Message>>;
+
+/// Flatten filtered [`ThreadCard`]s into virtualized rows, reusing existing `Rc<Message>`
+/// allocations when `reused` is provided so [`BodyCache`] hits across structural updates.
+pub(crate) fn build_thread_rows(
+    cards: &[ThreadCard],
+    filter: ThreadsFilter,
+    expanded: &HashSet<(ChannelId, Ts)>,
+    reused: Option<&ThreadMessageReuseMap>,
+) -> Vec<ThreadRow> {
+    let filtered: Vec<(usize, &ThreadCard)> = cards
+        .iter()
+        .enumerate()
+        .filter(|(_, card)| match filter {
+            ThreadsFilter::All => true,
+            ThreadsFilter::Messages => card.list_item.is_none(),
+            ThreadsFilter::ListItems => card.list_item.is_some(),
+        })
+        .collect();
+    let total_cards = filtered.len();
+    let mut rows = Vec::with_capacity(total_cards * 5);
+    for (vis_ix, (card_ix, card)) in filtered.into_iter().enumerate() {
+        let is_first_card = vis_ix == 0;
+        let is_last_card = vis_ix + 1 == total_cards;
+        rows.push(ThreadRow::CardHeader {
+            card_ix,
+            channel: card.channel.clone(),
+            thread_ts: card.thread_ts.clone(),
+            is_first_card,
+        });
+        let root_rc = reused
+            .and_then(|map| {
+                map.get(&(
+                    card.channel.clone(),
+                    card.thread_ts.clone(),
+                    card.root.ts.clone(),
+                ))
+                .cloned()
+            })
+            .unwrap_or_else(|| Rc::new(card.root.clone()));
+        rows.push(ThreadRow::RootMessage {
+            card_ix,
+            channel: card.channel.clone(),
+            thread_ts: card.thread_ts.clone(),
+            message: root_rc,
+        });
+
+        let is_expanded = !expanded.is_empty()
+            && expanded.contains(&(card.channel.clone(), card.thread_ts.clone()));
+        let shown: &[Message] = if is_expanded || card.replies.len() <= SHOWN_REPLIES {
+            &card.replies
+        } else {
+            let start = card.replies.len() - SHOWN_REPLIES;
+            &card.replies[start..]
+        };
+        let hidden = if is_expanded {
+            0
+        } else {
+            card.reply_total.saturating_sub(shown.len() as u32)
+        };
+        if hidden > 0 {
+            rows.push(ThreadRow::ExpandBar {
+                channel: card.channel.clone(),
+                thread_ts: card.thread_ts.clone(),
+                hidden,
+            });
+        }
+
+        let mut prev_reply: Option<&Message> = None;
+        let mut drew_new_divider = false;
+        for reply in shown {
+            let is_unread = card.last_read.as_ref().is_some_and(|read| reply.ts > *read);
+            if is_unread && !drew_new_divider {
+                drew_new_divider = true;
+                prev_reply = None;
+                rows.push(ThreadRow::NewDivider {
+                    channel: card.channel.clone(),
+                    thread_ts: card.thread_ts.clone(),
+                });
+            }
+            let grouped = prev_reply.is_some_and(|prev| same_group(prev, reply));
+            prev_reply = Some(reply);
+            let reply_rc = reused
+                .and_then(|map| {
+                    map.get(&(
+                        card.channel.clone(),
+                        card.thread_ts.clone(),
+                        reply.ts.clone(),
+                    ))
+                    .cloned()
+                })
+                .unwrap_or_else(|| Rc::new(reply.clone()));
+            rows.push(ThreadRow::ReplyMessage {
+                card_ix,
+                channel: card.channel.clone(),
+                thread_ts: card.thread_ts.clone(),
+                message: reply_rc,
+                grouped,
+            });
+        }
+
+        rows.push(ThreadRow::ReplyFooter {
+            channel: card.channel.clone(),
+            thread_ts: card.thread_ts.clone(),
+            is_last_card,
+        });
+    }
+    rows
+}
+
 struct ThreadMsgRenderArgs<'a> {
     fixtures: &'a Arc<Fixtures>,
+    body_cache: &'a RefCell<BodyCache>,
     card: &'a ThreadCard,
-    msg: &'a Message,
+    msg: &'a Rc<Message>,
     key: String,
     msg_group: SharedString,
     grouped: Option<SharedString>,
     is_first_in_card: bool,
     saved_set: &'a HashSet<Ts>,
     quick_reactions: &'a Rc<Vec<String>>,
-    editing: Option<&'a (ChannelId, Ts, Entity<TextareaState>)>,
+    editing: Option<(&'a ChannelId, &'a Ts, &'a Entity<TextareaState>)>,
     links: &'a LinkHandler,
 }
 
@@ -480,6 +669,7 @@ fn render_thread_message(
 ) -> AnyElement {
     let ThreadMsgRenderArgs {
         fixtures,
+        body_cache,
         card,
         msg,
         key,
@@ -560,7 +750,20 @@ fn render_thread_message(
         pinned: msg.pinned_to.contains(&card.channel),
         in_thread: msg.ts != card.thread_ts,
     };
-    let row_body = message_row_linked(fixtures, msg, Some(&handler), Some(links), grouped, cx);
+    let row_body = message_row_in_thread_cached(
+        fixtures,
+        Some(&card.channel),
+        msg,
+        body_cache,
+        None,
+        Some(&handler),
+        Some(links),
+        None,
+        None,
+        None,
+        grouped,
+        cx,
+    );
     let quick = Rc::clone(quick_reactions);
     let hover_fixtures = fixtures.clone();
     let menu_handler = handler.clone();
@@ -602,319 +805,446 @@ fn render_thread_message(
     .into_any_element()
 }
 
-pub(super) struct ThreadCardRenderArgs<'a> {
+pub(crate) struct ThreadRowRenderArgs<'a> {
     pub fixtures: &'a Arc<Fixtures>,
-    pub ix: usize,
-    pub card: &'a ThreadCard,
-    pub participants: SharedString,
-    pub active: bool,
-    pub expanded: bool,
+    pub body_cache: &'a RefCell<BodyCache>,
+    pub cards: &'a [ThreadCard],
+    pub participant_summaries: &'a [SharedString],
+    pub row: &'a ThreadRow,
+    pub active: Option<&'a (ChannelId, Ts)>,
     pub saved_set: &'a HashSet<Ts>,
     pub quick_reactions: &'a Rc<Vec<String>>,
-    pub editing: Option<&'a (ChannelId, Ts, Entity<TextareaState>)>,
+    pub editing: Option<(&'a ChannelId, &'a Ts, &'a Entity<TextareaState>)>,
     pub composer: &'a Entity<Composer>,
 }
 
-/// One followed thread group matching official Slack's Threads view:
-/// 1. Channel header + participants subtitle above the card (click opens thread in channel)
-/// 2. Rounded bordered card containing:
-///    - Root message (with full hover actions, reactions, context menu, and inline edit)
-///    - Clickable blue `"Show N more replies"` link when replies are hidden
-///    - Latest replies (or all replies when expanded), with consecutive same-author grouping
-///      and full hover actions, reactions, context menu, and inline edit
-///    - Bordered reply composer (`Composer` with `"Also send to #channel"` when active, or a
-///      matching bordered `"Reply..."` box that activates & focuses it on click).
-pub(super) fn card_view(
-    args: ThreadCardRenderArgs<'_>,
+/// Render one flattened virtualized row of [`ThreadsView`], preserving the continuous rounded
+/// bordered card layout across `CardHeader`, `RootMessage`, `ExpandBar`, `NewDivider`,
+/// `ReplyMessage`, and `ReplyFooter` rows.
+pub(crate) fn render_thread_row(
+    args: ThreadRowRenderArgs<'_>,
     cx: &mut Context<ThreadsView>,
 ) -> AnyElement {
-    let ThreadCardRenderArgs {
+    let ThreadRowRenderArgs {
         fixtures,
-        ix,
-        card,
-        participants,
+        body_cache,
+        cards,
+        participant_summaries,
+        row,
         active,
-        expanded,
         saved_set,
         quick_reactions,
         editing,
         composer,
     } = args;
     let theme = cx.theme();
-    let (border, muted, background, link, danger, danger_foreground, success) = (
+    let (border, muted, background, foreground, link, danger, danger_foreground, success) = (
         theme.border,
         theme.muted_foreground,
         theme.background,
+        theme.foreground,
         theme.link,
         theme.danger,
         theme.danger_foreground,
         theme.success,
     );
-    let conversation = fixtures.conversation(&card.channel);
-    let kind = conversation.map(|c| c.kind());
-    let raw_label = conversation
-        .map(|c| fixtures.conversation_label(c))
-        .unwrap_or_else(|| card.channel.to_string());
-    let channel_name = if let Some(meta) = &card.list_item {
-        format!("{} · {}", meta.list_title, meta.item_title)
-    } else {
-        match kind {
-            Some(ConversationKind::PublicChannel) | Some(ConversationKind::PrivateChannel) => {
-                raw_label.trim_start_matches("# ").to_owned()
-            }
-            _ => raw_label,
-        }
-    };
-    let is_list_item = card.list_item.is_some();
-    let badge = if is_list_item {
-        Icon::new(IconName::ListChecks)
-            .text_color(success)
-            .size(px(15.))
-            .into_any_element()
-    } else {
-        match kind {
-            Some(ConversationKind::Im) | Some(ConversationKind::Mpim) => conversation
-                .map(|c| conversation_avatar(fixtures, c, 18., background, cx).into_any_element())
-                .unwrap_or_else(|| div().into_any_element()),
-            Some(ConversationKind::PrivateChannel) => Icon::new(IconName::Lock)
-                .text_color(theme.foreground)
-                .size(px(14.))
-                .into_any_element(),
-            _ => Icon::new(IconName::Hash)
-                .text_color(theme.foreground)
-                .size(px(14.))
-                .into_any_element(),
-        }
-    };
-    let open = (card.channel.clone(), card.thread_ts.clone());
-    let open_list_item = card
-        .list_item
-        .as_ref()
-        .map(|m| (m.list_id.clone(), m.record_id.clone()));
 
-    let shown: &[Message] = if expanded || card.replies.len() <= SHOWN_REPLIES {
-        &card.replies
-    } else {
-        let start = card.replies.len() - SHOWN_REPLIES;
-        &card.replies[start..]
-    };
-    let hidden = if expanded {
-        0
-    } else {
-        card.reply_total.saturating_sub(shown.len() as u32)
-    };
-
-    let view = cx.entity();
-    let links: LinkHandler = Rc::new(move |target, _window, cx| {
-        view.update(cx, |_, cx| cx.emit(ThreadsEvent::OpenLink(target.clone())));
-    });
-
-    let root_row = render_thread_message(
-        ThreadMsgRenderArgs {
-            fixtures,
-            card,
-            msg: &card.root,
-            key: format!("thread-{ix}-root-{}", card.root.ts.as_str()),
-            msg_group: SharedString::from(format!("thread-{ix}-root")),
-            grouped: None,
-            is_first_in_card: true,
-            saved_set,
-            quick_reactions,
-            editing,
-            links: &links,
-        },
-        cx,
-    );
-
-    let expand_key = (card.channel.clone(), card.thread_ts.clone());
-    let mut prev_reply: Option<&Message> = None;
-    let mut drew_new_divider = false;
-    let mut reply_rows: Vec<AnyElement> = Vec::with_capacity(shown.len() + 1);
-    for (r_ix, reply) in shown.iter().enumerate() {
-        let is_unread = card.last_read.as_ref().is_some_and(|read| reply.ts > *read);
-        if is_unread && !drew_new_divider {
-            drew_new_divider = true;
-            prev_reply = None;
-            reply_rows.push(
-                div()
-                    .px_4()
-                    .child(crate::messages::new_messages_divider(cx))
-                    .into_any_element(),
-            );
-        }
-        let msg_group = SharedString::from(format!("thread-{ix}-reply-{r_ix}"));
-        let grouped = prev_reply
-            .filter(|prev| same_group(prev, reply))
-            .map(|_| msg_group.clone());
-        prev_reply = Some(reply);
-        reply_rows.push(render_thread_message(
-            ThreadMsgRenderArgs {
-                fixtures,
-                card,
-                msg: reply,
-                key: format!("thread-{ix}-reply-{}-{}", r_ix, reply.ts.as_str()),
-                msg_group,
-                grouped,
-                is_first_in_card: false,
-                saved_set,
-                quick_reactions,
-                editing,
-                links: &links,
-            },
-            cx,
-        ));
-    }
-
-    let mark_key = (card.channel.clone(), card.thread_ts.clone());
-    let header = h_flex()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .mb_2()
-        .child(
-            v_flex()
-                .id(("thread-card-head", ix))
-                .min_w_0()
-                .flex_1()
-                .gap_0p5()
-                .cursor_pointer()
-                .on_click(cx.listener(move |_, _, _, cx| {
-                    if let Some((list_id, record_id)) = &open_list_item {
-                        cx.emit(ThreadsEvent::OpenListItem {
-                            list_id: list_id.clone(),
-                            record_id: record_id.clone(),
-                        });
-                    } else {
-                        cx.emit(ThreadsEvent::Open {
-                            channel: open.0.clone(),
-                            thread_ts: open.1.clone(),
-                        });
+    match row {
+        ThreadRow::CardHeader {
+            card_ix,
+            is_first_card,
+            ..
+        } => {
+            let Some(card) = cards.get(*card_ix) else {
+                return div().into_any_element();
+            };
+            let participants = participant_summaries
+                .get(*card_ix)
+                .cloned()
+                .unwrap_or_default();
+            let conversation = fixtures.conversation(&card.channel);
+            let kind = conversation.map(|c| c.kind());
+            let raw_label = conversation
+                .map(|c| fixtures.conversation_label(c))
+                .unwrap_or_else(|| card.channel.to_string());
+            let channel_name = if let Some(meta) = &card.list_item {
+                format!("{} · {}", meta.list_title, meta.item_title)
+            } else {
+                match kind {
+                    Some(ConversationKind::PublicChannel)
+                    | Some(ConversationKind::PrivateChannel) => {
+                        raw_label.trim_start_matches("# ").to_owned()
                     }
-                }))
+                    _ => raw_label,
+                }
+            };
+            let is_list_item = card.list_item.is_some();
+            let badge = if is_list_item {
+                Icon::new(IconName::ListChecks)
+                    .text_color(success)
+                    .size(px(15.))
+                    .into_any_element()
+            } else {
+                match kind {
+                    Some(ConversationKind::Im) | Some(ConversationKind::Mpim) => conversation
+                        .map(|c| {
+                            conversation_avatar(fixtures, c, 18., background, cx).into_any_element()
+                        })
+                        .unwrap_or_else(|| div().into_any_element()),
+                    Some(ConversationKind::PrivateChannel) => Icon::new(IconName::Lock)
+                        .text_color(foreground)
+                        .size(px(14.))
+                        .into_any_element(),
+                    _ => Icon::new(IconName::Hash)
+                        .text_color(foreground)
+                        .size(px(14.))
+                        .into_any_element(),
+                }
+            };
+            let open = (card.channel.clone(), card.thread_ts.clone());
+            let open_list_item = card
+                .list_item
+                .as_ref()
+                .map(|m| (m.list_id.clone(), m.record_id.clone()));
+            let mark_key = (card.channel.clone(), card.thread_ts.clone());
+            let head_id = SharedString::from(format!(
+                "thread-card-head-{}-{}",
+                card.channel.as_str(),
+                card.thread_ts.as_str()
+            ));
+            let mark_id = SharedString::from(format!(
+                "thread-mark-read-{}-{}",
+                card.channel.as_str(),
+                card.thread_ts.as_str()
+            ));
+
+            div()
+                .w_full()
+                .px_5()
+                .when(*is_first_card, |el| el.pt_4())
+                .when(!*is_first_card, |el| el.pt_6())
                 .child(
                     h_flex()
                         .items_center()
-                        .gap_1p5()
-                        .child(badge)
-                        .when(is_list_item, |head| {
-                            head.child(
-                                div()
-                                    .rounded_sm()
-                                    .bg(success.opacity(0.14))
-                                    .px_1p5()
-                                    .py(px(1.))
-                                    .text_size(px(10.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(success)
-                                    .child("List item"),
-                            )
-                        })
+                        .justify_between()
+                        .gap_2()
+                        .mb_2()
                         .child(
-                            div()
-                                .text_size(px(15.))
-                                .font_weight(FontWeight::BOLD)
-                                .hover(|el| el.underline())
-                                .child(channel_name),
+                            v_flex()
+                                .id(head_id)
+                                .min_w_0()
+                                .flex_1()
+                                .gap_0p5()
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    if let Some((list_id, record_id)) = &open_list_item {
+                                        cx.emit(ThreadsEvent::OpenListItem {
+                                            list_id: list_id.clone(),
+                                            record_id: record_id.clone(),
+                                        });
+                                    } else {
+                                        cx.emit(ThreadsEvent::Open {
+                                            channel: open.0.clone(),
+                                            thread_ts: open.1.clone(),
+                                        });
+                                    }
+                                }))
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(badge)
+                                        .when(is_list_item, |head| {
+                                            head.child(
+                                                div()
+                                                    .rounded_sm()
+                                                    .bg(success.opacity(0.14))
+                                                    .px_1p5()
+                                                    .py(px(1.))
+                                                    .text_size(px(10.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(success)
+                                                    .child("List item"),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .text_size(px(15.))
+                                                .font_weight(FontWeight::BOLD)
+                                                .hover(|el| el.underline())
+                                                .child(channel_name),
+                                        )
+                                        .when(card.unread > 0, |head| {
+                                            head.child(
+                                                div()
+                                                    .rounded_full()
+                                                    .bg(danger)
+                                                    .text_xs()
+                                                    .px_1p5()
+                                                    .text_color(danger_foreground)
+                                                    .child(card.unread.to_string()),
+                                            )
+                                        }),
+                                )
+                                .when(!participants.is_empty(), |head| {
+                                    head.child(
+                                        div().text_xs().text_color(muted).child(participants),
+                                    )
+                                }),
                         )
-                        .when(card.unread > 0, |head| {
-                            head.child(
-                                div()
-                                    .rounded_full()
-                                    .bg(danger)
-                                    .text_xs()
-                                    .px_1p5()
-                                    .text_color(danger_foreground)
-                                    .child(card.unread.to_string()),
+                        .when(card.unread > 0, |row| {
+                            row.child(
+                                Button::new(mark_id)
+                                    .outline()
+                                    .with_size(Size::XSmall)
+                                    .label("Mark as read")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.mark_card_read(
+                                            mark_key.0.clone(),
+                                            mark_key.1.clone(),
+                                            cx,
+                                        );
+                                    })),
                             )
                         }),
                 )
-                .when(!participants.is_empty(), |head| {
-                    head.child(div().text_xs().text_color(muted).child(participants))
-                }),
-        )
-        .when(card.unread > 0, |row| {
-            row.child(
-                Button::new(("thread-mark-read", ix))
-                    .outline()
-                    .with_size(Size::XSmall)
-                    .label("Mark as read")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.mark_card_read(mark_key.0.clone(), mark_key.1.clone(), cx);
-                    })),
-            )
-        });
-
-    let reply_key = (card.channel.clone(), card.thread_ts.clone());
-    let reply_footer = if active {
-        div().mt_2().child(composer.clone()).into_any_element()
-    } else {
-        h_flex()
-            .id(("thread-reply-bar", ix))
-            .mx_4()
-            .mt_2()
-            .px_3()
-            .py_2()
-            .h(px(40.))
-            .items_center()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(border)
-            .cursor_text()
-            .text_sm()
-            .text_color(muted)
-            .hover(|bar| bar.border_color(muted))
-            .child("Reply...")
-            .on_click(cx.listener(move |this, _, window: &mut Window, cx| {
-                // The thread this bar was drawn for, wherever re-sorting has moved its card.
-                this.activate_thread(&reply_key.0, &reply_key.1, window, cx);
-            }))
-            .into_any_element()
-    };
-
-    let card_box = v_flex()
-        .min_w_0()
-        .rounded(px(12.))
-        .border_1()
-        .border_color(border)
-        .bg(background)
-        .pt_3()
-        .when(!active, |box_el| box_el.pb_3())
-        .child(root_row)
-        .when(hidden > 0, |box_el| {
-            let label = if hidden == 1 {
+                .into_any_element()
+        }
+        ThreadRow::RootMessage {
+            card_ix, message, ..
+        } => {
+            let Some(card) = cards.get(*card_ix) else {
+                return div().into_any_element();
+            };
+            let view = cx.entity();
+            let links: LinkHandler = Rc::new(move |target, _window, cx| {
+                view.update(cx, |_, cx| cx.emit(ThreadsEvent::OpenLink(target.clone())));
+            });
+            let key = format!(
+                "thread-root-{}-{}",
+                card.channel.as_str(),
+                message.ts.as_str()
+            );
+            let msg_group = SharedString::from(format!(
+                "thread-root-grp-{}-{}",
+                card.channel.as_str(),
+                message.ts.as_str()
+            ));
+            let root_row = render_thread_message(
+                ThreadMsgRenderArgs {
+                    fixtures,
+                    body_cache,
+                    card,
+                    msg: message,
+                    key,
+                    msg_group,
+                    grouped: None,
+                    is_first_in_card: true,
+                    saved_set,
+                    quick_reactions,
+                    editing,
+                    links: &links,
+                },
+                cx,
+            );
+            div()
+                .w_full()
+                .px_5()
+                .child(
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .bg(background)
+                        .border_t_1()
+                        .border_l_1()
+                        .border_r_1()
+                        .border_color(border)
+                        .rounded_tl(px(12.))
+                        .rounded_tr(px(12.))
+                        .pt_3()
+                        .child(root_row),
+                )
+                .into_any_element()
+        }
+        ThreadRow::ExpandBar {
+            channel,
+            thread_ts,
+            hidden,
+        } => {
+            let label = if *hidden == 1 {
                 "Show 1 more reply".to_owned()
             } else {
                 format!("Show {hidden} more replies")
             };
-            box_el.child(
+            let expand_key = (channel.clone(), thread_ts.clone());
+            let expand_id = SharedString::from(format!(
+                "thread-expand-{}-{}",
+                channel.as_str(),
+                thread_ts.as_str()
+            ));
+            div()
+                .w_full()
+                .px_5()
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .bg(background)
+                        .border_l_1()
+                        .border_r_1()
+                        .border_color(border)
+                        .child(
+                            div()
+                                .id(expand_id)
+                                .px_4()
+                                .pt_2()
+                                .pb_1()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(link)
+                                .cursor_pointer()
+                                .hover(|el| el.underline())
+                                .child(label)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.expand(expand_key.0.clone(), expand_key.1.clone(), cx);
+                                })),
+                        ),
+                )
+                .into_any_element()
+        }
+        ThreadRow::NewDivider { .. } => div()
+            .w_full()
+            .px_5()
+            .child(
                 div()
-                    .id(("thread-expand", ix))
+                    .w_full()
+                    .min_w_0()
+                    .bg(background)
+                    .border_l_1()
+                    .border_r_1()
+                    .border_color(border)
                     .px_4()
-                    .pt_2()
-                    .pb_1()
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(link)
-                    .cursor_pointer()
-                    .hover(|el| el.underline())
-                    .child(label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.expand(expand_key.0.clone(), expand_key.1.clone(), cx);
-                    })),
+                    .pt_1()
+                    .child(crate::messages::new_messages_divider(cx)),
             )
-        })
-        .when(!reply_rows.is_empty(), |box_el| {
-            box_el.child(v_flex().pt_1().gap_1().children(reply_rows))
-        })
-        .child(reply_footer);
-
-    v_flex()
-        .id(("thread-card", ix))
-        .w_full()
-        .flex_none()
-        .child(header)
-        .child(card_box)
-        .into_any_element()
+            .into_any_element(),
+        ThreadRow::ReplyMessage {
+            card_ix,
+            message,
+            grouped,
+            ..
+        } => {
+            let Some(card) = cards.get(*card_ix) else {
+                return div().into_any_element();
+            };
+            let view = cx.entity();
+            let links: LinkHandler = Rc::new(move |target, _window, cx| {
+                view.update(cx, |_, cx| cx.emit(ThreadsEvent::OpenLink(target.clone())));
+            });
+            let msg_group = SharedString::from(format!(
+                "thread-reply-grp-{}-{}-{}",
+                card.channel.as_str(),
+                card.thread_ts.as_str(),
+                message.ts.as_str()
+            ));
+            let key = format!(
+                "thread-reply-{}-{}-{}",
+                card.channel.as_str(),
+                card.thread_ts.as_str(),
+                message.ts.as_str()
+            );
+            let grouped_arg = grouped.then(|| msg_group.clone());
+            let reply_row = render_thread_message(
+                ThreadMsgRenderArgs {
+                    fixtures,
+                    body_cache,
+                    card,
+                    msg: message,
+                    key,
+                    msg_group,
+                    grouped: grouped_arg,
+                    is_first_in_card: false,
+                    saved_set,
+                    quick_reactions,
+                    editing,
+                    links: &links,
+                },
+                cx,
+            );
+            div()
+                .w_full()
+                .px_5()
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .bg(background)
+                        .border_l_1()
+                        .border_r_1()
+                        .border_color(border)
+                        .pt_1()
+                        .child(reply_row),
+                )
+                .into_any_element()
+        }
+        ThreadRow::ReplyFooter {
+            channel,
+            thread_ts,
+            is_last_card,
+        } => {
+            let is_active = active.is_some_and(|(ch, ts)| *ch == *channel && *ts == *thread_ts);
+            let reply_key = (channel.clone(), thread_ts.clone());
+            let bar_id = SharedString::from(format!(
+                "thread-reply-bar-{}-{}",
+                channel.as_str(),
+                thread_ts.as_str()
+            ));
+            let reply_footer = if is_active {
+                div().mt_2().child(composer.clone()).into_any_element()
+            } else {
+                h_flex()
+                    .id(bar_id)
+                    .mx_4()
+                    .mt_2()
+                    .px_3()
+                    .py_2()
+                    .h(px(40.))
+                    .items_center()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(border)
+                    .cursor_text()
+                    .text_sm()
+                    .text_color(muted)
+                    .hover(|bar| bar.border_color(muted))
+                    .child("Reply...")
+                    .on_click(cx.listener(move |this, _, window: &mut Window, cx| {
+                        // The thread this bar was drawn for, wherever re-sorting has moved its card.
+                        this.activate_thread(&reply_key.0, &reply_key.1, window, cx);
+                    }))
+                    .into_any_element()
+            };
+            div()
+                .w_full()
+                .px_5()
+                .when(*is_last_card, |el| el.pb_4())
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .bg(background)
+                        .border_b_1()
+                        .border_l_1()
+                        .border_r_1()
+                        .border_color(border)
+                        .rounded_bl(px(12.))
+                        .rounded_br(px(12.))
+                        .when(!is_active, |box_el| box_el.pb_3())
+                        .child(reply_footer),
+                )
+                .into_any_element()
+        }
+    }
 }
 
 #[cfg(test)]

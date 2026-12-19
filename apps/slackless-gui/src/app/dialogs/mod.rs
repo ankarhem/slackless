@@ -109,6 +109,13 @@ impl App {
             self.color_mode = Some(settings.mode);
             self.remember_all_workspaces(&COLOR_MODE, &settings.mode, cx);
         }
+        let palette_changed = match self.saved_settings.as_ref() {
+            Some(prev) => prev.palette != settings.palette,
+            None => self.applied_theme.1 != settings.palette,
+        };
+        if palette_changed {
+            self.ws.explicit_palette = Some(settings.palette);
+        }
         let theme_key = (
             theme,
             settings.palette,

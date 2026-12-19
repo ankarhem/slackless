@@ -19,7 +19,9 @@
 //! emits `UnreadsEvent::OpenConversation(ChannelId)` / `OpenLink(LinkTarget)`
 //! / `MarkRead { channel, ts }` / `MarkAllRead`
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -31,19 +33,19 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     Anchor, AnyElement, App, AppContext as _, Context, Entity, EventEmitter, Focusable as _,
-    FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _,
-    Render, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
-    Window, div, px,
+    FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, ListAlignment, ListState,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window, div, list, px,
 };
 use slackless_core::NotifyLevel;
 use slackless_core::store::Store;
-use slackless_core::types::{ChannelId, ConversationKind, Message, TeamId, Ts};
+use slackless_core::types::{ChannelId, ConversationKind, Message, TeamId, Ts, UserId};
 
 use crate::actions::{self, ActionHandler, ActionSet, MenuOrigin, MessageAction};
 use crate::avatars::conversation_avatar;
 use crate::fixtures::Fixtures;
 use crate::messages::{
-    LinkHandler, LinkTarget, day_label, message_row_linked, reply_bar, same_group,
+    BodyCache, LinkHandler, LinkTarget, day_label, message_row_linked_cached, reply_bar, same_group,
 };
 use crate::sidebar::mentions_user;
 
@@ -138,10 +140,22 @@ pub fn local_groups(fixtures: &Fixtures, order: &[ChannelId]) -> Vec<UnreadGroup
 /// read cursor, its newest message (`client.counts`) and its mention count. A channel whose
 /// stored rows lag behind `latest` still groups - its card asks for the conversation to be
 /// opened - and the read cursor still moves to `latest`.
+#[cfg(test)]
 pub fn store_groups(
     store: &Store,
     team: &TeamId,
     targets: &[(ChannelId, Option<Ts>, Option<Ts>, u32)],
+) -> Vec<UnreadGroup> {
+    store_groups_for_user(store, team, targets, None)
+}
+
+/// Like [`store_groups`], excluding messages authored by `self_user` consistently with
+/// [`local_groups`].
+pub fn store_groups_for_user(
+    store: &Store,
+    team: &TeamId,
+    targets: &[(ChannelId, Option<Ts>, Option<Ts>, u32)],
+    self_user: Option<&UserId>,
 ) -> Vec<UnreadGroup> {
     let mut groups = Vec::new();
     for (channel, last_read, latest, mention_count) in targets {
@@ -150,7 +164,11 @@ pub fn store_groups(
         };
         let messages: Vec<Message> = rows
             .iter()
-            .filter(|row| !row.deleted && unread_row(&row.message, last_read.as_ref()))
+            .filter(|row| {
+                !row.deleted
+                    && unread_row(&row.message, last_read.as_ref())
+                    && !self_user.is_some_and(|me| row.message.user.as_ref() == Some(me))
+            })
             .map(|row| row.message.clone())
             .collect();
         // `latest` at or behind the cursor means Slack itself counts nothing unread there.
@@ -316,6 +334,168 @@ struct QuickReply {
     _subscription: Subscription,
 }
 
+/// Overdraw px for `UnreadsView`'s virtualized GPUI `ListState`.
+const LIST_OVERDRAW: f32 = 400.;
+
+/// Flattened virtualized row descriptors for [`UnreadsView`]'s GPUI `ListState`.
+#[derive(Clone)]
+enum UnreadRow {
+    Header {
+        group_ix: usize,
+        channel: ChannelId,
+    },
+    DateDivider {
+        channel: ChannelId,
+        day: String,
+        first_in_group: bool,
+    },
+    Message {
+        channel: ChannelId,
+        message: Rc<Message>,
+        grouped: bool,
+        keep_inside: bool,
+        first_in_group: bool,
+        last_in_group: bool,
+    },
+    Placeholder {
+        group_ix: usize,
+        channel: ChannelId,
+    },
+    ReplyBox {
+        group_ix: usize,
+        channel: ChannelId,
+    },
+    Footer,
+}
+
+/// Logical row identity used to compute minimal `ListState::splice` diffs.
+#[derive(Clone, PartialEq, Eq)]
+enum UnreadRowKey {
+    Header(ChannelId),
+    DateDivider(ChannelId, String),
+    Message(ChannelId, Ts),
+    Placeholder(ChannelId),
+    ReplyBox(ChannelId),
+    Footer,
+}
+
+impl UnreadRow {
+    fn key(&self) -> UnreadRowKey {
+        match self {
+            Self::Header { channel, .. } => UnreadRowKey::Header(channel.clone()),
+            Self::DateDivider { channel, day, .. } => {
+                UnreadRowKey::DateDivider(channel.clone(), day.clone())
+            }
+            Self::Message {
+                channel, message, ..
+            } => UnreadRowKey::Message(channel.clone(), message.ts.clone()),
+            Self::Placeholder { channel, .. } => UnreadRowKey::Placeholder(channel.clone()),
+            Self::ReplyBox { channel, .. } => UnreadRowKey::ReplyBox(channel.clone()),
+            Self::Footer => UnreadRowKey::Footer,
+        }
+    }
+}
+
+fn diff_row_keys<K: PartialEq>(old: &[K], new: &[K]) -> Vec<(Range<usize>, usize)> {
+    if old.len() == new.len() && old.iter().zip(new.iter()).all(|(a, b)| a == b) {
+        return Vec::new();
+    }
+    let start = old
+        .iter()
+        .zip(new.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let max_suffix = (old.len() - start).min(new.len() - start);
+    let suffix = old[old.len() - max_suffix..]
+        .iter()
+        .rev()
+        .zip(new[new.len() - max_suffix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let old_end = old.len() - suffix;
+    let new_end = new.len() - suffix;
+    if start < old_end || start < new_end {
+        vec![(start..old_end, new_end - start)]
+    } else {
+        Vec::new()
+    }
+}
+
+fn build_unread_rows(
+    groups: &[UnreadGroup],
+    collapsed: &HashSet<ChannelId>,
+    replying_channel: Option<&ChannelId>,
+    reused: Option<&HashMap<(ChannelId, Ts), Rc<Message>>>,
+) -> (Vec<UnreadRow>, Vec<usize>) {
+    if groups.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut rows = Vec::new();
+    let mut header_rows = Vec::with_capacity(groups.len());
+    for (group_ix, group) in groups.iter().enumerate() {
+        header_rows.push(rows.len());
+        rows.push(UnreadRow::Header {
+            group_ix,
+            channel: group.channel.clone(),
+        });
+        if collapsed.contains(&group.channel) {
+            continue;
+        }
+        if group.messages.is_empty() {
+            rows.push(UnreadRow::Placeholder {
+                group_ix,
+                channel: group.channel.clone(),
+            });
+        } else {
+            let mut prev_day: Option<String> = None;
+            let mut prev_msg: Option<&Message> = None;
+            for (m_ix, message) in group.messages.iter().enumerate() {
+                let day = day_label(&message.ts);
+                let date_break = match prev_day.as_deref() {
+                    None => day != "Today",
+                    Some(prev) => prev != day,
+                };
+                if date_break {
+                    rows.push(UnreadRow::DateDivider {
+                        channel: group.channel.clone(),
+                        day: day.clone(),
+                        first_in_group: m_ix == 0,
+                    });
+                }
+                let grouped = (!date_break)
+                    .then(|| prev_msg.filter(|prev| same_group(prev, message)))
+                    .flatten()
+                    .is_some();
+                let keep_inside = m_ix == 0 && !date_break;
+                let msg_rc = reused
+                    .and_then(|map| {
+                        map.get(&(group.channel.clone(), message.ts.clone()))
+                            .cloned()
+                    })
+                    .unwrap_or_else(|| Rc::new(message.clone()));
+                rows.push(UnreadRow::Message {
+                    channel: group.channel.clone(),
+                    message: msg_rc,
+                    grouped,
+                    keep_inside,
+                    first_in_group: m_ix == 0 && !date_break,
+                    last_in_group: m_ix + 1 == group.messages.len(),
+                });
+                prev_day = Some(day);
+                prev_msg = Some(message);
+            }
+        }
+        if replying_channel == Some(&group.channel) {
+            rows.push(UnreadRow::ReplyBox {
+                group_ix,
+                channel: group.channel.clone(),
+            });
+        }
+    }
+    rows.push(UnreadRow::Footer);
+    (rows, header_rows)
+}
+
 pub struct UnreadsView {
     fixtures: Arc<Fixtures>,
     groups: Vec<UnreadGroup>,
@@ -327,8 +507,14 @@ pub struct UnreadsView {
     collapsed: HashSet<ChannelId>,
     /// The keyboard-focused group (Up/Down move it, Left/Right fold it, Esc marks it read).
     focused: Option<usize>,
-    /// Scroll handle for `"unreads-scroll"` so keyboard Up/Down keeps the focused card in view.
-    scroll: ScrollHandle,
+    /// Virtualized list state backing the flattened unread stream.
+    list_state: ListState,
+    /// Flattened virtualized rows backing `list_state`.
+    rows: Vec<UnreadRow>,
+    /// Row index of each group's `Header` in `rows`, parallel to `groups`.
+    group_header_row: Vec<usize>,
+    /// Per-message modeled body cache reused across scroll and hover frames.
+    body_cache: RefCell<BodyCache>,
     /// Active sort order for unread sections.
     sort: UnreadsSort,
     /// Active inline reply composer on one unread card (`F-CORE-031`).
@@ -337,6 +523,8 @@ pub struct UnreadsView {
     open_thread: Option<(ChannelId, Ts)>,
     /// Message timestamps currently saved for later (mirrored from `LaterView`).
     saved: HashSet<Ts>,
+    /// Cached quick-reaction list refreshed once per render frame for virtualized rows.
+    quick_reactions: Rc<Vec<String>>,
 }
 
 impl EventEmitter<UnreadsEvent> for UnreadsView {}
@@ -350,12 +538,74 @@ impl UnreadsView {
             loading: false,
             collapsed: HashSet::new(),
             focused: None,
-            scroll: ScrollHandle::new(),
+            list_state: ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW)),
+            rows: Vec::new(),
+            group_header_row: Vec::new(),
+            body_cache: RefCell::new(BodyCache::default()),
             sort: UnreadsSort::Recommended,
             replying: None,
             open_thread: None,
             saved: HashSet::new(),
+            quick_reactions: Rc::new(Vec::new()),
         })
+    }
+
+    /// Rebuild `rows` from `groups`, `collapsed`, and `replying` and synchronize `list_state`
+    /// via surgical splices (preserving scroll position) or a full reset when requested.
+    fn sync_rows(&mut self, reset_scroll: bool, reuse_rc: bool) {
+        let reused: Option<HashMap<(ChannelId, Ts), Rc<Message>>> = reuse_rc.then(|| {
+            self.rows
+                .iter()
+                .filter_map(|row| match row {
+                    UnreadRow::Message {
+                        channel, message, ..
+                    } => Some(((channel.clone(), message.ts.clone()), Rc::clone(message))),
+                    _ => None,
+                })
+                .collect()
+        });
+        let replying_ch = self.replying.as_ref().map(|r| &r.channel);
+        let (new_rows, new_headers) =
+            build_unread_rows(&self.groups, &self.collapsed, replying_ch, reused.as_ref());
+        self.group_header_row = new_headers;
+        if reset_scroll || self.rows.len() != self.list_state.item_count() {
+            self.rows = new_rows;
+            self.list_state.reset(self.rows.len());
+            return;
+        }
+        let old_keys: Vec<UnreadRowKey> = self.rows.iter().map(UnreadRow::key).collect();
+        let new_keys: Vec<UnreadRowKey> = new_rows.iter().map(UnreadRow::key).collect();
+        let splices = diff_row_keys(&old_keys, &new_keys);
+        self.rows = new_rows;
+        if splices.is_empty() {
+            if !reuse_rc && !self.rows.is_empty() {
+                self.list_state.remeasure_items(0..self.rows.len());
+            }
+        } else {
+            for (range, count) in splices {
+                self.list_state.splice(range, count);
+            }
+        }
+    }
+
+    fn refresh_message_row(&mut self, channel: &ChannelId, ts: &Ts, updated: &Message) {
+        if let Some((ix, UnreadRow::Message { message, .. })) =
+            self.rows.iter_mut().enumerate().find(|(_, row)| {
+                matches!(
+                    row,
+                    UnreadRow::Message {
+                        channel: ch,
+                        message,
+                        ..
+                    } if ch == channel && message.ts == *ts
+                )
+            })
+        {
+            *message = Rc::new(updated.clone());
+            if ix < self.list_state.item_count() {
+                self.list_state.remeasure_items(ix..ix + 1);
+            }
+        }
     }
 
     /// Compute the `conversations.mark` cursor strictly before `ts` inside `channel`'s unread
@@ -379,6 +629,10 @@ impl UnreadsView {
     pub fn replace_saved(&mut self, saved: HashSet<Ts>, cx: &mut Context<Self>) {
         if self.saved != saved {
             self.saved = saved;
+            let count = self.list_state.item_count();
+            if count > 0 {
+                self.list_state.remeasure_items(0..count);
+            }
             cx.notify();
         }
     }
@@ -396,6 +650,8 @@ impl UnreadsView {
         let group = self.groups.iter_mut().find(|g| g.channel == *channel)?;
         let msg = group.messages.iter_mut().find(|m| m.ts == *ts)?;
         let added = actions::toggle_reaction(msg, &me, name);
+        let updated = msg.clone();
+        self.refresh_message_row(channel, ts, &updated);
         cx.notify();
         Some(added)
     }
@@ -410,6 +666,8 @@ impl UnreadsView {
         let group = self.groups.iter_mut().find(|g| g.channel == *channel)?;
         let msg = group.messages.iter_mut().find(|m| m.ts == *ts)?;
         let pinned = actions::toggle_pin(msg, channel);
+        let updated = msg.clone();
+        self.refresh_message_row(channel, ts, &updated);
         cx.notify();
         Some(pinned)
     }
@@ -427,6 +685,11 @@ impl UnreadsView {
             return;
         }
         if group.messages.is_empty() {
+            if group.newest_ts > *ts {
+                self.sync_rows(false, true);
+                cx.notify();
+                return;
+            }
             self.groups.remove(ix);
             self.collapsed.remove(channel);
             if self
@@ -450,6 +713,7 @@ impl UnreadsView {
         {
             group.newest_ts = newest;
         }
+        self.sync_rows(false, true);
         cx.notify();
     }
 
@@ -474,6 +738,9 @@ impl UnreadsView {
     /// Live mode open/refresh: keep existing store-loaded groups visible while the background
     /// SQLite read runs (no flash of empty `"Open conversation to load messages."` placeholders).
     pub fn begin_live_refresh(&mut self, fixtures: Arc<Fixtures>, cx: &mut Context<Self>) {
+        if !self.fixtures.shares_data(&fixtures) {
+            self.body_cache.borrow_mut().clear();
+        }
         self.fixtures = fixtures;
         if self.groups.is_empty() {
             self.loading = true;
@@ -489,6 +756,9 @@ impl UnreadsView {
         groups: Vec<UnreadGroup>,
         cx: &mut Context<Self>,
     ) {
+        if !self.fixtures.shares_data(&fixtures) {
+            self.body_cache.borrow_mut().clear();
+        }
         self.fixtures = fixtures;
         self.loading = false;
         self.set_groups(groups, cx);
@@ -510,9 +780,15 @@ impl UnreadsView {
             .map(|group| group.channel.clone());
         let keep_rank: HashMap<&ChannelId, usize> =
             keep.iter().enumerate().map(|(ix, ch)| (ch, ix)).collect();
+        let self_user = &self.fixtures.self_user;
         let mut fresh: HashMap<ChannelId, UnreadGroup> = groups
             .into_iter()
-            .map(|group| (group.channel.clone(), group))
+            .map(|mut group| {
+                group
+                    .messages
+                    .retain(|message| message.user.as_ref() != Some(self_user));
+                (group.channel.clone(), group)
+            })
             .collect();
         let mut merged: Vec<UnreadGroup> = self
             .groups
@@ -550,6 +826,7 @@ impl UnreadsView {
         focused_channel: Option<ChannelId>,
         cx: &mut Context<Self>,
     ) {
+        let was_empty = self.groups.is_empty();
         let prev_focused = self.focused;
         self.recommended_order = groups.iter().map(|group| group.channel.clone()).collect();
         self.groups = groups;
@@ -570,6 +847,7 @@ impl UnreadsView {
                     .filter(|_| !self.groups.is_empty())
                     .map(|ix| ix.min(self.groups.len() - 1))
             });
+        self.sync_rows(was_empty || self.groups.is_empty(), false);
         cx.notify();
     }
 
@@ -586,6 +864,7 @@ impl UnreadsView {
         if let Some(ch) = focused_channel {
             self.focused = self.groups.iter().position(|group| group.channel == ch);
         }
+        self.sync_rows(true, true);
         cx.notify();
     }
 
@@ -624,6 +903,11 @@ impl UnreadsView {
     /// Live refresh: keep the groups, draw them from `fixtures`.
     pub fn set_fixtures(&mut self, fixtures: Arc<Fixtures>, cx: &mut Context<Self>) {
         self.fixtures = fixtures;
+        self.body_cache.borrow_mut().clear();
+        let count = self.list_state.item_count();
+        if count > 0 {
+            self.list_state.remeasure_items(0..count);
+        }
         cx.notify();
     }
 
@@ -639,12 +923,14 @@ impl UnreadsView {
         self.open_thread = None;
         self.saved.clear();
         self.loading = false;
+        self.body_cache.borrow_mut().clear();
+        self.sync_rows(true, false);
         cx.notify();
     }
 
     /// The view's keys (Slack's "Navigate unread messages"): Up/Down move the focus,
-    /// Left/Right collapse or expand the focused group, Esc marks it read. Returns whether
-    /// the key was taken; with nothing unread no key is.
+    /// Left/Right collapse or expand the focused group, Esc cancels an open quick reply or marks
+    /// the focused group read. Returns whether the key was taken; with nothing unread no key is.
     pub fn handle_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
         match key {
             "up" | "down" if !self.groups.is_empty() => {
@@ -654,7 +940,9 @@ impl UnreadsView {
                     Some(ix) => ix.saturating_sub(1),
                 };
                 self.focused = Some(next);
-                self.scroll.scroll_to_item(next);
+                if let Some(&row_ix) = self.group_header_row.get(next) {
+                    self.list_state.scroll_to_reveal_item(row_ix);
+                }
                 cx.notify();
                 true
             }
@@ -670,7 +958,12 @@ impl UnreadsView {
                 } else {
                     self.collapsed.remove(&channel);
                 }
+                self.sync_rows(false, true);
                 cx.notify();
+                true
+            }
+            "escape" if self.replying.is_some() => {
+                self.cancel_reply(cx);
                 true
             }
             "escape" if !self.groups.is_empty() => {
@@ -693,6 +986,7 @@ impl UnreadsView {
         if !self.collapsed.remove(channel) {
             self.collapsed.insert(channel.clone());
         }
+        self.sync_rows(false, true);
         cx.notify();
     }
 
@@ -711,6 +1005,7 @@ impl UnreadsView {
                 .is_some_and(|r| r.channel == *channel)
             {
                 self.replying = None;
+                self.sync_rows(false, true);
                 cx.notify();
             }
             return;
@@ -733,6 +1028,7 @@ impl UnreadsView {
                 Some(focused.min(self.groups.len() - 1))
             }
         });
+        self.sync_rows(false, true);
         cx.emit(UnreadsEvent::MarkRead {
             channel: group.channel,
             ts: group.newest_ts,
@@ -759,15 +1055,34 @@ impl UnreadsView {
         });
         input.read(cx).focus_handle(cx).focus(window, cx);
         self.replying = Some(QuickReply {
-            channel,
+            channel: channel.clone(),
             input,
             _subscription: subscription,
         });
+        self.sync_rows(false, true);
+        if let Some(ix) = self.rows.iter().position(
+            |row| matches!(row, UnreadRow::ReplyBox { channel: ch, .. } if *ch == channel),
+        ) {
+            let vp = self.list_state.viewport_bounds();
+            let intersects_vp = self
+                .list_state
+                .bounds_for_item(ix)
+                .is_some_and(|b| b.bottom() > vp.top() && b.top() < vp.bottom());
+            if intersects_vp {
+                self.list_state.scroll_to_reveal_item(ix);
+            } else {
+                self.list_state.scroll_to(gpui::ListOffset {
+                    item_ix: ix,
+                    offset_in_item: px(0.),
+                });
+            }
+        }
         cx.notify();
     }
 
     fn cancel_reply(&mut self, cx: &mut Context<Self>) {
         if self.replying.take().is_some() {
+            self.sync_rows(false, true);
             cx.notify();
         }
     }
@@ -793,6 +1108,520 @@ impl UnreadsView {
         let channel = reply.channel.clone();
         cx.emit(UnreadsEvent::Reply { channel, text });
     }
+
+    /// Render a single flattened row for GPUI `list(...)`.
+    fn render_list_row(
+        &mut self,
+        ix: usize,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(row) = self.rows.get(ix).cloned() else {
+            return div().into_any_element();
+        };
+        let theme = cx.theme();
+        let (
+            border,
+            muted,
+            background,
+            foreground,
+            danger,
+            danger_foreground,
+            link,
+            hover,
+            strip_bg,
+        ) = (
+            theme.border,
+            theme.muted_foreground,
+            theme.background,
+            theme.foreground,
+            theme.danger,
+            theme.danger_foreground,
+            theme.link,
+            theme.accent,
+            theme.muted.opacity(0.42),
+        );
+        match row {
+            UnreadRow::Header { group_ix, channel } => {
+                let Some(group) = self.groups.get(group_ix) else {
+                    return div().into_any_element();
+                };
+                let collapsed = self.collapsed.contains(&channel);
+                let focused = self.focused == Some(group_ix);
+                let show_esc_hint = focused || (self.focused.is_none() && group_ix == 0);
+                let conversation = self.fixtures.conversation(&channel);
+                let label = conversation
+                    .map(|conversation| self.fixtures.conversation_label(conversation))
+                    .unwrap_or_else(|| channel.to_string());
+                let kind = conversation.map(|conversation| conversation.kind());
+                let badge = match kind {
+                    Some(ConversationKind::Im) | Some(ConversationKind::Mpim) => conversation
+                        .map(|conversation| {
+                            conversation_avatar(&self.fixtures, conversation, 18., background, cx)
+                                .into_any_element()
+                        })
+                        .unwrap_or_else(|| div().into_any_element()),
+                    Some(ConversationKind::PrivateChannel) => Icon::new(IconName::Lock)
+                        .text_color(foreground)
+                        .size(px(14.))
+                        .into_any_element(),
+                    _ => Icon::new(IconName::Hash)
+                        .text_color(foreground)
+                        .size(px(14.))
+                        .into_any_element(),
+                };
+                let name = match kind {
+                    Some(ConversationKind::PublicChannel)
+                    | Some(ConversationKind::PrivateChannel) => {
+                        label.trim_start_matches("# ").to_owned()
+                    }
+                    _ => label,
+                };
+                let open = channel.clone();
+                let mark_read = channel.clone();
+                let toggle_ch = channel.clone();
+                let reply_channel = channel.clone();
+                let mention_count = group.mention_count;
+                let msg_count = group.messages.len();
+                let count_label = (msg_count > 0).then(|| {
+                    if msg_count == 1 {
+                        "1 message".to_owned()
+                    } else {
+                        format!("{msg_count} messages")
+                    }
+                });
+                let hdr_group = SharedString::from(format!("unreads-hdr-{}", channel.as_str()));
+
+                h_flex()
+                    .relative()
+                    .w_full()
+                    .flex_none()
+                    .group(hdr_group.clone())
+                    .h(px(44.))
+                    .px_5()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .bg(strip_bg)
+                    .border_b_1()
+                    .when(group_ix > 0, |header| header.border_t_1())
+                    .border_color(border)
+                    .when(focused, |header| {
+                        header.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top_0()
+                                .bottom_0()
+                                .w(px(2.))
+                                .bg(link),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .min_w_0()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "unreads-collapse-{}",
+                                        channel.as_str()
+                                    )))
+                                    .debug_selector(move || format!("unreads-collapse-{group_ix}"))
+                                    .size(px(24.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .hover(|toggle| toggle.bg(hover))
+                                    .child(
+                                        Icon::new(if collapsed {
+                                            IconName::ChevronRight
+                                        } else {
+                                            IconName::ChevronDown
+                                        })
+                                        .text_color(muted)
+                                        .size(px(14.)),
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle(&toggle_ch, cx)
+                                    })),
+                            )
+                            .child(
+                                h_flex()
+                                    .id(SharedString::from(format!(
+                                        "unreads-open-{}",
+                                        channel.as_str()
+                                    )))
+                                    .debug_selector(move || format!("unreads-open-{group_ix}"))
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .rounded_md()
+                                    .px_1()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.emit(UnreadsEvent::OpenConversation(open.clone()))
+                                    }))
+                                    .child(badge)
+                                    .child(
+                                        div()
+                                            .text_size(px(14.))
+                                            .font_weight(FontWeight::BOLD)
+                                            .truncate()
+                                            .hover(|el| el.underline())
+                                            .child(name),
+                                    )
+                                    .when(mention_count > 0, |row| {
+                                        row.child(
+                                            div()
+                                                .rounded_full()
+                                                .bg(danger)
+                                                .text_xs()
+                                                .px_1p5()
+                                                .text_color(danger_foreground)
+                                                .child(mention_count.to_string()),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_2p5()
+                            .child(
+                                div()
+                                    .invisible()
+                                    .group_hover(hdr_group, |el| el.visible())
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "unreads-reply-btn-{}",
+                                            channel.as_str()
+                                        )))
+                                        .ghost()
+                                        .with_size(Size::XSmall)
+                                        .icon(IconName::Reply)
+                                        .tooltip("Quick reply")
+                                        .on_click(
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.start_reply(reply_channel.clone(), window, cx);
+                                            }),
+                                        ),
+                                    ),
+                            )
+                            .children(
+                                count_label
+                                    .map(|label| div().text_xs().text_color(muted).child(label)),
+                            )
+                            .when(show_esc_hint, |row| {
+                                row.child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child("Press")
+                                        .child(
+                                            div()
+                                                .px_1p5()
+                                                .py(px(1.))
+                                                .rounded(px(4.))
+                                                .border_1()
+                                                .border_color(border)
+                                                .text_color(foreground)
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child("Esc"),
+                                        )
+                                        .child("to"),
+                                )
+                            })
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "unreads-mark-read-{}",
+                                    channel.as_str()
+                                )))
+                                .debug_selector(move || format!("unreads-mark-read-{group_ix}"))
+                                .outline()
+                                .with_size(Size::Small)
+                                .label("Mark as Read")
+                                .on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.mark_read(&mark_read, cx)
+                                    }),
+                                ),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            UnreadRow::DateDivider {
+                channel,
+                day,
+                first_in_group,
+            } => div()
+                .w_full()
+                .bg(background)
+                .when(first_in_group, |el| el.pt_3())
+                .when(!first_in_group, |el| el.pt_1())
+                .child(crate::messages::date_divider(
+                    day.clone(),
+                    format!("unreads-{}-day-{day}", channel.as_str()),
+                    None,
+                    cx,
+                ))
+                .into_any_element(),
+            UnreadRow::Message {
+                channel,
+                message,
+                grouped,
+                keep_inside,
+                first_in_group,
+                last_in_group,
+            } => {
+                let view = cx.entity();
+                let view_for_links = view.clone();
+                let links: LinkHandler = Rc::new(move |target, _window, cx| {
+                    view_for_links
+                        .update(cx, |_, cx| cx.emit(UnreadsEvent::OpenLink(target.clone())));
+                });
+                let hover_bg = cx.theme().secondary.opacity(0.5);
+                let saved_bg = cx.theme().warning.opacity(0.08);
+                let thread_bg = crate::theme::thread_root(cx);
+                let msg_group = SharedString::from(format!(
+                    "unreads-msg-{}-{}",
+                    channel.as_str(),
+                    message.ts.as_str()
+                ));
+                let key = format!("unreads-row-{}-{}", channel.as_str(), message.ts.as_str());
+                let grouped_arg = grouped.then(|| msg_group.clone());
+                let is_saved = self.saved.contains(&message.ts);
+                let is_open_thread = !is_saved
+                    && self
+                        .open_thread
+                        .as_ref()
+                        .is_some_and(|(ch, ts)| *ch == channel && *ts == message.ts);
+
+                let (view_for_action, ch_for_action, ts_for_action) =
+                    (view.clone(), channel.clone(), message.ts.clone());
+                let handler: ActionHandler = Rc::new(move |action, _window, cx| {
+                    let (ch, ts) = (ch_for_action.clone(), ts_for_action.clone());
+                    view_for_action.update(cx, |view, cx| {
+                        // The groups may have reordered or dropped the message since the row rendered.
+                        let Some(message) = view.message_in(&ch, &ts) else {
+                            return;
+                        };
+                        cx.emit(UnreadsEvent::MessageAction {
+                            channel: ch,
+                            message: Box::new(message.clone()),
+                            action,
+                        });
+                    });
+                });
+                let set = ActionSet {
+                    own: message.user.as_ref() == Some(&self.fixtures.self_user),
+                    reply: true,
+                    saved: is_saved,
+                    pinned: message.pinned_to.contains(&channel),
+                    in_thread: false,
+                };
+                let row_body = message_row_linked_cached(
+                    &self.fixtures,
+                    Some(&channel),
+                    &message,
+                    &self.body_cache,
+                    Some(&handler),
+                    Some(&links),
+                    grouped_arg,
+                    cx,
+                );
+                let ch = channel.clone();
+                let ts = message.ts.clone();
+                let view_for_thread = view.clone();
+                let reply_bar_el = reply_bar(
+                    &self.fixtures,
+                    &message,
+                    SharedString::from(format!(
+                        "unreads-thread-chip-{}-{}",
+                        channel.as_str(),
+                        message.ts.as_str()
+                    )),
+                    msg_group.clone(),
+                    move |_, cx| {
+                        view_for_thread.update(cx, |_, cx| {
+                            cx.emit(UnreadsEvent::OpenThread {
+                                channel: ch.clone(),
+                                thread_ts: ts.clone(),
+                            });
+                        });
+                    },
+                    cx,
+                )
+                // Align flush with `message_row_in_thread_cached`'s body (36px avatar + 12px gap).
+                .map(|bar| div().pl(px(48.)).child(bar));
+                let quick = Rc::clone(&self.quick_reactions);
+                let hover_fixtures = self.fixtures.clone();
+                let menu_handler = handler.clone();
+                let row_key = key.clone();
+                let item =
+                    actions::HoverOverlay::new(SharedString::from(key), move |hover, _, cx| {
+                        let revealed = hover.revealed(cx);
+                        v_flex()
+                            .id(SharedString::from(row_key.clone()))
+                            .group(msg_group)
+                            .relative()
+                            .px_5()
+                            .py_0p5()
+                            .when(is_saved, |row| {
+                                row.bg(saved_bg).child(actions::saved_banner(cx))
+                            })
+                            .when(is_open_thread, |row| row.bg(thread_bg))
+                            .when(!is_saved && !is_open_thread && revealed, |row| {
+                                row.bg(hover_bg)
+                            })
+                            .child(row_body)
+                            .children(reply_bar_el)
+                            .when(revealed, |row| {
+                                row.child(
+                                    actions::hover_toolbar(
+                                        &row_key,
+                                        &quick,
+                                        &hover_fixtures,
+                                        set,
+                                        &handler,
+                                        &hover,
+                                        cx,
+                                    )
+                                    // Keep the first row's bar inside the row so the section header never clips it.
+                                    .when(keep_inside, |bar| bar.top(px(3.))),
+                                )
+                            })
+                            .on_hover(hover.host_on_hover())
+                            .context_menu(move |menu, window, cx| {
+                                actions::actions_menu(
+                                    menu,
+                                    set,
+                                    &menu_handler,
+                                    MenuOrigin::Context,
+                                    window,
+                                    cx,
+                                )
+                            })
+                            .into_any_element()
+                    });
+                div()
+                    .w_full()
+                    .bg(background)
+                    .when(first_in_group, |el| el.pt_3())
+                    .when(!first_in_group, |el| el.pt_1())
+                    .when(last_in_group, |el| el.pb_3())
+                    .child(item)
+                    .into_any_element()
+            }
+            UnreadRow::Placeholder { group_ix, channel } => div()
+                .id(SharedString::from(format!(
+                    "unreads-load-{}",
+                    channel.as_str()
+                )))
+                .debug_selector(move || format!("unreads-load-{group_ix}"))
+                .w_full()
+                .bg(background)
+                .px_5()
+                .py_4()
+                .text_sm()
+                .text_color(muted)
+                .cursor_pointer()
+                .hover(|row| row.underline())
+                .child("Open conversation to load messages.")
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.emit(UnreadsEvent::OpenConversation(channel.clone()))
+                }))
+                .into_any_element(),
+            UnreadRow::ReplyBox { group_ix, channel } => {
+                let Some(input) = self
+                    .replying
+                    .as_ref()
+                    .filter(|r| r.channel == channel)
+                    .map(|r| r.input.clone())
+                else {
+                    return div().into_any_element();
+                };
+                h_flex()
+                    .w_full()
+                    .bg(background)
+                    .items_end()
+                    .gap_2()
+                    .px_5()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(border)
+                    // Consume plain Enter once the submit-on-enter textarea propagates it so GPUI
+                    // does not fall back to IME text insertion (`"\n"`) when a draft stays open.
+                    .on_action(cx.listener(|this, action: &Enter, _, cx| {
+                        if !action.secondary && !action.shift && this.replying.is_some() {
+                            cx.stop_propagation();
+                        } else {
+                            cx.propagate();
+                        }
+                    }))
+                    .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                        if event.keystroke.key == "escape"
+                            && !event.keystroke.modifiers.modified()
+                            && this.replying.is_some()
+                        {
+                            this.cancel_reply(cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .child(
+                        crate::preferences::text_input_box(&input, true, cx)
+                            .flex_1()
+                            .min_w_0(),
+                    )
+                    .child(
+                        crate::preferences::form_button(
+                            Button::new(SharedString::from(format!(
+                                "unreads-reply-cancel-{}",
+                                channel.as_str()
+                            )))
+                            .debug_selector(move || format!("unreads-reply-cancel-{group_ix}"))
+                            .ghost()
+                            .label("Cancel"),
+                            cx,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_reply(cx))),
+                    )
+                    .child(
+                        crate::preferences::form_button(
+                            Button::new(SharedString::from(format!(
+                                "unreads-reply-send-{}",
+                                channel.as_str()
+                            )))
+                            .debug_selector(move || format!("unreads-reply-send-{group_ix}"))
+                            .primary()
+                            .label("Send"),
+                            cx,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.submit_reply(cx))),
+                    )
+                    .into_any_element()
+            }
+            UnreadRow::Footer => h_flex()
+                .w_full()
+                .flex_none()
+                .justify_center()
+                .py_6()
+                .child(
+                    Button::new("unreads-mark-all-bottom")
+                        .outline()
+                        .with_size(Size::Small)
+                        .label("Mark All Messages Read")
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(UnreadsEvent::MarkAllRead))),
+                )
+                .into_any_element(),
+        }
+    }
 }
 
 impl Render for UnreadsView {
@@ -803,15 +1632,10 @@ impl Render for UnreadsView {
         let theme = cx.theme();
         let (border, muted) = (theme.border, theme.muted_foreground);
         let background = theme.background;
-        let quick_reactions = Rc::new(crate::preferences::active_quick_reactions(
+        self.quick_reactions = Rc::new(crate::preferences::active_quick_reactions(
             &self.fixtures.quick_reactions,
             cx,
         ));
-        let groups = &self.groups;
-        let collapsed = &self.collapsed;
-        let (replying, open_thread, saved) = (&self.replying, &self.open_thread, &self.saved);
-        let fixtures = &self.fixtures;
-        let focused = self.focused;
         let sort = self.sort;
         let this = cx.entity().downgrade();
 
@@ -860,7 +1684,7 @@ impl Render for UnreadsView {
             .child(sort_menu);
 
         let loading = self.loading;
-        let body = if groups.is_empty() {
+        let body = if self.groups.is_empty() {
             v_flex()
                 .flex_1()
                 .items_center()
@@ -901,41 +1725,15 @@ impl Render for UnreadsView {
                 .w_full()
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
-                .track_scroll(&self.scroll)
-                .children((0..groups.len()).map(|ix| {
-                    let reply_input = replying
-                        .as_ref()
-                        .filter(|r| r.channel == groups[ix].channel)
-                        .map(|r| r.input.clone());
-                    let show_esc_hint = focused == Some(ix) || (focused.is_none() && ix == 0);
-                    card_view(
-                        UnreadCardArgs {
-                            fixtures,
-                            ix,
-                            group: &groups[ix],
-                            collapsed: collapsed.contains(&groups[ix].channel),
-                            focused: focused == Some(ix),
-                            show_esc_hint,
-                            reply_input,
-                            open_thread: open_thread.as_ref(),
-                            saved_set: saved,
-                            quick_reactions: &quick_reactions,
-                            background,
-                        },
-                        cx,
-                    )
-                }))
+                .on_scroll(|_, _, _| crate::perf::record_scroll_activity())
                 .child(
-                    h_flex().flex_none().justify_center().py_6().child(
-                        Button::new("unreads-mark-all-bottom")
-                            .outline()
-                            .with_size(Size::Small)
-                            .label("Mark All Messages Read")
-                            .on_click(
-                                cx.listener(|_, _, _, cx| cx.emit(UnreadsEvent::MarkAllRead)),
-                            ),
-                    ),
+                    list(
+                        self.list_state.clone(),
+                        cx.processor(|this, ix, window, cx| this.render_list_row(ix, window, cx)),
+                    )
+                    .flex_1()
+                    .min_h_0()
+                    .w_full(),
                 )
                 .into_any_element()
         };
@@ -946,473 +1744,6 @@ impl Render for UnreadsView {
             .child(header)
             .child(body)
     }
-}
-
-struct UnreadCardArgs<'a> {
-    fixtures: &'a Arc<Fixtures>,
-    ix: usize,
-    group: &'a UnreadGroup,
-    collapsed: bool,
-    focused: bool,
-    show_esc_hint: bool,
-    reply_input: Option<Entity<TextareaState>>,
-    open_thread: Option<&'a (ChannelId, Ts)>,
-    saved_set: &'a HashSet<Ts>,
-    quick_reactions: &'a Rc<Vec<String>>,
-    background: Hsla,
-}
-
-/// One conversation's edge-to-edge section matching official Slack's Unreads view:
-/// a tinted full-width section bar (collapse chevron, channel icon + bold name on left;
-/// message count, optional `Press [Esc] to` hint, and outline `Mark as Read` button on right)
-/// over full-width messages with date dividers, consecutive-message grouping, and reply chips.
-fn card_view(args: UnreadCardArgs<'_>, cx: &mut Context<UnreadsView>) -> AnyElement {
-    let UnreadCardArgs {
-        fixtures,
-        ix,
-        group,
-        collapsed,
-        focused,
-        show_esc_hint,
-        reply_input,
-        open_thread,
-        saved_set,
-        quick_reactions,
-        background,
-    } = args;
-    let theme = cx.theme();
-    let (border, muted, danger, danger_foreground, link, hover, strip_bg) = (
-        theme.border,
-        theme.muted_foreground,
-        theme.danger,
-        theme.danger_foreground,
-        theme.link,
-        theme.accent,
-        theme.muted.opacity(0.42),
-    );
-    let conversation = fixtures.conversation(&group.channel);
-    let label = conversation
-        .map(|conversation| fixtures.conversation_label(conversation))
-        .unwrap_or_else(|| group.channel.to_string());
-    let kind = conversation.map(|conversation| conversation.kind());
-    // The conversation badge: # for public channels, a lock for private ones, the peer
-    // avatar for DMs - as every row in the app renders it.
-    let badge = match kind {
-        Some(ConversationKind::Im) | Some(ConversationKind::Mpim) => conversation
-            .map(|conversation| {
-                conversation_avatar(fixtures, conversation, 18., background, cx).into_any_element()
-            })
-            .unwrap_or_else(|| div().into_any_element()),
-        Some(ConversationKind::PrivateChannel) => Icon::new(IconName::Lock)
-            .text_color(theme.foreground)
-            .size(px(14.))
-            .into_any_element(),
-        _ => Icon::new(IconName::Hash)
-            .text_color(theme.foreground)
-            .size(px(14.))
-            .into_any_element(),
-    };
-    let name = match kind {
-        Some(ConversationKind::PublicChannel) | Some(ConversationKind::PrivateChannel) => {
-            label.trim_start_matches("# ").to_owned()
-        }
-        _ => label,
-    };
-    let open = group.channel.clone();
-    let mark_read = group.channel.clone();
-
-    let count_label = (!group.messages.is_empty()).then(|| {
-        if group.messages.len() == 1 {
-            "1 message".to_owned()
-        } else {
-            format!("{} messages", group.messages.len())
-        }
-    });
-
-    let header = h_flex()
-        .relative()
-        .flex_none()
-        .group(SharedString::from(format!("unreads-hdr-{ix}")))
-        .h(px(44.))
-        .px_5()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .bg(strip_bg)
-        .border_b_1()
-        .when(ix > 0, |header| header.border_t_1())
-        .border_color(border)
-        .when(focused, |header| {
-            header.child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .top_0()
-                    .bottom_0()
-                    .w(px(2.))
-                    .bg(link),
-            )
-        })
-        .child(
-            h_flex()
-                .min_w_0()
-                .items_center()
-                .gap_1p5()
-                .child(
-                    div()
-                        .id(("unreads-collapse", ix))
-                        .debug_selector(move || format!("unreads-collapse-{ix}"))
-                        .size(px(24.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .hover(|toggle| toggle.bg(hover))
-                        .child(
-                            Icon::new(if collapsed {
-                                IconName::ChevronRight
-                            } else {
-                                IconName::ChevronDown
-                            })
-                            .text_color(muted)
-                            .size(px(14.)),
-                        )
-                        .on_click({
-                            let toggle_ch = group.channel.clone();
-                            cx.listener(move |this, _, _, cx| this.toggle(&toggle_ch, cx))
-                        }),
-                )
-                .child(
-                    h_flex()
-                        .id(("unreads-open", ix))
-                        .debug_selector(move || format!("unreads-open-{ix}"))
-                        .min_w_0()
-                        .items_center()
-                        .gap_1p5()
-                        .rounded_md()
-                        .px_1()
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            cx.emit(UnreadsEvent::OpenConversation(open.clone()))
-                        }))
-                        .child(badge)
-                        .child(
-                            div()
-                                .text_size(px(14.))
-                                .font_weight(FontWeight::BOLD)
-                                .truncate()
-                                .hover(|el| el.underline())
-                                .child(name),
-                        )
-                        .when(group.mention_count > 0, |row| {
-                            row.child(
-                                div()
-                                    .rounded_full()
-                                    .bg(danger)
-                                    .text_xs()
-                                    .px_1p5()
-                                    .text_color(danger_foreground)
-                                    .child(group.mention_count.to_string()),
-                            )
-                        }),
-                ),
-        )
-        .child(
-            h_flex()
-                .flex_none()
-                .items_center()
-                .gap_2p5()
-                .child({
-                    let reply_channel = group.channel.clone();
-                    div()
-                        .invisible()
-                        .group_hover(SharedString::from(format!("unreads-hdr-{ix}")), |el| {
-                            el.visible()
-                        })
-                        .child(
-                            Button::new(("unreads-reply-btn", ix))
-                                .ghost()
-                                .with_size(Size::XSmall)
-                                .icon(IconName::Reply)
-                                .tooltip("Quick reply")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.start_reply(reply_channel.clone(), window, cx);
-                                })),
-                        )
-                })
-                .children(count_label.map(|label| div().text_xs().text_color(muted).child(label)))
-                .when(show_esc_hint, |row| {
-                    row.child(
-                        h_flex()
-                            .items_center()
-                            .gap_1()
-                            .text_xs()
-                            .text_color(muted)
-                            .child("Press")
-                            .child(
-                                div()
-                                    .px_1p5()
-                                    .py(px(1.))
-                                    .rounded(px(4.))
-                                    .border_1()
-                                    .border_color(border)
-                                    .text_color(theme.foreground)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Esc"),
-                            )
-                            .child("to"),
-                    )
-                })
-                .child(
-                    Button::new(("unreads-mark-read", ix))
-                        .debug_selector(move || format!("unreads-mark-read-{ix}"))
-                        .outline()
-                        .with_size(Size::Small)
-                        .label("Mark as Read")
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.mark_read(&mark_read, cx)),
-                        ),
-                ),
-        );
-
-    let channel = group.channel.clone();
-    let body = if collapsed {
-        None
-    } else if group.messages.is_empty() {
-        // Live mode, before the conversation's history lands in the store.
-        Some(
-            div()
-                .id(("unreads-load", ix))
-                .debug_selector(move || format!("unreads-load-{ix}"))
-                .px_5()
-                .py_4()
-                .text_sm()
-                .text_color(muted)
-                .cursor_pointer()
-                .hover(|row| row.underline())
-                .child("Open conversation to load messages.")
-                .on_click(cx.listener(move |_, _, _, cx| {
-                    cx.emit(UnreadsEvent::OpenConversation(channel.clone()))
-                }))
-                .into_any_element(),
-        )
-    } else {
-        // The section's rows share one link handler: @mentions (and their hover cards),
-        // #channels and URLs route out as the view's own event.
-        let view = cx.entity();
-        let view_for_links = view.clone();
-        let links: LinkHandler = Rc::new(move |target, _window, cx| {
-            view_for_links.update(cx, |_, cx| cx.emit(UnreadsEvent::OpenLink(target.clone())));
-        });
-        let hover_bg = cx.theme().secondary.opacity(0.5);
-        let saved_bg = cx.theme().warning.opacity(0.08);
-        let thread_bg = crate::theme::thread_root(cx);
-        let mut rows: Vec<AnyElement> = Vec::with_capacity(group.messages.len());
-        let mut prev_day: Option<String> = None;
-        let mut prev_msg: Option<&Message> = None;
-        for (m_ix, message) in group.messages.iter().enumerate() {
-            let day = day_label(&message.ts);
-            let date_break = match prev_day.as_deref() {
-                None => day != "Today",
-                Some(prev) => prev != day,
-            };
-            if date_break {
-                rows.push(
-                    crate::messages::date_divider(
-                        day.clone(),
-                        format!("unreads-{ix}-day-{m_ix}"),
-                        None,
-                        cx,
-                    )
-                    .into_any_element(),
-                );
-            }
-            let msg_group = SharedString::from(format!("unreads-{ix}-msg-{m_ix}"));
-            let key = format!("unreads-{ix}-row-{}", message.ts.as_str());
-            let grouped = (!date_break)
-                .then(|| prev_msg.filter(|prev| same_group(prev, message)))
-                .flatten()
-                .map(|_| msg_group.clone());
-            let is_saved = saved_set.contains(&message.ts);
-            let is_open_thread = !is_saved
-                && open_thread.is_some_and(|(ch, ts)| *ch == group.channel && *ts == message.ts);
-
-            let (view_for_action, ch_for_action, ts_for_action) =
-                (view.clone(), group.channel.clone(), message.ts.clone());
-            let handler: ActionHandler = Rc::new(move |action, _window, cx| {
-                let (ch, ts) = (ch_for_action.clone(), ts_for_action.clone());
-                view_for_action.update(cx, |view, cx| {
-                    // The groups may have reordered or dropped the message since the row rendered.
-                    let Some(message) = view.message_in(&ch, &ts) else {
-                        return;
-                    };
-                    cx.emit(UnreadsEvent::MessageAction {
-                        channel: ch,
-                        message: Box::new(message.clone()),
-                        action,
-                    });
-                });
-            });
-            let set = ActionSet {
-                own: message.user.as_ref() == Some(&fixtures.self_user),
-                reply: true,
-                saved: is_saved,
-                pinned: message.pinned_to.contains(&group.channel),
-                in_thread: false,
-            };
-            let row_body =
-                message_row_linked(fixtures, message, Some(&handler), Some(&links), grouped, cx);
-            let ch = group.channel.clone();
-            let ts = message.ts.clone();
-            let view_for_thread = view.clone();
-            let reply_bar_el = reply_bar(
-                fixtures,
-                message,
-                ("unreads-thread-chip", ix * 1000 + m_ix),
-                msg_group.clone(),
-                move |_, cx| {
-                    view_for_thread.update(cx, |_, cx| {
-                        cx.emit(UnreadsEvent::OpenThread {
-                            channel: ch.clone(),
-                            thread_ts: ts.clone(),
-                        });
-                    });
-                },
-                cx,
-            )
-            // Align flush with `message_row_linked`'s body (36px avatar + 12px gap).
-            .map(|bar| div().pl(px(48.)).child(bar));
-            let quick = Rc::clone(quick_reactions);
-            let hover_fixtures = fixtures.clone();
-            let menu_handler = handler.clone();
-            let row_key = key.clone();
-            let keep_inside = m_ix == 0 && !date_break;
-            let item = actions::HoverOverlay::new(SharedString::from(key), move |hover, _, cx| {
-                let revealed = hover.revealed(cx);
-                v_flex()
-                    .id(SharedString::from(row_key.clone()))
-                    .group(msg_group)
-                    .relative()
-                    .px_5()
-                    .py_0p5()
-                    .when(is_saved, |row| {
-                        row.bg(saved_bg).child(actions::saved_banner(cx))
-                    })
-                    .when(is_open_thread, |row| row.bg(thread_bg))
-                    .when(!is_saved && !is_open_thread && revealed, |row| {
-                        row.bg(hover_bg)
-                    })
-                    .child(row_body)
-                    .children(reply_bar_el)
-                    .when(revealed, |row| {
-                        row.child(
-                            actions::hover_toolbar(
-                                &row_key,
-                                &quick,
-                                &hover_fixtures,
-                                set,
-                                &handler,
-                                &hover,
-                                cx,
-                            )
-                            // Keep the first row's bar inside the row so the section header never clips it.
-                            .when(keep_inside, |bar| bar.top(px(3.))),
-                        )
-                    })
-                    .on_hover(hover.host_on_hover())
-                    .context_menu(move |menu, window, cx| {
-                        actions::actions_menu(
-                            menu,
-                            set,
-                            &menu_handler,
-                            MenuOrigin::Context,
-                            window,
-                            cx,
-                        )
-                    })
-                    .into_any_element()
-            });
-            rows.push(item.into_any_element());
-            prev_day = Some(day);
-            prev_msg = Some(message);
-        }
-        Some(
-            v_flex()
-                .w_full()
-                .py_3()
-                .gap_1()
-                .children(rows)
-                .into_any_element(),
-        )
-    };
-
-    let reply_box = if !collapsed {
-        reply_input.map(|input| {
-            h_flex()
-                .items_end()
-                .gap_2()
-                .px_5()
-                .py_2()
-                .border_t_1()
-                .border_color(border)
-                // Consume plain Enter once the submit-on-enter textarea propagates it so GPUI
-                // does not fall back to IME text insertion (`"\n"`) when a draft stays open.
-                .on_action(cx.listener(|this, action: &Enter, _, cx| {
-                    if !action.secondary && !action.shift && this.replying.is_some() {
-                        cx.stop_propagation();
-                    } else {
-                        cx.propagate();
-                    }
-                }))
-                .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                    if event.keystroke.key == "escape"
-                        && !event.keystroke.modifiers.modified()
-                        && this.replying.is_some()
-                    {
-                        this.cancel_reply(cx);
-                        cx.stop_propagation();
-                    }
-                }))
-                .child(
-                    crate::preferences::text_input_box(&input, true, cx)
-                        .flex_1()
-                        .min_w_0(),
-                )
-                .child(
-                    crate::preferences::form_button(
-                        Button::new(("unreads-reply-cancel", ix))
-                            .debug_selector(move || format!("unreads-reply-cancel-{ix}"))
-                            .ghost()
-                            .label("Cancel"),
-                        cx,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| this.cancel_reply(cx))),
-                )
-                .child(
-                    crate::preferences::form_button(
-                        Button::new(("unreads-reply-send", ix))
-                            .debug_selector(move || format!("unreads-reply-send-{ix}"))
-                            .primary()
-                            .label("Send"),
-                        cx,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| this.submit_reply(cx))),
-                )
-        })
-    } else {
-        None
-    };
-
-    v_flex()
-        .id(("unreads-card", ix))
-        .w_full()
-        .flex_none()
-        .bg(background)
-        .child(header)
-        .children(body)
-        .children(reply_box)
-        .into_any_element()
 }
 
 #[cfg(test)]
@@ -2507,5 +2838,321 @@ mod tests {
             events.borrow().iter().all(|e| !e.starts_with("read:")),
             "Escape inside quick-reply must not mark the group read"
         );
+    }
+
+    #[test]
+    fn store_groups_for_user_excludes_own_messages_consistently_with_local_groups() {
+        let fixtures = fixtures::load();
+        let store =
+            crate::search::fixture_archive(&fixtures).expect("the fixture archive seeds a store");
+        let team = fixtures.rail_workspaces()[0].id.clone();
+        let channel = ChannelId::from("D0ALICE");
+        let last_read = fixtures
+            .conversation(&channel)
+            .and_then(|dm| dm.last_read.clone());
+        let targets = vec![(channel.clone(), last_read, None, 0)];
+        let guard = store.lock().expect("store lock");
+        let with_self = store_groups(&guard, &team, &targets);
+        let without_self =
+            store_groups_for_user(&guard, &team, &targets, Some(&fixtures.self_user));
+        let expected_local = local_groups(&fixtures, std::slice::from_ref(&channel));
+
+        assert_eq!(without_self.len(), 1);
+        assert_eq!(expected_local.len(), 1);
+        assert!(
+            with_self[0]
+                .messages
+                .iter()
+                .any(|m| m.user.as_ref() == Some(&fixtures.self_user)),
+            "fixture D0ALICE has an own message after last_read"
+        );
+        assert!(
+            without_self[0]
+                .messages
+                .iter()
+                .all(|m| m.user.as_ref() != Some(&fixtures.self_user)),
+            "store_groups_for_user must exclude own messages"
+        );
+        assert_eq!(
+            without_self[0].messages.len(),
+            expected_local[0].messages.len(),
+            "store_groups_for_user must match local_groups count"
+        );
+    }
+
+    #[gpui::test]
+    fn remove_message_keeps_placeholder_when_newest_ts_is_ahead_of_deleted_row(
+        cx: &mut TestAppContext,
+    ) {
+        let fixtures = Arc::new(fixtures::load());
+        let view = cx.update(|cx| UnreadsView::new(fixtures.clone(), cx));
+        let lagging = ChannelId::from("C_LAG");
+        let synced = ChannelId::from("C_SYNC");
+        cx.update(|cx| {
+            view.update(cx, |v, cx| {
+                let lagging_group = UnreadGroup {
+                    channel: lagging.clone(),
+                    messages: vec![Message {
+                        ts: Ts::from("100.000001"),
+                        ..Default::default()
+                    }],
+                    newest_ts: Ts::from("500.000000"),
+                    mention_count: 1,
+                };
+                v.show_local(
+                    fixtures.clone(),
+                    vec![lagging_group, group("C_SYNC", &["200.000001"])],
+                    cx,
+                );
+                // Deleting the only locally cached row when `newest_ts` is ahead keeps a placeholder.
+                v.remove_message(&lagging, &Ts::from("100.000001"), cx);
+                assert_eq!(v.groups.len(), 2);
+                assert_eq!(v.groups[0].channel, lagging);
+                assert!(v.groups[0].messages.is_empty());
+                assert_eq!(v.groups[0].newest_ts, Ts::from("500.000000"));
+                assert!(matches!(v.rows.get(1), Some(UnreadRow::Placeholder { .. })));
+
+                // Deleting the sole message when `newest_ts == ts` drops the card completely.
+                v.remove_message(&synced, &Ts::from("200.000001"), cx);
+                assert_eq!(v.groups.len(), 1);
+                assert_eq!(v.groups[0].channel, lagging);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn handle_key_escape_cancels_quick_reply_before_marking_channel_read(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let fixtures = Arc::new(fixtures::load());
+        let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = mounted.clone();
+        let marked = std::rc::Rc::new(std::cell::RefCell::new(Vec::<ChannelId>::new()));
+        let marked_sub = marked.clone();
+        let (_root, vcx) = cx.add_window_view(|window, cx| {
+            let view = UnreadsView::new(fixtures.clone(), cx);
+            cx.subscribe(&view, move |_, _, event: &UnreadsEvent, _| {
+                if let UnreadsEvent::MarkRead { channel, .. } = event {
+                    marked_sub.borrow_mut().push(channel.clone());
+                }
+            })
+            .detach();
+            *slot.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let view = mounted.borrow_mut().take().expect("UnreadsView mounted");
+        let c1 = ChannelId::from("C1");
+
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.show_local(
+                    fixtures.clone(),
+                    vec![group("C1", &["100.000001"]), group("C2", &["200.000001"])],
+                    cx,
+                );
+                v.start_reply(c1.clone(), window, cx);
+                assert!(v.replying.is_some());
+
+                // First Escape cancels quick-reply without marking C1 read.
+                assert!(v.handle_key("escape", cx));
+                assert!(v.replying.is_none());
+                assert_eq!(v.groups.len(), 2);
+            });
+        });
+        assert!(
+            marked.borrow().is_empty(),
+            "first Escape while replying must not mark the channel read"
+        );
+
+        vcx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                // Second Escape marks the focused group read.
+                assert!(v.handle_key("escape", cx));
+                assert_eq!(v.groups.len(), 1);
+            });
+        });
+        assert_eq!(*marked.borrow(), vec![c1]);
+    }
+
+    #[gpui::test]
+    fn unreads_view_virtualizes_rows_syncs_list_state_and_filters_own_store_messages(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::VisualTestContext;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let fixtures = Arc::new(fixtures::load());
+        let me = fixtures.self_user.clone();
+        let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot_in = slot.clone();
+        let fx_in = fixtures.clone();
+        let win = cx.open_window(gpui::size(px(800.), px(600.)), move |window, cx| {
+            let view = UnreadsView::new(fx_in, cx);
+            *slot_in.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let view = slot.borrow_mut().take().expect("mounted UnreadsView");
+        let mut vcx = VisualTestContext::from_window(win.into(), cx);
+
+        let eng = ChannelId::from("C0ENG");
+        let general = ChannelId::from("C0GENERAL");
+        let peer_msg = Message {
+            ts: Ts::from("1700000100.000100"),
+            user: Some(UserId::from("U0OTHER")),
+            text: "Hello unread".into(),
+            ..Default::default()
+        };
+        let own_msg = Message {
+            ts: Ts::from("1700000101.000100"),
+            user: Some(me),
+            text: "My own message".into(),
+            ..Default::default()
+        };
+        let store_group = UnreadGroup {
+            channel: eng.clone(),
+            messages: vec![peer_msg, own_msg],
+            newest_ts: Ts::from("1700000101.000100"),
+            mention_count: 0,
+        };
+
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.show_store(
+                    vec![store_group, group("C0GENERAL", &["1700000200.000100"])],
+                    &[eng.clone(), general.clone()],
+                    cx,
+                );
+                assert_eq!(
+                    v.groups[0].messages.len(),
+                    1,
+                    "show_store must filter out own messages"
+                );
+                assert_eq!(v.list_state.item_count(), v.rows.len());
+            });
+            let _ = window.draw(cx);
+        });
+
+        // Collapse, expand, quick-reply, and clear keep ListState in sync with rows.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                let expanded_count = v.rows.len();
+                v.toggle(&eng, cx);
+                assert!(v.rows.len() < expanded_count);
+                assert_eq!(v.list_state.item_count(), v.rows.len());
+
+                v.start_reply(eng.clone(), window, cx);
+                assert_eq!(v.list_state.item_count(), v.rows.len());
+                assert!(
+                    v.rows
+                        .iter()
+                        .any(|r| matches!(r, UnreadRow::ReplyBox { .. }))
+                );
+
+                v.cancel_reply(cx);
+                assert_eq!(v.list_state.item_count(), v.rows.len());
+                assert!(
+                    !v.rows
+                        .iter()
+                        .any(|r| matches!(r, UnreadRow::ReplyBox { .. }))
+                );
+
+                v.set_fixtures(fixtures.clone(), cx);
+                v.clear_for_workspace(fixtures.clone(), cx);
+                assert!(v.rows.is_empty());
+                assert_eq!(v.list_state.item_count(), 0);
+            });
+            let _ = window.draw(cx);
+        });
+    }
+
+    #[gpui::test]
+    fn start_reply_scrolls_virtualized_reply_box_into_view_and_focuses_input(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::VisualTestContext;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let fixtures = Arc::new(fixtures::load());
+        let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot_in = slot.clone();
+        let fx_in = fixtures.clone();
+        let win = cx.open_window(gpui::size(px(800.), px(260.)), move |window, cx| {
+            let view = UnreadsView::new(fx_in, cx);
+            *slot_in.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let view = slot.borrow_mut().take().expect("mounted UnreadsView");
+        let mut vcx = VisualTestContext::from_window(win.into(), cx);
+
+        let eng = ChannelId::from("C0ENG");
+        let messages: Vec<Message> = (0..35_u64)
+            .map(|i| Message {
+                ts: Ts::from(format!("{}.000100", 1_700_000_000 + i * 600)),
+                user: Some(UserId::from("U0OTHER")),
+                text: format!("Tall unread message #{i}"),
+                ..Default::default()
+            })
+            .collect();
+        let newest_ts = messages
+            .last()
+            .expect("tall unread group has messages")
+            .ts
+            .clone();
+        let tall_group = UnreadGroup {
+            channel: eng.clone(),
+            messages,
+            newest_ts,
+            mention_count: 0,
+        };
+
+        let reply_ix = vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.show_local(fixtures, vec![tall_group], cx);
+            });
+            let _ = window.draw(cx);
+            assert_eq!(view.read(cx).list_state.logical_scroll_top().item_ix, 0);
+
+            let reply_ix = view.update(cx, |v, cx| {
+                v.start_reply(eng.clone(), window, cx);
+                v.rows
+                    .iter()
+                    .position(
+                        |row| matches!(row, UnreadRow::ReplyBox { channel, .. } if *channel == eng),
+                    )
+                    .expect("ReplyBox row must exist after start_reply")
+            });
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+            reply_ix
+        });
+        vcx.run_until_parked();
+
+        vcx.update(|window, cx| {
+            let v = view.read(cx);
+            let top_after = v.list_state.logical_scroll_top().item_ix;
+            assert!(
+                top_after > 0,
+                "start_reply on a tall group must scroll list_state down to reveal ReplyBox (top={top_after})"
+            );
+            assert!(
+                v.list_state.bounds_for_item(reply_ix).is_some(),
+                "ReplyBox row (ix={reply_ix}) must be painted inside the visible viewport"
+            );
+            let input = &v.replying.as_ref().expect("active quick reply").input;
+            assert!(
+                input.read(cx).focus_handle(cx).is_focused(window),
+                "quick reply input must be focused after start_reply"
+            );
+        });
     }
 }

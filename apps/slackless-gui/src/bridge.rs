@@ -1072,19 +1072,19 @@ impl CoreBridge {
         })
     }
 
-    /// Synchronous read of one thread's stored history (root + replies, oldest first) on the
-    /// read-only WAL connection for frame-0 seeding when opening an uncached thread.
-    pub fn thread_sync(&self, channel: &ChannelId, thread_ts: &Ts) -> Vec<Message> {
-        let Some(session) = self.session.as_ref() else {
-            return Vec::new();
-        };
-        let Some(store) = self.read_store().and_then(|s| s.lock().ok()) else {
-            return Vec::new();
-        };
-        match store.thread_replies(&session.team_id, channel, thread_ts) {
-            Ok(rows) => rows.into_iter().map(row_to_message).collect(),
-            Err(_) => Vec::new(),
-        }
+    /// O(1) bounded synchronous lookup of a single thread's root message on the read-only UI WAL
+    /// connection (`messages_by_ts` for 1 key) for frame-0 seeding when opening a cold thread
+    /// outside the open transcript. Replies always load off the UI thread via [`Self::thread`] so
+    /// opening a 2,000-reply thread never blocks the UI thread or duplicates SQLite work.
+    pub fn thread_root_sync(&self, channel: &ChannelId, thread_ts: &Ts) -> Option<Message> {
+        let session = self.session.as_ref()?;
+        let store = self.read_store().and_then(|s| s.lock().ok())?;
+        store
+            .messages_by_ts(&session.team_id, channel, std::slice::from_ref(thread_ts))
+            .ok()?
+            .into_iter()
+            .next()
+            .map(row_to_message)
     }
 
     /// Live mode: a read of one thread's stored history (root + replies, oldest first)
@@ -1168,6 +1168,21 @@ impl CoreBridge {
         (key.decode)(&raw)
     }
 
+    /// Live mode: read the raw `local_state` value for `key` off the UI thread on the background
+    /// WAL connection so UI-thread callers never block behind `snapshot_async` or other background
+    /// reads. `None` offline.
+    pub fn read_local_raw_async(
+        &self,
+        key: &'static str,
+    ) -> Option<impl Future<Output = Option<String>> + Send + 'static + use<>> {
+        let team = self.session.as_ref()?.team_id.clone();
+        let store = self.background_store()?.clone();
+        Some(async move {
+            let store = store.lock().ok()?;
+            store.local(&team, key).ok().flatten()
+        })
+    }
+
     /// Live mode: a write storing `value` under `key` for this workspace, to run off the UI
     /// thread; a failure is logged naming what was not remembered. `None` offline.
     pub fn remember<W: ?Sized, R>(
@@ -1191,6 +1206,7 @@ impl CoreBridge {
     }
 
     /// The Preferences settings saved locally; `None` offline or before the first save.
+    #[cfg(test)]
     pub fn settings(&self) -> Option<Settings> {
         self.read_local(&SETTINGS)
     }
@@ -1198,11 +1214,6 @@ impl CoreBridge {
     /// Saved per-section sidebar filter and sort choices; `None` offline or unset.
     pub fn section_prefs(&self) -> Option<SectionPrefs> {
         self.read_local(&SECTION_PREFS)
-    }
-
-    /// Saved user-added Activity page views for this workspace; `None` offline or unset.
-    pub(crate) fn activity_views(&self) -> Option<Vec<crate::activity::AddedView>> {
-        self.read_local(&ACTIVITY_VIEWS)
     }
 
     /// Saved workspace switcher order (`TeamId` strings); `None` offline or unset.
@@ -1668,10 +1679,20 @@ mod tests {
         assert_eq!(CHANNEL_COUNTS_CACHE.read(&local), Some((members, apps)));
     }
 
+    fn poll_ready<T, F: Future<Output = T>>(fut: F) -> T {
+        use std::task::{Context, Poll, Waker};
+        let mut pinned = std::pin::pin!(fut);
+        let mut cx = Context::from_waker(Waker::noop());
+        match pinned.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => out,
+            Poll::Pending => panic!("expected synchronous SQLite future to resolve immediately"),
+        }
+    }
+
     #[test]
-    fn thread_sync_reads_archived_root_and_replies_immediately_from_wal() {
+    fn thread_async_and_read_local_raw_async_read_from_background_store() {
         let bridge = memory_bridge();
-        let team = bridge.team_id().unwrap().clone();
+        let team = bridge.team_id().expect("team id").clone();
         let ch = ChannelId::from("C1");
         let root_ts = Ts::from("1700001000.000100");
         let reply_ts = Ts::from("1700001001.000200");
@@ -1688,18 +1709,52 @@ mod tests {
             ..Default::default()
         };
         {
-            let mut store = bridge.store().unwrap().lock().unwrap();
-            store.upsert_message(&team, &ch, &root).unwrap();
-            store.upsert_message(&team, &ch, &reply).unwrap();
+            let mut store = bridge.store().expect("store").lock().expect("store lock");
+            store.upsert_message(&team, &ch, &root).expect("root");
+            store.upsert_message(&team, &ch, &reply).expect("reply");
+            store
+                .set_local(
+                    &team,
+                    crate::later::LATER_TODOS_LOCAL_KEY,
+                    r#"{"personal":[]}"#,
+                )
+                .expect("local");
         }
 
-        let msgs = bridge.thread_sync(&ch, &root_ts);
+        let seeded_root = bridge
+            .thread_root_sync(&ch, &root_ts)
+            .expect("O(1) root lookup");
+        assert_eq!(seeded_root.ts, root_ts);
+        assert_eq!(seeded_root.text, "thread root");
+
+        let msgs = poll_ready(
+            bridge
+                .thread(ch.clone(), root_ts.clone())
+                .expect("live thread future"),
+        );
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0].ts, root_ts);
         assert_eq!(msgs[1].ts, reply_ts);
         assert_eq!(msgs[1].text, "first reply");
 
-        // Offline bridge cleanly returns an empty Vec.
-        assert!(CoreBridge::offline().thread_sync(&ch, &root_ts).is_empty());
+        let raw = poll_ready(
+            bridge
+                .read_local_raw_async(crate::later::LATER_TODOS_LOCAL_KEY)
+                .expect("live local future"),
+        );
+        assert_eq!(raw.as_deref(), Some(r#"{"personal":[]}"#));
+
+        // Offline bridge cleanly returns None for sync root lookup and async reads.
+        assert!(
+            CoreBridge::offline()
+                .thread_root_sync(&ch, &root_ts)
+                .is_none()
+        );
+        assert!(CoreBridge::offline().thread(ch, root_ts).is_none());
+        assert!(
+            CoreBridge::offline()
+                .read_local_raw_async(crate::later::LATER_TODOS_LOCAL_KEY)
+                .is_none()
+        );
     }
 }

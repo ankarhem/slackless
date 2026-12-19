@@ -69,6 +69,7 @@ pub(crate) use rows::{AuthorBadge, app_badge_label, classify_author_badge};
 pub(crate) use rows::{author_name_with, editing_avatar, reply_bar, same_group};
 pub use rows::{
     message_row, message_row_in_thread, message_row_in_thread_cached, message_row_linked,
+    message_row_linked_cached,
 };
 pub(crate) use selectable::{SelectionPaneId, with_selection_pane};
 pub use shell::Jump;

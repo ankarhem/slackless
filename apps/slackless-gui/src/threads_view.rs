@@ -15,19 +15,22 @@
 //! / `ExpandThread { channel, thread_ts }` / `Reply { .. }` / `PickEmoji(point)`
 //! / `SlashCommand(Invocation)`
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::Button;
-use gpui_kit::component::input::TextareaState;
+use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    App, AppContext as _, Context, Entity, EventEmitter, Focusable as _, FontWeight,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Pixels, Point, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
+    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, Focusable as _, FontWeight,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ListAlignment, ListState,
+    ParentElement as _, Pixels, Point, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Window, div, list, px,
 };
 use slackless_core::api::{MessageContent, ThreadsView as SlackThreads};
 use slackless_core::types::{ChannelId, Message, Ts};
@@ -36,11 +39,12 @@ use crate::actions::{self, MessageAction};
 use crate::composer::{self, AlsoSendTarget, Composer, ComposerEvent, PendingAttachment};
 use crate::fixtures::Fixtures;
 use crate::image_viewer::{self, ImageOrigin, ViewerImage};
-use crate::messages::LinkTarget;
+use crate::messages::{BodyCache, LinkTarget};
 use crate::slash::{Invocation, SlashKind};
 use crate::threads_cards::{
-    ListItemThreadMeta, ThreadCard, card_view, list_item_thread_card, participant_summary,
-    remote_cards, sort_cards,
+    ListItemThreadMeta, ThreadCard, ThreadRow, ThreadRowKey, ThreadRowRenderArgs,
+    build_thread_rows, list_item_thread_card, participant_summary, remote_cards, render_thread_row,
+    sort_cards,
 };
 
 /// Filter tabs in the Threads header allowing users to view all followed threads, channel/DM
@@ -114,6 +118,47 @@ pub enum ThreadsEvent {
     SlashCommand(Invocation),
 }
 
+/// Overdraw px for `ThreadsView`'s virtualized GPUI `ListState`.
+const LIST_OVERDRAW: f32 = 400.;
+
+fn diff_thread_row_keys(old: &[ThreadRowKey], new: &[ThreadRowKey]) -> Vec<(Range<usize>, usize)> {
+    if old.len() == new.len() && old.iter().zip(new.iter()).all(|(a, b)| a == b) {
+        return Vec::new();
+    }
+    let start = old
+        .iter()
+        .zip(new.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let max_suffix = (old.len() - start).min(new.len() - start);
+    let suffix = old[old.len() - max_suffix..]
+        .iter()
+        .rev()
+        .zip(new[new.len() - max_suffix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let old_end = old.len() - suffix;
+    let new_end = new.len() - suffix;
+    if start < old_end || start < new_end {
+        vec![(start..old_end, new_end - start)]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Merge `incoming` replies into `existing` by `ts`: updates matching timestamps in place,
+/// appends unseen timestamps, and keeps replies sorted oldest first.
+fn merge_replies_by_ts(existing: &mut Vec<Message>, incoming: Vec<Message>) {
+    for reply in incoming {
+        if let Some(slot) = existing.iter_mut().find(|m| m.ts == reply.ts) {
+            *slot = reply;
+        } else {
+            existing.push(reply);
+        }
+    }
+    existing.sort_by(|a, b| a.ts.cmp(&b.ts));
+}
+
 pub struct ThreadsView {
     fixtures: Arc<Fixtures>,
     cards: Vec<ThreadCard>,
@@ -131,12 +176,20 @@ pub struct ThreadsView {
     expanded: HashSet<(ChannelId, Ts)>,
     /// Saved-for-later message timestamps synced from `LaterView`.
     saved: HashSet<Ts>,
-    /// Active inline message edit `(channel, ts, textarea)`.
-    editing: Option<(ChannelId, Ts, Entity<TextareaState>)>,
+    /// Active inline message edit `(channel, ts, textarea, enter_subscription)`.
+    editing: Option<(ChannelId, Ts, Entity<TextareaState>, Subscription)>,
     /// Filter pills in the Threads header (`All`, `Messages`, `List items`).
     filter: ThreadsFilter,
     /// Unsent per-thread reply drafts keyed by `(channel, thread_ts)`.
     drafts: HashMap<(ChannelId, Ts), String>,
+    /// Virtualized list state backing the flattened thread cards.
+    list_state: ListState,
+    /// Flattened virtualized rows backing `list_state`.
+    rows: Vec<ThreadRow>,
+    /// Per-message modeled body cache reused across scroll and hover frames.
+    body_cache: RefCell<BodyCache>,
+    /// Cached quick-reaction list refreshed once per render frame for virtualized rows.
+    quick_reactions: Rc<Vec<String>>,
     composer: Entity<Composer>,
     _subscriptions: Vec<Subscription>,
 }
@@ -204,6 +257,10 @@ impl ThreadsView {
                 editing: None,
                 filter: ThreadsFilter::All,
                 drafts: HashMap::new(),
+                list_state: ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW)),
+                rows: Vec::new(),
+                body_cache: RefCell::new(BodyCache::default()),
+                quick_reactions: Rc::new(Vec::new()),
                 composer,
                 _subscriptions: subscriptions,
             }
@@ -216,6 +273,146 @@ impl ThreadsView {
             .iter()
             .map(|card| SharedString::from(participant_summary(&self.fixtures, card)))
             .collect();
+    }
+
+    /// Rebuild `rows` from `cards`, `filter`, and `expanded` and synchronize `list_state`
+    /// via surgical splices (preserving scroll position) or a full reset when requested.
+    fn sync_rows(&mut self, reset_scroll: bool, reuse_rc: bool) {
+        let reused: Option<HashMap<(ChannelId, Ts, Ts), Rc<Message>>> = reuse_rc.then(|| {
+            self.rows
+                .iter()
+                .filter_map(|row| match row {
+                    ThreadRow::RootMessage {
+                        channel,
+                        thread_ts,
+                        message,
+                        ..
+                    }
+                    | ThreadRow::ReplyMessage {
+                        channel,
+                        thread_ts,
+                        message,
+                        ..
+                    } => Some((
+                        (channel.clone(), thread_ts.clone(), message.ts.clone()),
+                        Rc::clone(message),
+                    )),
+                    _ => None,
+                })
+                .collect()
+        });
+        let new_rows = build_thread_rows(&self.cards, self.filter, &self.expanded, reused.as_ref());
+        if reset_scroll || self.rows.len() != self.list_state.item_count() {
+            self.rows = new_rows;
+            self.list_state.reset(self.rows.len());
+            return;
+        }
+        let old_keys: Vec<ThreadRowKey> = self.rows.iter().map(ThreadRow::key).collect();
+        let new_keys: Vec<ThreadRowKey> = new_rows.iter().map(ThreadRow::key).collect();
+        let splices = diff_thread_row_keys(&old_keys, &new_keys);
+        self.rows = new_rows;
+        if splices.is_empty() {
+            if !reuse_rc && !self.rows.is_empty() {
+                self.list_state.remeasure_items(0..self.rows.len());
+            }
+        } else {
+            for (range, count) in splices {
+                self.list_state.splice(range, count);
+            }
+        }
+    }
+
+    fn refresh_message_row(&mut self, channel: &ChannelId, ts: &Ts, updated: &Message) {
+        let count = self.list_state.item_count();
+        for (ix, row) in self.rows.iter_mut().enumerate() {
+            match row {
+                ThreadRow::RootMessage {
+                    channel: ch,
+                    message,
+                    ..
+                }
+                | ThreadRow::ReplyMessage {
+                    channel: ch,
+                    message,
+                    ..
+                } if ch == channel && message.ts == *ts => {
+                    *message = Rc::new(updated.clone());
+                    if ix < count {
+                        self.list_state.remeasure_items(ix..ix + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn remeasure_message(&self, channel: &ChannelId, ts: &Ts) {
+        let count = self.list_state.item_count();
+        for (ix, row) in self.rows.iter().enumerate() {
+            let matches = match row {
+                ThreadRow::RootMessage {
+                    channel: ch,
+                    message,
+                    ..
+                }
+                | ThreadRow::ReplyMessage {
+                    channel: ch,
+                    message,
+                    ..
+                } => ch == channel && message.ts == *ts,
+                _ => false,
+            };
+            if matches && ix < count {
+                self.list_state.remeasure_items(ix..ix + 1);
+            }
+        }
+    }
+
+    fn remeasure_footer(&self, key: &(ChannelId, Ts)) {
+        let count = self.list_state.item_count();
+        if let Some(ix) = self.rows.iter().position(|row| {
+            matches!(
+                row,
+                ThreadRow::ReplyFooter {
+                    channel,
+                    thread_ts,
+                    ..
+                } if *channel == key.0 && *thread_ts == key.1
+            )
+        }) && ix < count
+        {
+            self.list_state.remeasure_items(ix..ix + 1);
+        }
+    }
+
+    fn render_list_row(
+        &mut self,
+        ix: usize,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(row) = self.rows.get(ix).cloned() else {
+            return div().into_any_element();
+        };
+        let editing = self
+            .editing
+            .as_ref()
+            .map(|(ch, ts, input, _)| (ch, ts, input));
+        render_thread_row(
+            ThreadRowRenderArgs {
+                fixtures: &self.fixtures,
+                body_cache: &self.body_cache,
+                cards: &self.cards,
+                participant_summaries: &self.participant_summaries,
+                row: &row,
+                active: self.active.as_ref(),
+                saved_set: &self.saved,
+                quick_reactions: &self.quick_reactions,
+                editing,
+                composer: &self.composer,
+            },
+            cx,
+        )
     }
 
     fn sync_also_send(&self, cx: &mut Context<Self>) {
@@ -252,6 +449,7 @@ impl ThreadsView {
         self.recompute_participant_summaries();
         self.expanded.clear();
         self.active = self.cards.first().map(card_key);
+        self.sync_rows(true, false);
         self.sync_also_send(cx);
         cx.notify();
     }
@@ -260,6 +458,9 @@ impl ThreadsView {
     /// the background (zero flash). Before the first remote response arrives, show a loading
     /// state rather than flashing an empty view or stale store-derived cards.
     pub fn begin_remote_load(&mut self, fixtures: Arc<Fixtures>, cx: &mut Context<Self>) {
+        if !self.fixtures.shares_data(&fixtures) {
+            self.body_cache.borrow_mut().clear();
+        }
         self.fixtures = fixtures;
         self.recompute_participant_summaries();
         if !self.remote {
@@ -277,10 +478,13 @@ impl ThreadsView {
         self.cards.clear();
         self.participant_summaries.clear();
         self.expanded.clear();
+        self.saved.clear();
         self.editing = None;
         self.filter = ThreadsFilter::All;
         self.active = None;
         self.drafts.clear();
+        self.body_cache.borrow_mut().clear();
+        self.sync_rows(true, false);
         self.composer.update(cx, |composer, cx| {
             composer.set_fixtures(fixtures, cx);
             composer.load_draft("", cx);
@@ -293,6 +497,7 @@ impl ThreadsView {
     pub fn set_filter(&mut self, filter: ThreadsFilter, cx: &mut Context<Self>) {
         if self.filter != filter {
             self.filter = filter;
+            self.sync_rows(true, true);
             cx.notify();
         }
     }
@@ -327,6 +532,7 @@ impl ThreadsView {
         } else {
             self.retain_active();
         }
+        self.sync_rows(first_card, false);
         self.sync_also_send(cx);
         cx.notify();
         true
@@ -336,6 +542,10 @@ impl ThreadsView {
     pub fn replace_saved(&mut self, saved: HashSet<Ts>, cx: &mut Context<Self>) {
         if self.saved != saved {
             self.saved = saved;
+            let count = self.list_state.item_count();
+            if count > 0 {
+                self.list_state.remeasure_items(0..count);
+            }
             cx.notify();
         }
     }
@@ -348,6 +558,17 @@ impl ThreadsView {
             self.saved.remove(ts)
         };
         if changed {
+            let count = self.list_state.item_count();
+            for (ix, row) in self.rows.iter().enumerate() {
+                let matches = match row {
+                    ThreadRow::RootMessage { message, .. }
+                    | ThreadRow::ReplyMessage { message, .. } => message.ts == *ts,
+                    _ => false,
+                };
+                if matches && ix < count {
+                    self.list_state.remeasure_items(ix..ix + 1);
+                }
+            }
             cx.notify();
         }
     }
@@ -378,6 +599,8 @@ impl ThreadsView {
         let me = self.fixtures.self_user.clone();
         let msg = self.find_message_mut(channel, ts)?;
         let add = actions::toggle_reaction(msg, &me, name);
+        let updated = msg.clone();
+        self.refresh_message_row(channel, ts, &updated);
         cx.notify();
         Some(add)
     }
@@ -395,6 +618,8 @@ impl ThreadsView {
             return false;
         };
         if actions::add_reaction(msg, &me, name) {
+            let updated = msg.clone();
+            self.refresh_message_row(channel, ts, &updated);
             cx.notify();
             true
         } else {
@@ -411,6 +636,8 @@ impl ThreadsView {
     ) -> Option<bool> {
         let msg = self.find_message_mut(channel, ts)?;
         let pinned = actions::toggle_pin(msg, channel);
+        let updated = msg.clone();
+        self.refresh_message_row(channel, ts, &updated);
         cx.notify();
         Some(pinned)
     }
@@ -424,8 +651,10 @@ impl ThreadsView {
             .position(|c| c.channel == *channel && c.root.ts == *ts)
         {
             let removed = self.cards.remove(card_ix);
+            let removed_key = (removed.channel, removed.thread_ts);
             let was_active = self.active.is_some();
-            self.drafts.remove(&(removed.channel, removed.thread_ts));
+            self.drafts.remove(&removed_key);
+            self.expanded.remove(&removed_key);
             self.retain_active();
             if was_active && self.active.is_none() {
                 self.composer.update(cx, |c, cx| c.load_draft("", cx));
@@ -447,13 +676,14 @@ impl ThreadsView {
         if self
             .editing
             .as_ref()
-            .is_some_and(|(ch, edit_ts, _)| ch == channel && edit_ts == ts)
+            .is_some_and(|(ch, edit_ts, _, _)| ch == channel && edit_ts == ts)
         {
             self.editing = None;
             changed = true;
         }
         if changed {
             self.recompute_participant_summaries();
+            self.sync_rows(false, true);
             self.sync_also_send(cx);
             cx.notify();
         }
@@ -467,31 +697,51 @@ impl ThreadsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some((prev_ch, prev_ts, _, _)) = self.editing.take() {
+            self.remeasure_message(&prev_ch, &prev_ts);
+        }
         // Seed with the raw mrkdwn / rich_text source, like the popout's inline edit: a plain-text
         // seed strips formatting and flattens mentions to `@name` text, which is what gets sent.
         let initial = crate::editor::from_rich_text(&message.blocks, &*self.fixtures)
             .map(|doc| doc.to_mrkdwn())
             .filter(|text| !text.is_empty())
             .unwrap_or_else(|| message.text.clone());
+        let enter_sends = crate::preferences::enter_sends_pref(cx);
         let input = cx.new(|cx| {
             let mut state = TextareaState::new(window, cx)
                 .placeholder("Edit message…")
-                .auto_grow(1, 6);
+                .auto_grow(1, 6)
+                .submit_on_enter(enter_sends);
             state.set_value(initial, window, cx);
             state
         });
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            |this: &mut Self, _, event: &InputEvent, _window, cx| {
+                if let InputEvent::PressEnter { secondary, shift } = event {
+                    let enter_sends = crate::preferences::enter_sends_pref(cx);
+                    if *secondary || (enter_sends && !*shift) {
+                        this.save_edit(cx);
+                    }
+                }
+            },
+        );
         input.read(cx).focus_handle(cx).focus(window, cx);
-        self.editing = Some((channel, message.ts.clone(), input));
+        let ts = message.ts.clone();
+        self.editing = Some((channel.clone(), ts.clone(), input, sub));
+        self.remeasure_message(&channel, &ts);
         cx.notify();
     }
 
     /// Commit the active inline edit and emit [`ThreadsEvent::EditMessage`].
     pub(super) fn save_edit(&mut self, cx: &mut Context<Self>) {
-        let Some((channel, ts, input)) = self.editing.take() else {
+        let Some((channel, ts, input, _sub)) = self.editing.take() else {
             return;
         };
         let text = input.read(cx).value().trim().to_owned();
         if text.is_empty() {
+            self.remeasure_message(&channel, &ts);
             cx.notify();
             return;
         }
@@ -499,6 +749,10 @@ impl ThreadsView {
         let me = self.fixtures.self_user.clone();
         if let Some(msg) = self.find_message_mut(&channel, &ts) {
             actions::apply_edit(msg, &me, content.clone());
+            let updated = msg.clone();
+            self.refresh_message_row(&channel, &ts, &updated);
+        } else {
+            self.remeasure_message(&channel, &ts);
         }
         cx.emit(ThreadsEvent::EditMessage {
             channel,
@@ -510,7 +764,8 @@ impl ThreadsView {
 
     /// Cancel any active inline edit.
     pub(super) fn cancel_edit(&mut self, cx: &mut Context<Self>) {
-        if self.editing.take().is_some() {
+        if let Some((channel, ts, _, _)) = self.editing.take() {
+            self.remeasure_message(&channel, &ts);
             cx.notify();
         }
     }
@@ -546,14 +801,44 @@ impl ThreadsView {
         };
         if self.active.as_ref() != Some(&key) {
             self.save_active_draft(cx);
+            let prev = self.active.clone();
             let next_draft = self.drafts.get(&key).cloned().unwrap_or_default();
             self.composer
                 .update(cx, |composer, cx| composer.load_draft(&next_draft, cx));
-            self.active = Some(key);
+            self.active = Some(key.clone());
+            if let Some(prev_key) = prev {
+                self.remeasure_footer(&prev_key);
+            }
+            self.remeasure_footer(&key);
             self.sync_also_send(cx);
         }
         self.composer
             .update(cx, |composer, cx| composer.focus_input(window, cx));
+        if let Some(ix) = self.rows.iter().position(|row| {
+            matches!(
+                row,
+                ThreadRow::ReplyFooter {
+                    channel: ch,
+                    thread_ts: ts,
+                    ..
+                } if ch == channel && ts == thread_ts
+            )
+        }) && ix < self.list_state.item_count()
+        {
+            let vp = self.list_state.viewport_bounds();
+            let intersects_vp = self
+                .list_state
+                .bounds_for_item(ix)
+                .is_some_and(|b| b.bottom() > vp.top() && b.top() < vp.bottom());
+            if intersects_vp {
+                self.list_state.scroll_to_reveal_item(ix);
+            } else {
+                self.list_state.scroll_to(gpui::ListOffset {
+                    item_ix: ix,
+                    offset_in_item: px(0.),
+                });
+            }
+        }
         cx.notify();
     }
 
@@ -586,17 +871,28 @@ impl ThreadsView {
         self.cards = cards;
         self.recompute_participant_summaries();
         self.active = self.cards.first().map(card_key);
+        self.sync_rows(true, false);
         self.sync_also_send(cx);
         cx.notify();
     }
 
     /// Replace the cards with Slack's own followed threads (`subscriptions.thread.getView`),
     /// preserving any list item comment threads fetched via `lists.getThreadsForRecord` that
-    /// Slack's subscription endpoint did not include directly.
+    /// Slack's subscription endpoint did not include directly, and preserving already-loaded
+    /// replies on expanded cards.
     pub fn set_remote(&mut self, view: SlackThreads, cx: &mut Context<Self>) {
         self.remote = true;
         self.loading = false;
         let first_show = self.cards.is_empty();
+        let mut prev_expanded_replies: HashMap<(ChannelId, Ts), Vec<Message>> = self
+            .cards
+            .iter()
+            .filter(|c| {
+                self.expanded
+                    .contains(&(c.channel.clone(), c.thread_ts.clone()))
+            })
+            .map(|c| (card_key(c), c.replies.clone()))
+            .collect();
         let preserved_list_cards: Vec<ThreadCard> = self
             .cards
             .iter()
@@ -616,14 +912,42 @@ impl ThreadsView {
                 next.push(card);
             }
         }
+        for card in &mut next {
+            let key = card_key(card);
+            if !self.expanded.contains(&key) {
+                continue;
+            }
+            let incoming_len = card.replies.len();
+            let mut preserved_extra = false;
+            if let Some(prev_replies) = prev_expanded_replies.remove(&key)
+                && !prev_replies.is_empty()
+            {
+                let mut merged = prev_replies;
+                merge_replies_by_ts(&mut merged, std::mem::take(&mut card.replies));
+                preserved_extra = merged.len() > incoming_len;
+                card.replies = merged;
+                card.reply_total = card
+                    .reply_total
+                    .max(u32::try_from(card.replies.len()).unwrap_or(u32::MAX));
+            }
+            if (card.replies.len() as u32) < card.reply_total && !preserved_extra {
+                self.expanded.remove(&key);
+            }
+        }
         sort_cards(&mut next);
         self.cards = next;
+        self.expanded.retain(|(ch, ts)| {
+            self.cards
+                .iter()
+                .any(|c| c.channel == *ch && c.thread_ts == *ts)
+        });
         self.recompute_participant_summaries();
         if first_show {
             self.active = self.cards.first().map(card_key);
         } else {
             self.retain_active();
         }
+        self.sync_rows(first_show, false);
         self.sync_also_send(cx);
         cx.notify();
     }
@@ -649,6 +973,7 @@ impl ThreadsView {
             if let Some(slot) = self.participant_summaries.get_mut(ix) {
                 *slot = summary;
             }
+            self.sync_rows(false, false);
             cx.notify();
         }
     }
@@ -679,15 +1004,24 @@ impl ThreadsView {
         }
         let mut changed = false;
         let prev_visible_replies = card.replies.len() as u32;
+        let prev_total = card.reply_total;
+        let root_rc = root.as_ref().and_then(|r| r.reply_count);
+        let authoritative_deletion =
+            root_rc.is_some_and(|rc| rc == 0 || (rc < prev_total && (replies.len() as u32) <= rc));
         if let Some(mut next_root) = root {
             if next_root.last_read.is_none() {
                 next_root.last_read = card.root.last_read.clone();
             }
-            let root_rc = next_root.reply_count;
             if is_expanded {
-                card.reply_total = root_rc
-                    .map(|rc| rc.max(replies.len() as u32))
-                    .unwrap_or(replies.len() as u32);
+                if authoritative_deletion {
+                    card.reply_total = root_rc
+                        .map(|rc| rc.max(replies.len() as u32))
+                        .unwrap_or(replies.len() as u32);
+                } else {
+                    card.reply_total = prev_total
+                        .max(replies.len() as u32)
+                        .max(root_rc.unwrap_or(0));
+                }
             } else if replies.is_empty() {
                 if root_rc == Some(0)
                     || (root_rc.is_none() && card.reply_total <= prev_visible_replies)
@@ -696,6 +1030,10 @@ impl ThreadsView {
                 } else if let Some(rc) = root_rc {
                     card.reply_total = card.reply_total.max(rc);
                 }
+            } else if authoritative_deletion {
+                card.reply_total = root_rc
+                    .map(|rc| rc.max(replies.len() as u32))
+                    .unwrap_or(replies.len() as u32);
             } else {
                 card.reply_total = card
                     .reply_total
@@ -705,13 +1043,33 @@ impl ThreadsView {
             card.root = next_root;
             changed = true;
         } else if is_expanded {
-            card.reply_total = replies.len() as u32;
+            card.reply_total = prev_total.max(replies.len() as u32);
         } else {
             card.reply_total = card.reply_total.max(replies.len() as u32);
         }
 
-        if is_expanded || !replies.is_empty() || card.reply_total == 0 {
-            card.replies = replies;
+        if card.reply_total == 0 {
+            if !card.replies.is_empty() {
+                card.replies.clear();
+                changed = true;
+            }
+        } else if !replies.is_empty() {
+            let complete_deletion =
+                authoritative_deletion && root_rc.is_some_and(|rc| (replies.len() as u32) >= rc);
+            let should_merge = !complete_deletion
+                && (!is_expanded
+                    || (replies.len() < card.replies.len() && !authoritative_deletion));
+            if should_merge {
+                merge_replies_by_ts(&mut card.replies, replies);
+            } else {
+                card.replies = replies;
+            }
+            card.reply_total = card
+                .reply_total
+                .max(u32::try_from(card.replies.len()).unwrap_or(u32::MAX));
+            changed = true;
+        } else if is_expanded && authoritative_deletion && !card.replies.is_empty() {
+            card.replies.clear();
             changed = true;
         }
 
@@ -720,6 +1078,7 @@ impl ThreadsView {
             if let Some(slot) = self.participant_summaries.get_mut(ix) {
                 *slot = summary;
             }
+            self.sync_rows(false, false);
             cx.notify();
         }
     }
@@ -727,10 +1086,15 @@ impl ThreadsView {
     /// Live refresh: keep the cards, draw them from `fixtures`.
     pub fn set_fixtures(&mut self, fixtures: Arc<Fixtures>, cx: &mut Context<Self>) {
         self.fixtures = fixtures.clone();
+        self.body_cache.borrow_mut().clear();
         self.recompute_participant_summaries();
         self.composer
             .update(cx, |composer, cx| composer.set_fixtures(fixtures, cx));
         self.sync_also_send(cx);
+        let count = self.list_state.item_count();
+        if count > 0 {
+            self.list_state.remeasure_items(0..count);
+        }
         cx.notify();
     }
 
@@ -790,6 +1154,7 @@ impl ThreadsView {
                 .local_message(&channel, content.text.clone(), Some(thread_ts.clone()));
         message.blocks = content.blocks.clone();
         message.attachments = content.attachments.clone();
+        card.root.latest_reply = Some(message.ts.clone());
         card.replies.push(message);
         card.reply_total += 1;
         card.unread = 0;
@@ -798,6 +1163,7 @@ impl ThreadsView {
         if let Some(slot) = self.participant_summaries.get_mut(card_ix) {
             *slot = summary;
         }
+        self.sync_rows(false, true);
         cx.emit(ThreadsEvent::Reply {
             channel,
             thread_ts,
@@ -833,6 +1199,7 @@ impl ThreadsView {
             if let Some(slot) = self.participant_summaries.get_mut(card_ix) {
                 *slot = summary;
             }
+            self.sync_rows(false, true);
             if self.active.as_ref() == Some(&(channel.clone(), thread_ts.clone())) {
                 self.composer
                     .update(cx, |composer, cx| composer.load_draft(text, cx));
@@ -883,6 +1250,7 @@ impl ThreadsView {
     /// Expand hidden replies on `(channel, thread_ts)` in-place.
     pub(super) fn expand(&mut self, channel: ChannelId, thread_ts: Ts, cx: &mut Context<Self>) {
         self.expanded.insert((channel.clone(), thread_ts.clone()));
+        self.sync_rows(false, true);
         cx.emit(ThreadsEvent::ExpandThread { channel, thread_ts });
         cx.notify();
     }
@@ -963,6 +1331,7 @@ impl ThreadsView {
             changed = true;
         }
         if changed {
+            self.sync_rows(false, true);
             cx.notify();
         }
         changed
@@ -991,6 +1360,7 @@ impl ThreadsView {
             }
         }
         if changed {
+            self.sync_rows(false, true);
             cx.notify();
         }
         targets
@@ -1014,6 +1384,7 @@ impl ThreadsView {
         card.unread = 0;
         card.last_read = None;
         card.root.last_read = Some(ts.clone());
+        self.sync_rows(false, true);
         cx.emit(ThreadsEvent::MarkRead {
             channel,
             thread_ts,
@@ -1044,7 +1415,7 @@ impl Render for ThreadsView {
             theme.secondary,
             theme.foreground,
         );
-        let quick_reactions = Rc::new(crate::preferences::active_quick_reactions(
+        self.quick_reactions = Rc::new(crate::preferences::active_quick_reactions(
             &self.fixtures.quick_reactions,
             cx,
         ));
@@ -1052,73 +1423,60 @@ impl Render for ThreadsView {
         let list_count = self.cards.iter().filter(|c| c.list_item.is_some()).count();
         let msg_count = self.cards.len().saturating_sub(list_count);
         let filter = self.filter;
-        let cards: Vec<(usize, &ThreadCard)> = self
-            .cards
-            .iter()
-            .enumerate()
-            .filter(|(_, card)| match filter {
-                ThreadsFilter::All => true,
-                ThreadsFilter::Messages => card.list_item.is_none(),
-                ThreadsFilter::ListItems => card.list_item.is_some(),
-            })
-            .collect();
-        let mut inner = v_flex().w_full().px_5().py_4().gap_6();
-        let editing = self.editing.clone();
-        for &(ix, card) in &cards {
-            let expanded = !self.expanded.is_empty()
-                && self
-                    .expanded
-                    .contains(&(card.channel.clone(), card.thread_ts.clone()));
-            let participants = self
-                .participant_summaries
-                .get(ix)
-                .cloned()
-                .unwrap_or_default();
-            inner = inner.child(card_view(
-                crate::threads_cards::ThreadCardRenderArgs {
-                    fixtures: &self.fixtures,
-                    ix,
-                    card,
-                    participants,
-                    active: self.active.as_ref().is_some_and(|(channel, thread_ts)| {
-                        *channel == card.channel && *thread_ts == card.thread_ts
-                    }),
-                    expanded,
-                    saved_set: &self.saved,
-                    quick_reactions: &quick_reactions,
-                    editing: editing.as_ref(),
-                    composer: &self.composer,
-                },
-                cx,
-            ));
-        }
         let loading = self.loading;
-        let inner = inner.when(cards.is_empty(), |list| {
-            list.child(
-                v_flex()
-                    .items_center()
-                    .gap_2()
-                    .py_10()
-                    .text_sm()
-                    .text_color(muted)
-                    .child(
-                        Icon::new(if filter == ThreadsFilter::ListItems {
-                            IconName::ListChecks
-                        } else {
-                            IconName::MessageSquareText
-                        })
+
+        let body = if self.rows.is_empty() {
+            v_flex()
+                .id("threads-list")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .items_center()
+                .justify_center()
+                .child(
+                    v_flex()
+                        .items_center()
+                        .gap_2()
+                        .py_10()
+                        .text_sm()
                         .text_color(muted)
-                        .size(px(28.)),
+                        .child(
+                            Icon::new(if filter == ThreadsFilter::ListItems {
+                                IconName::ListChecks
+                            } else {
+                                IconName::MessageSquareText
+                            })
+                            .text_color(muted)
+                            .size(px(28.)),
+                        )
+                        .child(if loading {
+                            "Loading threads…"
+                        } else if filter == ThreadsFilter::ListItems {
+                            "No list item threads yet. Open a list item and comment to see it here."
+                        } else {
+                            "No followed threads yet. Reply in one to follow it."
+                        }),
+                )
+                .into_any_element()
+        } else {
+            v_flex()
+                .id("threads-list")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .on_scroll(|_, _, _| crate::perf::record_scroll_activity())
+                .child(
+                    list(
+                        self.list_state.clone(),
+                        cx.processor(|this, ix, window, cx| this.render_list_row(ix, window, cx)),
                     )
-                    .child(if loading {
-                        "Loading threads…"
-                    } else if filter == ThreadsFilter::ListItems {
-                        "No list item threads yet. Open a list item and comment to see it here."
-                    } else {
-                        "No followed threads yet. Reply in one to follow it."
-                    }),
-            )
-        });
+                    .flex_1()
+                    .min_h_0()
+                    .w_full(),
+                )
+                .into_any_element()
+        };
+
         let filter_pill = |id: &'static str, label: String, target: ThreadsFilter| {
             let active = filter == target;
             div()
@@ -1141,9 +1499,13 @@ impl Render for ThreadsView {
         v_flex()
             .size_full()
             .bg(background)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" && this.editing.is_some() {
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape"
+                    && !event.keystroke.modifiers.modified()
+                    && this.editing.is_some()
+                {
                     this.cancel_edit(cx);
+                    cx.stop_propagation();
                 }
             }))
             .child(
@@ -1215,14 +1577,7 @@ impl Render for ThreadsView {
                         )
                     }),
             )
-            .child(
-                div()
-                    .id("threads-list")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(inner),
-            )
+            .child(body)
     }
 }
 
@@ -2047,6 +2402,678 @@ mod tests {
                 assert!(v.cards[0].replies.is_empty());
                 assert_eq!(v.cards[0].reply_total, 0);
             });
+        });
+    }
+
+    #[gpui::test]
+    fn set_remote_preserves_and_merges_expanded_replies_drops_incomplete_and_prunes_stale(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let fixtures = Arc::new(crate::fixtures::load());
+        let view_cell = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let cell = view_cell.clone();
+        let (_root, cx) = cx.add_window_view(|window, cx| {
+            let view = ThreadsView::new(fixtures.clone(), window, cx);
+            *cell.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let view = view_cell.borrow_mut().take().expect("mounted ThreadsView");
+
+        let eng = ChannelId::from("C0ENG");
+        let general = ChannelId::from("C0GENERAL");
+        let ts_a = Ts::from("1760001000.000100");
+        let ts_b = Ts::from("1760002000.000100");
+        let ts_gone = Ts::from("1760003000.000100");
+        let mk_reply = |ts: &str, text: &str| Message {
+            ts: Ts::from(ts),
+            text: text.into(),
+            ..Default::default()
+        };
+
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                // Initial remote load with 3 cards.
+                v.set_remote(
+                    SlackThreads {
+                        threads: vec![
+                            ThreadSubscription {
+                                root: Message {
+                                    channel: Some(eng.clone()),
+                                    ts: ts_a.clone(),
+                                    text: "thread A".into(),
+                                    reply_count: Some(4),
+                                    ..Default::default()
+                                },
+                                latest_replies: vec![
+                                    mk_reply("1760001003.000100", "r3"),
+                                    mk_reply("1760001004.000100", "r4"),
+                                ],
+                                unread_replies: vec![],
+                            },
+                            ThreadSubscription {
+                                root: Message {
+                                    channel: Some(general.clone()),
+                                    ts: ts_b.clone(),
+                                    text: "thread B".into(),
+                                    reply_count: Some(5),
+                                    ..Default::default()
+                                },
+                                latest_replies: vec![
+                                    mk_reply("1760002004.000100", "b4"),
+                                    mk_reply("1760002005.000100", "b5"),
+                                ],
+                                unread_replies: vec![],
+                            },
+                            ThreadSubscription {
+                                root: Message {
+                                    channel: Some(eng.clone()),
+                                    ts: ts_gone.clone(),
+                                    text: "gone thread".into(),
+                                    reply_count: Some(1),
+                                    ..Default::default()
+                                },
+                                latest_replies: vec![mk_reply("1760003001.000100", "g1")],
+                                unread_replies: vec![],
+                            },
+                        ],
+                        has_more: false,
+                        total_unread_replies: 0,
+                    },
+                    cx,
+                );
+                // Expand all 3; only thread A receives its full reply history before refresh.
+                v.expand(eng.clone(), ts_a.clone(), cx);
+                v.set_card_replies(
+                    &eng,
+                    &ts_a,
+                    vec![
+                        mk_reply("1760001001.000100", "r1"),
+                        mk_reply("1760001002.000100", "r2"),
+                        mk_reply("1760001003.000100", "r3"),
+                        mk_reply("1760001004.000100", "r4"),
+                    ],
+                    cx,
+                );
+                v.expand(general.clone(), ts_b.clone(), cx);
+                v.expand(eng.clone(), ts_gone.clone(), cx);
+
+                // Refresh lands:
+                // - thread A has a newer reply r5 + edited r4, remote only sends [r4', r5].
+                // - thread B still only has 2 of 5 replies without prior full history.
+                // - ts_gone is no longer in the remote response.
+                v.set_remote(
+                    SlackThreads {
+                        threads: vec![
+                            ThreadSubscription {
+                                root: Message {
+                                    channel: Some(eng.clone()),
+                                    ts: ts_a.clone(),
+                                    text: "thread A".into(),
+                                    reply_count: Some(5),
+                                    ..Default::default()
+                                },
+                                latest_replies: vec![
+                                    mk_reply("1760001004.000100", "r4 edited"),
+                                    mk_reply("1760001005.000100", "r5"),
+                                ],
+                                unread_replies: vec![],
+                            },
+                            ThreadSubscription {
+                                root: Message {
+                                    channel: Some(general.clone()),
+                                    ts: ts_b.clone(),
+                                    text: "thread B".into(),
+                                    reply_count: Some(5),
+                                    ..Default::default()
+                                },
+                                latest_replies: vec![
+                                    mk_reply("1760002004.000100", "b4"),
+                                    mk_reply("1760002005.000100", "b5"),
+                                ],
+                                unread_replies: vec![],
+                            },
+                        ],
+                        has_more: false,
+                        total_unread_replies: 0,
+                    },
+                    cx,
+                );
+
+                // Thread A stays expanded with all 5 replies merged and r4 updated.
+                assert!(v.expanded.contains(&(eng.clone(), ts_a.clone())));
+                let card_a = v
+                    .cards
+                    .iter()
+                    .find(|c| c.thread_ts == ts_a)
+                    .expect("card A present");
+                let a_texts: Vec<&str> = card_a.replies.iter().map(|m| m.text.as_str()).collect();
+                assert_eq!(a_texts, vec!["r1", "r2", "r3", "r4 edited", "r5"]);
+
+                // Thread B had no prior loaded replies beyond the 2-row preview, so it drops
+                // from `expanded` and shows its "Show 3 more replies" bar again.
+                assert!(
+                    !v.expanded.contains(&(general.clone(), ts_b.clone())),
+                    "incomplete expanded card without prior history must drop from expanded"
+                );
+                assert!(v.rows.iter().any(|r| matches!(
+                    r,
+                    ThreadRow::ExpandBar { thread_ts, hidden: 3, .. } if *thread_ts == ts_b
+                )));
+
+                // Removed thread is pruned from `expanded`.
+                assert!(!v.expanded.contains(&(eng.clone(), ts_gone.clone())));
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn update_card_from_store_merges_partial_sqlite_replies_without_clobbering_remote(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let fixtures = Arc::new(crate::fixtures::load());
+        let view_cell = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let cell = view_cell.clone();
+        let (_root, cx) = cx.add_window_view(|window, cx| {
+            let view = ThreadsView::new(fixtures.clone(), window, cx);
+            *cell.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let view = view_cell.borrow_mut().take().expect("mounted ThreadsView");
+        let eng = ChannelId::from("C0ENG");
+        let root_ts = Ts::from("1760004000.000100");
+        let mk = |ts: &str, text: &str| Message {
+            channel: Some(eng.clone()),
+            ts: Ts::from(ts),
+            thread_ts: Some(root_ts.clone()),
+            text: text.into(),
+            ..Default::default()
+        };
+
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.set_remote(
+                    SlackThreads {
+                        threads: vec![ThreadSubscription {
+                            root: Message {
+                                channel: Some(eng.clone()),
+                                ts: root_ts.clone(),
+                                text: "root".into(),
+                                reply_count: Some(5),
+                                ..Default::default()
+                            },
+                            latest_replies: vec![
+                                mk("1760004004.000100", "r4"),
+                                mk("1760004005.000100", "r5"),
+                            ],
+                            unread_replies: vec![],
+                        }],
+                        has_more: false,
+                        total_unread_replies: 0,
+                    },
+                    cx,
+                );
+
+                // 1. Collapsed card receives a 1-row partial SQLite update for new reply r6:
+                //    must merge with r4, r5 rather than clobbering them.
+                v.update_card_from_store(
+                    &eng,
+                    &root_ts,
+                    None,
+                    vec![mk("1760004006.000100", "r6")],
+                    cx,
+                );
+                let texts: Vec<&str> = v.cards[0].replies.iter().map(|m| m.text.as_str()).collect();
+                assert_eq!(texts, vec!["r4", "r5", "r6"]);
+                assert_eq!(v.cards[0].reply_total, 5);
+
+                // 2. Partial SQLite update editing r5 updates it in place.
+                v.update_card_from_store(
+                    &eng,
+                    &root_ts,
+                    None,
+                    vec![mk("1760004005.000100", "r5 edited")],
+                    cx,
+                );
+                let texts: Vec<&str> = v.cards[0].replies.iter().map(|m| m.text.as_str()).collect();
+                assert_eq!(texts, vec!["r4", "r5 edited", "r6"]);
+
+                // 3. Expanded card with full history receiving a 1-row partial SQLite update
+                //    merges instead of clobbering.
+                v.expand(eng.clone(), root_ts.clone(), cx);
+                v.update_card_from_store(
+                    &eng,
+                    &root_ts,
+                    None,
+                    vec![mk("1760004007.000100", "r7")],
+                    cx,
+                );
+                let texts: Vec<&str> = v.cards[0].replies.iter().map(|m| m.text.as_str()).collect();
+                assert_eq!(texts, vec!["r4", "r5 edited", "r6", "r7"]);
+                assert_eq!(v.cards[0].reply_total, 5);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn start_edit_enter_saves_and_escape_capture_cancels_inline_edit(cx: &mut TestAppContext) {
+        use gpui_kit::VisualTestContext;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let fixtures = Arc::new(crate::fixtures::load());
+        let cards = crate::threads_cards::local_cards(&fixtures);
+        let edited: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let edited_cb = edited.clone();
+        let slot = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let fx_in = fixtures.clone();
+        let win = cx.open_window(gpui::size(px(800.), px(700.)), move |window, cx| {
+            let view = ThreadsView::new(fx_in, window, cx);
+            cx.subscribe(&view, move |_, _, ev: &ThreadsEvent, _| {
+                if let ThreadsEvent::EditMessage { content, .. } = ev {
+                    edited_cb.borrow_mut().push(content.text.clone());
+                }
+            })
+            .detach();
+            *slot_in.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let view = slot.borrow_mut().take().expect("mounted ThreadsView");
+        let mut vcx = VisualTestContext::from_window(win.into(), cx);
+
+        let card = cards[0].clone();
+        let ch = card.channel.clone();
+        let reply = card.replies.last().expect("visible reply").clone();
+        let reply_ts = reply.ts.clone();
+
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.show_local(cards.clone(), cx);
+                v.start_edit(ch.clone(), &reply, window, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        assert!(vcx.read(|cx| view.read(cx).editing.is_some()));
+
+        // Escape cancels inline edit via capture_key_down without emitting EditMessage.
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        assert!(
+            vcx.read(|cx| view.read(cx).editing.is_none()),
+            "Escape must cancel inline edit even while textarea is focused"
+        );
+        assert!(edited.borrow().is_empty());
+
+        // Enter saves inline edit via PressEnter subscription and emits EditMessage.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.start_edit(ch.clone(), &reply, window, cx);
+                let input = v.editing.as_ref().expect("editing").2.clone();
+                input.update(cx, |st, cx| {
+                    st.set_value("Saved via enter".to_owned(), window, cx)
+                });
+                input.read(cx).focus_handle(cx).focus(window, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        assert!(
+            vcx.read(|cx| view.read(cx).editing.is_none()),
+            "Enter must save and close inline edit"
+        );
+        assert_eq!(*edited.borrow(), vec!["Saved via enter".to_owned()]);
+        assert_eq!(
+            vcx.read(|cx| {
+                view.read(cx)
+                    .message_in(&ch, &card.thread_ts, &reply_ts)
+                    .map(|m| m.text.clone())
+            }),
+            Some("Saved via enter".to_owned())
+        );
+    }
+
+    #[gpui::test]
+    fn remove_message_prunes_expanded_reply_updates_latest_reply_and_clear_resets_saved_and_list(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::VisualTestContext;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let fixtures = Arc::new(crate::fixtures::load());
+        let slot = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let fx_in = fixtures.clone();
+        let win = cx.open_window(gpui::size(px(800.), px(700.)), move |window, cx| {
+            let view = ThreadsView::new(fx_in, window, cx);
+            *slot_in.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let view = slot.borrow_mut().take().expect("mounted ThreadsView");
+        let mut vcx = VisualTestContext::from_window(win.into(), cx);
+
+        let eng = ChannelId::from("C0ENG");
+        let root_ts = Ts::from("1760005000.000100");
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.set_remote(
+                    SlackThreads {
+                        threads: vec![ThreadSubscription {
+                            root: Message {
+                                channel: Some(eng.clone()),
+                                ts: root_ts.clone(),
+                                text: "root".into(),
+                                reply_count: Some(1),
+                                latest_reply: Some(Ts::from("1760005001.000100")),
+                                ..Default::default()
+                            },
+                            latest_replies: vec![Message {
+                                ts: Ts::from("1760005001.000100"),
+                                text: "r1".into(),
+                                ..Default::default()
+                            }],
+                            unread_replies: vec![],
+                        }],
+                        has_more: false,
+                        total_unread_replies: 0,
+                    },
+                    cx,
+                );
+                assert_eq!(v.list_state.item_count(), v.rows.len());
+
+                // reply() updates root.latest_reply so sort_key() reflects the new reply.
+                v.activate_thread(&eng, &root_ts, window, cx);
+                v.reply(MessageContent::plain("fresh reply"), cx);
+                let new_reply_ts = v.cards[0]
+                    .replies
+                    .last()
+                    .expect("new reply pushed")
+                    .ts
+                    .clone();
+                assert_eq!(v.cards[0].root.latest_reply, Some(new_reply_ts.clone()));
+                assert_eq!(v.cards[0].sort_key().1, new_reply_ts);
+                assert_eq!(v.list_state.item_count(), v.rows.len());
+
+                // remove_message on root also removes its key from self.expanded.
+                v.expand(eng.clone(), root_ts.clone(), cx);
+                assert!(v.expanded.contains(&(eng.clone(), root_ts.clone())));
+                v.remove_message(&eng, &root_ts, cx);
+                assert!(
+                    !v.expanded.contains(&(eng.clone(), root_ts.clone())),
+                    "removing root card must remove its key from expanded"
+                );
+                assert_eq!(v.list_state.item_count(), 0);
+
+                // clear_for_workspace clears saved and resets list state cleanly.
+                v.replace_saved(HashSet::from([root_ts.clone()]), cx);
+                assert!(!v.saved.is_empty());
+                v.show_local(crate::threads_cards::local_cards(&fixtures), cx);
+                assert_eq!(v.list_state.item_count(), v.rows.len());
+                assert!(!v.rows.is_empty());
+            });
+            let _ = window.draw(cx);
+            view.update(cx, |v, cx| {
+                v.clear_for_workspace(fixtures.clone(), cx);
+                assert!(v.saved.is_empty(), "clear_for_workspace must clear saved");
+                assert!(v.rows.is_empty());
+                assert_eq!(v.list_state.item_count(), 0);
+            });
+            let _ = window.draw(cx);
+        });
+    }
+
+    #[gpui::test]
+    fn update_card_from_store_authoritative_deletion_removes_deleted_reply_on_collapsed_card(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let fixtures = Arc::new(crate::fixtures::load());
+        let view_cell = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let cell = view_cell.clone();
+        let (_root, cx) = cx.add_window_view(|window, cx| {
+            let view = ThreadsView::new(fixtures.clone(), window, cx);
+            *cell.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let view = view_cell.borrow_mut().take().expect("mounted ThreadsView");
+
+        let eng = ChannelId::from("C0ENG");
+        let root_ts = Ts::from("1760006000.000100");
+        let mk = |ts: &str, text: &str| Message {
+            channel: Some(eng.clone()),
+            ts: Ts::from(ts),
+            thread_ts: Some(root_ts.clone()),
+            text: text.into(),
+            ..Default::default()
+        };
+        let r1 = mk("1760006001.000100", "r1");
+        let r2 = mk("1760006002.000100", "r2");
+        let r3 = mk("1760006003.000100", "r3");
+
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.set_remote(
+                    SlackThreads {
+                        threads: vec![ThreadSubscription {
+                            root: Message {
+                                channel: Some(eng.clone()),
+                                ts: root_ts.clone(),
+                                text: "root".into(),
+                                reply_count: Some(3),
+                                ..Default::default()
+                            },
+                            latest_replies: vec![r1.clone(), r2, r3.clone()],
+                            unread_replies: vec![],
+                        }],
+                        has_more: false,
+                        total_unread_replies: 0,
+                    },
+                    cx,
+                );
+                assert!(
+                    !v.expanded.contains(&(eng.clone(), root_ts.clone())),
+                    "card must start collapsed"
+                );
+                assert_eq!(v.cards[0].replies.len(), 3);
+                assert_eq!(v.cards[0].reply_total, 3);
+
+                // Authoritative deletion on a collapsed card: root.reply_count drops from 3 to 2
+                // and SQLite holds the complete 2 surviving replies [r1, r3].
+                let mut updated_root = v.cards[0].root.clone();
+                updated_root.reply_count = Some(2);
+                v.update_card_from_store(&eng, &root_ts, Some(updated_root), vec![r1, r3], cx);
+                assert!(!v.expanded.contains(&(eng, root_ts)));
+                let texts: Vec<&str> = v.cards[0].replies.iter().map(|m| m.text.as_str()).collect();
+                assert_eq!(
+                    texts,
+                    vec!["r1", "r3"],
+                    "deleted reply r2 must be removed from collapsed card"
+                );
+                assert_eq!(
+                    v.cards[0].reply_total, 2,
+                    "reply_total must stay lowered to 2 after complete authoritative deletion"
+                );
+                assert_eq!(v.list_state.item_count(), v.rows.len());
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn activate_thread_scrolls_tall_expanded_card_reply_footer_into_view(cx: &mut TestAppContext) {
+        use gpui_kit::VisualTestContext;
+        use slackless_core::types::UserId;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let fixtures = Arc::new(crate::fixtures::load());
+        let slot = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let fx_in = fixtures.clone();
+        let win = cx.open_window(gpui::size(px(800.), px(260.)), move |window, cx| {
+            let view = ThreadsView::new(fx_in, window, cx);
+            *slot_in.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let view = slot.borrow_mut().take().expect("mounted ThreadsView");
+        let mut vcx = VisualTestContext::from_window(win.into(), cx);
+
+        let general = ChannelId::from("C0GENERAL");
+        let top_ts = Ts::from("1760100000.000100");
+        let eng = ChannelId::from("C0ENG");
+        let tall_ts = Ts::from("1760000000.000100");
+        let replies: Vec<Message> = (1..=35_u64)
+            .map(|i| Message {
+                channel: Some(eng.clone()),
+                ts: Ts::from(format!("{}.000100", 1_760_000_000 + i * 600)),
+                thread_ts: Some(tall_ts.clone()),
+                user: Some(UserId::from("U0OTHER")),
+                text: format!("Tall thread reply #{i}"),
+                ..Default::default()
+            })
+            .collect();
+        let latest_reply = replies.last().expect("tall thread has replies").ts.clone();
+
+        let footer_ix = vcx.update(|window, cx| {
+            let footer_ix = view.update(cx, |v, cx| {
+                v.set_remote(
+                    SlackThreads {
+                        threads: vec![
+                            ThreadSubscription {
+                                root: Message {
+                                    channel: Some(general),
+                                    ts: top_ts,
+                                    text: "Top card".into(),
+                                    reply_count: Some(0),
+                                    ..Default::default()
+                                },
+                                latest_replies: vec![],
+                                unread_replies: vec![],
+                            },
+                            ThreadSubscription {
+                                root: Message {
+                                    channel: Some(eng.clone()),
+                                    ts: tall_ts.clone(),
+                                    text: "Tall expanded thread root".into(),
+                                    reply_count: Some(replies.len() as u32),
+                                    latest_reply: Some(latest_reply),
+                                    ..Default::default()
+                                },
+                                latest_replies: replies[replies.len() - 2..].to_vec(),
+                                unread_replies: vec![],
+                            },
+                        ],
+                        has_more: false,
+                        total_unread_replies: 0,
+                    },
+                    cx,
+                );
+                v.expand(eng.clone(), tall_ts.clone(), cx);
+                v.set_card_replies(&eng, &tall_ts, replies, cx);
+                v.rows
+                    .iter()
+                    .position(|row| {
+                        matches!(
+                            row,
+                            ThreadRow::ReplyFooter {
+                                channel,
+                                thread_ts,
+                                ..
+                            } if *channel == eng && *thread_ts == tall_ts
+                        )
+                    })
+                    .expect("ReplyFooter row must exist for tall expanded card")
+            });
+            let _ = window.draw(cx);
+            assert_eq!(view.read(cx).list_state.logical_scroll_top().item_ix, 0);
+            assert!(
+                view.read(cx)
+                    .list_state
+                    .bounds_for_item(footer_ix)
+                    .is_none(),
+                "ReplyFooter (ix={footer_ix}) must start below the small viewport"
+            );
+
+            // Switching to the tall expanded card scrolls its ReplyFooter into view.
+            view.update(cx, |v, cx| {
+                v.activate_thread(&eng, &tall_ts, window, cx);
+            });
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+            footer_ix
+        });
+        vcx.run_until_parked();
+
+        vcx.update(|window, cx| {
+            let v = view.read(cx);
+            assert_eq!(v.active_thread(), Some((eng.clone(), tall_ts.clone())));
+            let top_after = v.list_state.logical_scroll_top().item_ix;
+            assert!(
+                top_after > 0,
+                "activate_thread must scroll list_state down to reveal ReplyFooter (top={top_after})"
+            );
+            assert!(
+                v.list_state.bounds_for_item(footer_ix).is_some(),
+                "ReplyFooter (ix={footer_ix}) must be painted inside the visible viewport"
+            );
+
+            // Re-activating the already-active tall card after scrolling back to top also reveals
+            // its ReplyFooter.
+            view.update(cx, |v, _| {
+                v.list_state.scroll_to(gpui::ListOffset {
+                    item_ix: 0,
+                    offset_in_item: px(0.),
+                });
+            });
+            let _ = window.draw(cx);
+            assert_eq!(view.read(cx).list_state.logical_scroll_top().item_ix, 0);
+            let vp = view.read(cx).list_state.viewport_bounds();
+            assert!(
+                view.read(cx)
+                    .list_state
+                    .bounds_for_item(footer_ix)
+                    .is_none_or(|b| b.top() >= vp.bottom()),
+                "ReplyFooter must be below the visible viewport after scrolling to top"
+            );
+
+            view.update(cx, |v, cx| {
+                v.activate_thread(&eng, &tall_ts, window, cx);
+            });
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+            let vp_after = view.read(cx).list_state.viewport_bounds();
+            assert!(
+                view.read(cx).list_state.logical_scroll_top().item_ix > 0,
+                "re-activating an already-active tall card must still scroll to its ReplyFooter"
+            );
+            assert!(
+                view.read(cx)
+                    .list_state
+                    .bounds_for_item(footer_ix)
+                    .is_some_and(|b| b.bottom() > vp_after.top() && b.top() < vp_after.bottom()),
+                "ReplyFooter (ix={footer_ix}) must be painted inside the viewport after re-activation"
+            );
         });
     }
 }

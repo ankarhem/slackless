@@ -192,7 +192,16 @@ impl App {
 
     /// Persist `workspace`'s standalone personal to-dos and moved-to-todo keys to SQLite
     /// `local_state` off the UI thread (`P2-3`).
-    pub(super) fn persist_later_todos(&self, workspace: usize, cx: &mut Context<Self>) {
+    pub(super) fn persist_later_todos(&mut self, workspace: usize, cx: &mut Context<Self>) {
+        if !self.later.read(cx).todos_hydrated(workspace) {
+            if let Some(state) = self.workspace_state_mut(workspace) {
+                state.later_persist_pending = true;
+            }
+            return;
+        }
+        if let Some(state) = self.workspace_state_mut(workspace) {
+            state.later_persist_pending = false;
+        }
         let Some(bridge) = self.workspace_bridge(workspace) else {
             return;
         };
@@ -212,27 +221,85 @@ impl App {
             .detach();
     }
 
+    /// Mutable access to `workspace`'s [`WorkspaceState`] whether active (`self.ws`) or parked.
+    fn workspace_state_mut(&mut self, workspace: usize) -> Option<&mut WorkspaceState> {
+        if workspace == self.workspace {
+            Some(&mut self.ws)
+        } else {
+            self.slots.get_mut(workspace).map(|slot| &mut slot.state)
+        }
+    }
+
     /// Hydrate `workspace`'s persisted personal to-dos and moved-to-todo keys from SQLite
-    /// `local_state` once per workspace (`P2-3`).
+    /// `local_state` once per workspace off the UI thread (`P2-3`), avoiding `readers.background`
+    /// lock inversion against concurrent `snapshot_async` reads.
     pub(super) fn hydrate_later_todos(&mut self, workspace: usize, cx: &mut Context<Self>) {
         if self.later.read(cx).todos_hydrated(workspace) {
             return;
         }
-        let raw = self.workspace_bridge(workspace).and_then(|bridge| {
-            let team = bridge.team_id()?;
-            let store = bridge.read_store_clone()?;
-            let guard = store.lock().ok()?;
-            guard
-                .local(team, crate::later::LATER_TODOS_LOCAL_KEY)
-                .ok()
-                .flatten()
-        });
-        self.later.update(cx, |later, cx| {
-            later.mark_todos_hydrated(workspace);
-            if let Some(json) = raw {
-                later.import_local_todos(workspace, &json, cx);
+        let Some((team_id, read)) = self.workspace_bridge(workspace).and_then(|bridge| {
+            let team_id = bridge.team_id()?.clone();
+            let read = bridge.read_local_raw_async(crate::later::LATER_TODOS_LOCAL_KEY)?;
+            Some((team_id, read))
+        }) else {
+            self.later
+                .update(cx, |later, _| later.mark_todos_hydrated(workspace));
+            if let Some(state) = self.workspace_state_mut(workspace) {
+                state.later_persist_pending = false;
             }
-        });
+            return;
+        };
+        let Some(state) = self.workspace_state_mut(workspace) else {
+            return;
+        };
+        if state.later_hydration_in_flight.is_some() {
+            return;
+        }
+        state.later_hydration_gen = state.later_hydration_gen.wrapping_add(1);
+        let generation = state.later_hydration_gen;
+        state.later_hydration_in_flight = Some(generation);
+
+        let is_active = workspace == self.workspace;
+        let epoch = self.workspace_epoch;
+        cx.spawn(async move |this, cx| {
+            let raw = cx.background_executor().spawn(read).await;
+            let _ = this.update(cx, |app, cx| {
+                let slot_matches = app
+                    .workspace_bridge(workspace)
+                    .and_then(CoreBridge::team_id)
+                    .is_some_and(|tid| *tid == team_id);
+                if !slot_matches {
+                    return;
+                }
+                if let Some(state) = app.workspace_state_mut(workspace)
+                    && state.later_hydration_in_flight == Some(generation)
+                {
+                    state.later_hydration_in_flight = None;
+                }
+                if is_active && (app.workspace != workspace || app.workspace_epoch != epoch) {
+                    return;
+                }
+                if app.later.read(cx).todos_hydrated(workspace) {
+                    return;
+                }
+                app.later.update(cx, |later, cx| {
+                    later.mark_todos_hydrated(workspace);
+                    if let Some(json) = raw {
+                        later.import_local_todos(workspace, &json, cx);
+                    }
+                });
+                let persist_pending = app
+                    .workspace_state_mut(workspace)
+                    .is_some_and(|state| mem::take(&mut state.later_persist_pending));
+                if persist_pending {
+                    app.persist_later_todos(workspace, cx);
+                }
+                if app.workspace == workspace {
+                    app.sync_later_count(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// Put the shown workspace's Later items on its message views' and FilesPage's saved markers.

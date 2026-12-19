@@ -768,6 +768,36 @@ pub fn message_row_in_thread(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn message_row_linked_cached(
+    fixtures: &Arc<Fixtures>,
+    channel: Option<&ChannelId>,
+    message: &Rc<Message>,
+    bodies: &RefCell<BodyCache>,
+    handler: Option<&actions::ActionHandler>,
+    links: Option<&LinkHandler>,
+    grouped: Option<SharedString>,
+    cx: &App,
+) -> Div {
+    message_row_for_surface(
+        RowSurfaceSpec {
+            fixtures,
+            channel,
+            message,
+            cached: Some((message, bodies)),
+            kit: None,
+            handler,
+            links,
+            on_suggest: None,
+            on_workflow_details: None,
+            on_call_refresh: None,
+            grouped,
+            surface: crate::files::ImageSurface::Channel,
+        },
+        cx,
+    )
+}
+
 /// [`message_row_in_thread`] backed by a caller-owned [`BodyCache`], source `channel`, and
 /// optional interactive [`BlockKitState`] + Block Kit callbacks so thread scrolling reuses
 /// modeled message bodies across frames while supporting interactive Block Kit surfaces.

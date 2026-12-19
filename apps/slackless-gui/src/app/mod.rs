@@ -95,9 +95,7 @@ use crate::theme::{self, Palette, SlackTheme};
 use crate::threads::{ThreadPanel, ThreadPanelEvent};
 use crate::threads_cards::{local_cards, store_cards};
 use crate::threads_view::{ThreadsEvent, ThreadsView};
-use crate::unreads::{
-    LiveRefresh, UnreadsEvent, UnreadsView, local_groups, store_groups, store_targets,
-};
+use crate::unreads::{LiveRefresh, UnreadsEvent, UnreadsView, local_groups, store_targets};
 
 actions!(
     slackless,
@@ -471,6 +469,16 @@ pub(super) struct WorkspaceState {
     /// another workspace is shown (a shown snapshot carries its own); dropped on a sidebar or
     /// conversations update, which a changed level brings.
     pub(super) notify_levels: Option<HashMap<ChannelId, NotifyLevel>>,
+    /// Monotonic generation for async `LATER_TODOS_LOCAL_KEY` hydration of this workspace.
+    pub(super) later_hydration_gen: u64,
+    /// Generation of the currently in-flight async `later_todos` read, if any.
+    pub(super) later_hydration_in_flight: Option<u64>,
+    /// Whether a `persist_later_todos` write was deferred while `later_todos` hydration was still
+    /// in flight, so the merged to-dos are flushed once hydration completes.
+    pub(super) later_persist_pending: bool,
+    /// User-chosen color theme palette for this workspace (from saved `SETTINGS` or an explicit
+    /// Preferences change); `None` means follow Slack's synced `fixtures.palette`.
+    pub(super) explicit_palette: Option<Palette>,
 }
 
 /// How a posted message moves its conversation's unread state.
@@ -596,13 +604,18 @@ fn counts_entry<'a>(
         })
 }
 
-/// A visited workspace that is not shown: its fixtures, open conversation, views and
-/// subscriptions.
+/// A visited workspace that is not shown: its fixtures, open conversation, views,
+/// subscriptions, and cached workspace-scoped UI state (preventing redundant UI-thread SQLite
+/// reads and cross-workspace state leaks on workspace switch).
 struct Parked {
     fixtures: Arc<Fixtures>,
     channel: ChannelId,
     views: WorkspaceViews,
     subscriptions: Vec<Subscription>,
+    activity_views: Vec<crate::activity::AddedView>,
+    recent: Vec<ChannelId>,
+    search_history: Vec<String>,
+    palette: Option<Palette>,
 }
 
 /// One workspace at the slot it keeps for the whole run: drafts, Later items, notification
@@ -673,6 +686,8 @@ enum PickerTarget {
 pub(super) enum NavPlace {
     Channel(ChannelId),
     CatchUp,
+    Search,
+    Compose,
     Threads,
     Unreads,
     Huddles,
