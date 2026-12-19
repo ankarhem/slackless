@@ -376,6 +376,67 @@ impl<'a> KitCx<'a> {
         self.keys.set(n + 1);
         format!("{}-t{n}", self.ts.as_str())
     }
+
+    /// Reserve `count` consecutive [`Self::text_theme`] slots upfront and return the starting
+    /// document-order base for that slice (used by row-virtualized tables so row document orders
+    /// stay strictly increasing and deterministic regardless of which rows are currently visible).
+    pub(super) fn reserve_order_slots(&self, count: u64) -> u64 {
+        let offset = self.order.get();
+        self.order.set(offset + count * THEME_ORDER_STRIDE);
+        self.order_base + offset
+    }
+
+    /// Cheap owned snapshot of this context for deferred row rendering inside GPUI elements.
+    pub(super) fn snapshot_owned(&self) -> OwnedKitCx {
+        OwnedKitCx {
+            fixtures: Arc::clone(self.fixtures),
+            kit: self.kit.cloned(),
+            ts: self.ts.clone(),
+            links: self.links.clone(),
+            image_open: self.image_open.clone(),
+            on_action: self.on_action.clone(),
+            on_suggest: self.on_suggest.clone(),
+            on_workflow_details: self.on_workflow_details.clone(),
+            on_call_refresh: self.on_call_refresh.clone(),
+            attachment: self.attachment,
+        }
+    }
+}
+
+/// Owned snapshot of [`KitCx`] carried by deferred GPUI elements (such as virtualized tables).
+pub(super) struct OwnedKitCx {
+    fixtures: Arc<Fixtures>,
+    kit: Option<Entity<BlockKitState>>,
+    ts: Ts,
+    links: Option<LinkHandler>,
+    image_open: Option<crate::image_viewer::ImageClick>,
+    on_action: Option<actions::ActionHandler>,
+    on_suggest: Option<SuggestHandler>,
+    on_workflow_details: Option<WorkflowDetailsHandler>,
+    on_call_refresh: Option<CallRefreshHandler>,
+    attachment: Option<i64>,
+}
+
+impl OwnedKitCx {
+    /// Borrow a [`KitCx`] anchored at an explicit `order_base` (e.g. a virtualized table row's
+    /// pre-reserved slice of the message's document order).
+    pub(super) fn as_kit_cx(&self, order_base: u64) -> KitCx<'_> {
+        KitCx {
+            fixtures: &self.fixtures,
+            kit: self.kit.as_ref(),
+            ts: &self.ts,
+            links: self.links.clone(),
+            image_open: self.image_open.clone(),
+            on_action: self.on_action.clone(),
+            on_suggest: self.on_suggest.clone(),
+            on_workflow_details: self.on_workflow_details.clone(),
+            on_call_refresh: self.on_call_refresh.clone(),
+            attachment: self.attachment,
+            order_base,
+            order: Rc::new(std::cell::Cell::new(0)),
+            keys: std::cell::Cell::new(0),
+        }
+    }
 }
 
 /// Stable key of a control: message ts, block id (or index), action id (or index).
@@ -860,9 +921,12 @@ pub(super) enum ParsedTableCell {
 }
 
 #[derive(Debug)]
-pub(super) struct ParsedTable {
+pub(crate) struct ParsedTable {
     pub(super) alignments: Vec<TableAlign>,
     pub(super) rows: Vec<Vec<ParsedTableCell>>,
+    /// Prefix sum of `ParsedTableCell::RichText` counts across rows (`len == rows.len() + 1`),
+    /// allowing virtualized tables to assign deterministic document-order bases in O(1).
+    pub(super) row_rich_prefix: Vec<u64>,
 }
 
 #[derive(Debug)]
@@ -875,7 +939,7 @@ pub(super) enum ParsedDataTableCell {
 }
 
 #[derive(Debug)]
-pub(super) struct ParsedDataTable {
+pub(crate) struct ParsedDataTable {
     pub(super) headers: Vec<SharedString>,
     pub(super) rows: Vec<Vec<ParsedDataTableCell>>,
 }
@@ -987,7 +1051,7 @@ fn parse_table_block(raw: &Json) -> ParsedTable {
                 .collect()
         })
         .unwrap_or_default();
-    let rows = raw["rows"]
+    let rows: Vec<Vec<ParsedTableCell>> = raw["rows"]
         .as_array()
         .map(|rows| {
             rows.iter()
@@ -1011,13 +1075,28 @@ fn parse_table_block(raw: &Json) -> ParsedTable {
                 .collect()
         })
         .unwrap_or_default();
-    ParsedTable { alignments, rows }
+    let mut row_rich_prefix = Vec::with_capacity(rows.len() + 1);
+    let mut rich_so_far = 0u64;
+    row_rich_prefix.push(0);
+    for row in &rows {
+        for cell in row {
+            if matches!(cell, ParsedTableCell::RichText(_)) {
+                rich_so_far += 1;
+            }
+        }
+        row_rich_prefix.push(rich_so_far);
+    }
+    ParsedTable {
+        alignments,
+        rows,
+        row_rich_prefix,
+    }
 }
 
 /// Parse an entire Block Kit `table` block once and reuse the parsed `Rc<ParsedTable>` across
 /// frames, verified against the stored `Json` on hit so hash collisions never return the wrong
 /// table.
-pub(super) fn parse_cached_table_block(raw: &Json) -> Rc<ParsedTable> {
+pub(crate) fn parse_cached_table_block(raw: &Json) -> Rc<ParsedTable> {
     TABLE_BLOCK_CACHE.with(|cache| {
         cache
             .borrow_mut()
@@ -1104,7 +1183,7 @@ fn parse_data_table_block(raw: &Json) -> ParsedDataTable {
 
 /// Parse an entire Block Kit `data_table` block once and reuse the parsed `Rc<ParsedDataTable>`
 /// across frames.
-pub(super) fn parse_cached_data_table_block(raw: &Json) -> Rc<ParsedDataTable> {
+pub(crate) fn parse_cached_data_table_block(raw: &Json) -> Rc<ParsedDataTable> {
     DATA_TABLE_BLOCK_CACHE.with(|cache| {
         cache
             .borrow_mut()
@@ -1262,6 +1341,7 @@ mod tests;
 
 pub use attachments::attachments;
 use blocks::*;
+pub(crate) use blocks::{render_parsed_data_table_block, render_parsed_table_block};
 use elements::*;
 pub use elements::{AttachmentActionDispatch, BlockDispatch};
 pub(crate) use elements::{log_attachment_action, log_button};
@@ -1912,5 +1992,533 @@ mod suggestion_race_tests {
                 "BLOCKKIT_CACHE_CAP must retain entry {ix} of {count} without evicting"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod virtual_table_tests {
+    use super::*;
+
+    fn build_devin_table_json(row_count: usize) -> Json {
+        let mut rows = Vec::with_capacity(row_count);
+        rows.push(serde_json::json!([
+            { "type": "raw_text", "text": "Service" },
+            { "type": "raw_text", "text": "Status" },
+            { "type": "raw_text", "text": "Endpoint" },
+            { "type": "raw_text", "text": "Notes" }
+        ]));
+        for r in 1..row_count {
+            rows.push(serde_json::json!([
+                {
+                    "type": "rich_text",
+                    "elements": [{
+                        "type": "rich_text_section",
+                        "elements": [{ "type": "text", "text": format!("Service alpha row {r}") }]
+                    }]
+                },
+                { "type": "raw_text", "text": "Healthy" },
+                {
+                    "type": "rich_text",
+                    "elements": [{
+                        "type": "rich_text_section",
+                        "elements": [{
+                            "type": "link",
+                            "url": format!("https://example.com/row/{r}"),
+                            "text": format!("Open row {r} details")
+                        }]
+                    }]
+                },
+                {
+                    "type": "rich_text",
+                    "elements": [{
+                        "type": "rich_text_section",
+                        "elements": [{ "type": "text", "text": format!("Latency {r}ms steady") }]
+                    }]
+                }
+            ]));
+        }
+        serde_json::json!({
+            "type": "table",
+            "column_settings": [
+                { "align": "left" },
+                { "align": "center" },
+                { "align": "left" },
+                { "align": "right" }
+            ],
+            "rows": rows
+        })
+    }
+
+    #[gpui::test]
+    fn virtual_table_virtualizes_rows_scrolls_clicks_links_and_participates_in_selection(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{
+            Context, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+            Render, point,
+        };
+        use gpui_kit::base::{Root, TextSelection};
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        blocks::clear_virtual_table_height_cache();
+
+        let fixtures = Arc::new(crate::fixtures::load());
+        let ts = Ts::from("1700000999.000044");
+        let parsed = parse_cached_table_block(&build_devin_table_json(44));
+        assert_eq!(parsed.rows.len(), 44);
+        assert_eq!(parsed.row_rich_prefix.len(), 45);
+        assert_eq!(parsed.row_rich_prefix[44], 43 * 3);
+
+        let clicked: Rc<RefCell<Vec<LinkTarget>>> = Rc::new(RefCell::new(Vec::new()));
+        let clicked_for_handler = Rc::clone(&clicked);
+        let handler: LinkHandler = Rc::new(move |target, _, _| {
+            clicked_for_handler.borrow_mut().push(target);
+        });
+
+        struct VirtualTableHost {
+            pane: crate::messages::SelectionPaneId,
+            fixtures: Arc<Fixtures>,
+            ts: Ts,
+            parsed: Rc<ParsedTable>,
+            links: LinkHandler,
+            scroll_y: Pixels,
+            width: Pixels,
+            mounted: bool,
+        }
+
+        impl Render for VirtualTableHost {
+            fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let app: &App = cx;
+                let kcx = KitCx::new(&self.fixtures, None, &self.ts).with_links(self.links.clone());
+                crate::messages::with_selection_pane(
+                    self.pane,
+                    div()
+                        .w(self.width)
+                        .h(px(300.))
+                        .overflow_hidden()
+                        .when(self.mounted, |el| {
+                            el.child(
+                                div()
+                                    .w_full()
+                                    .mt(-self.scroll_y)
+                                    .child(render_parsed_table_block(&self.parsed, 0, &kcx, app)),
+                            )
+                        }),
+                )
+            }
+        }
+
+        let reset_telemetry = || {
+            blocks::VIRTUAL_TABLE_TELEMETRY.with(|t| {
+                *t.borrow_mut() = blocks::VirtualTableTelemetry::default();
+            });
+        };
+        let snapshot_telemetry = || {
+            blocks::VIRTUAL_TABLE_TELEMETRY.with(|t| {
+                let t = t.borrow();
+                (
+                    t.measured_rows,
+                    t.prepainted_rows.clone(),
+                    t.painted_rows,
+                    t.last_bounds,
+                    t.row_heights.clone(),
+                )
+            })
+        };
+
+        let mut host_entity: Option<Entity<VirtualTableHost>> = None;
+        let (_root, vcx) = cx.add_window_view(|window, cx| {
+            let host = cx.new(|_| VirtualTableHost {
+                pane: crate::messages::SelectionPaneId::new(),
+                fixtures: Arc::clone(&fixtures),
+                ts: ts.clone(),
+                parsed: Rc::clone(&parsed),
+                links: handler.clone(),
+                scroll_y: px(0.),
+                width: px(760.),
+                mounted: true,
+            });
+            host_entity = Some(host.clone());
+            Root::new(host, window, cx)
+        });
+        let host = host_entity.expect("VirtualTableHost entity created");
+        vcx.run_until_parked();
+
+        // 1. Cold first draw populates cached row heights; second steady-state draw is O(1) in
+        //    request_layout and builds/paints only the visible slice (~8-12 rows, NOT all 44).
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            reset_telemetry();
+            let _ = window.draw(cx);
+        });
+        let (measured, prepainted, painted, bounds_opt, row_heights) = snapshot_telemetry();
+        let top_bounds = bounds_opt.expect("virtual table bounds recorded");
+        assert!(
+            top_bounds.size.height > px(1000.),
+            "44-row table total layout height must span all rows (> 1000px), got {:?}",
+            top_bounds.size.height
+        );
+        assert_eq!(row_heights.len(), 44);
+        assert_eq!(
+            measured, 0,
+            "steady-state draw must hit cached row heights without re-measuring"
+        );
+        assert!(
+            (4..=16).contains(&prepainted.len()),
+            "only visible rows in 300px viewport should be built, got {} ({:?})",
+            prepainted.len(),
+            prepainted
+        );
+        assert_eq!(painted, prepainted.len());
+        assert!(prepainted.contains(&0), "header row 0 must be visible");
+        assert!(
+            !prepainted.contains(&43),
+            "bottom row 43 must be culled at scroll_y=0"
+        );
+
+        // 2. Scroll down to reveal row 40 near the top of the viewport, verify O(1) layout +
+        //    middle/bottom virtualization, and click the scrolled-in row's rich_text link.
+        let target_row = 40usize;
+        let y_in_table = row_heights[..target_row]
+            .iter()
+            .copied()
+            .fold(px(0.), |acc, h| acc + h);
+        let scroll_down = (y_in_table - px(80.)).max(px(0.));
+        vcx.update(|window, cx| {
+            host.update(cx, |h, cx| {
+                h.scroll_y = scroll_down;
+                cx.notify();
+            });
+            reset_telemetry();
+            let _ = window.draw(cx);
+        });
+        let (measured, prepainted, painted, scrolled_bounds_opt, _) = snapshot_telemetry();
+        let scrolled_bounds = scrolled_bounds_opt.expect("scrolled bounds recorded");
+        assert_eq!(measured, 0, "scrolling must not re-measure rows");
+        assert!(
+            (4..=16).contains(&prepainted.len()),
+            "scrolled viewport should only build visible rows, got {} ({:?})",
+            prepainted.len(),
+            prepainted
+        );
+        assert_eq!(painted, prepainted.len());
+        assert!(
+            !prepainted.contains(&0),
+            "header row 0 scrolled out of view must be culled"
+        );
+        assert!(
+            prepainted.contains(&target_row),
+            "target row {target_row} must be visible after scrolling down"
+        );
+
+        let link_pt = point(
+            scrolled_bounds.origin.x + scrolled_bounds.size.width * 0.5 + px(24.),
+            scrolled_bounds.origin.y + y_in_table + row_heights[target_row] / 2.,
+        );
+        assert!(
+            link_pt.y > px(0.) && link_pt.y < px(300.),
+            "target link point must lie inside the 300px viewport, got {:?}",
+            link_pt
+        );
+        vcx.simulate_event(MouseDownEvent {
+            position: link_pt,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+            first_mouse: false,
+        });
+        vcx.simulate_event(MouseUpEvent {
+            position: link_pt,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+        });
+        assert!(
+            clicked.borrow().contains(&LinkTarget::Url(
+                format!("https://example.com/row/{target_row}").into()
+            )),
+            "clicking scrolled-into-view rich_text link must route target, got {:?}",
+            clicked.borrow()
+        );
+
+        // 3. Scroll completely past the table: off-screen table builds ZERO rows.
+        vcx.update(|window, cx| {
+            host.update(cx, |h, cx| {
+                h.scroll_y = top_bounds.size.height + px(400.);
+                cx.notify();
+            });
+            reset_telemetry();
+            let _ = window.draw(cx);
+        });
+        let (measured, prepainted, painted, _, _) = snapshot_telemetry();
+        assert_eq!(measured, 0);
+        assert!(
+            prepainted.is_empty(),
+            "completely off-screen table must prepaint 0 rows, got {:?}",
+            prepainted
+        );
+        assert_eq!(painted, 0);
+
+        // 4. Scroll back to top and drag-select text in row 1: while TextSelection::has_selection
+        //    is true, all 44 rows participate cleanly; clearing selection restores virtualization.
+        vcx.update(|window, cx| {
+            host.update(cx, |h, cx| {
+                h.scroll_y = px(0.);
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+        });
+        let row1_y = top_bounds.origin.y + row_heights[0] + row_heights[1] / 2.;
+        let drag_start = point(top_bounds.origin.x + px(14.), row1_y);
+        let drag_end = point(top_bounds.origin.x + px(110.), row1_y);
+        vcx.simulate_event(MouseDownEvent {
+            position: drag_start,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+            first_mouse: false,
+        });
+        vcx.simulate_event(MouseMoveEvent {
+            position: drag_end,
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Modifiers::default(),
+        });
+        vcx.simulate_event(MouseUpEvent {
+            position: drag_end,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+        });
+
+        let has_sel = vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            reset_telemetry();
+            let _ = window.draw(cx);
+            TextSelection::has_selection(window, cx)
+        });
+        let (measured, prepainted, _, _, _) = snapshot_telemetry();
+        assert!(has_sel, "dragging across row 1 must activate TextSelection");
+        assert_eq!(measured, 0);
+        assert_eq!(
+            prepainted.len(),
+            44,
+            "all 44 rows must participate in prepaint while TextSelection is active"
+        );
+
+        // 5. Clearing selection schedules a `refresh_window_on_change` redraw when `vcx.update`
+        //    flushes effects; drain it before measuring the restored virtualized draw.
+        vcx.update(|window, cx| {
+            TextSelection::clear(window, cx);
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        let cleared_sel = vcx.update(|window, cx| {
+            reset_telemetry();
+            let _ = window.draw(cx);
+            TextSelection::has_selection(window, cx)
+        });
+        let (measured, prepainted, _, _, _) = snapshot_telemetry();
+        assert!(
+            !cleared_sel,
+            "TextSelection::clear must deactivate selection"
+        );
+        assert_eq!(measured, 0);
+        assert!(
+            (4..=16).contains(&prepainted.len()),
+            "clearing selection must restore row virtualization, got {}",
+            prepainted.len()
+        );
+
+        // 6. Replacing `host.fixtures` with a new `Arc::new(...)` snapshot (`!shares_data`)
+        //    invalidates `VirtualTableState` and triggers a clean single 44-row re-measure,
+        //    then returns to O(1) (`measured == 0`) on the next frame.
+        let fresh_fixtures = Arc::new(crate::fixtures::load());
+        assert!(
+            !fixtures.shares_data(&fresh_fixtures),
+            "fresh fixtures snapshot must not share data with the previous snapshot"
+        );
+        vcx.update(|window, cx| {
+            host.update(cx, |h, cx| {
+                h.fixtures = Arc::clone(&fresh_fixtures);
+                cx.notify();
+            });
+            reset_telemetry();
+            let _ = window.draw(cx);
+        });
+        let (measured, _, _, _, _) = snapshot_telemetry();
+        assert_eq!(
+            measured, 44,
+            "replacing fixtures snapshot (!shares_data) must invalidate and re-measure all 44 rows once"
+        );
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            reset_telemetry();
+            let _ = window.draw(cx);
+        });
+        let (measured, prepainted, painted, _, _) = snapshot_telemetry();
+        assert_eq!(
+            measured, 0,
+            "frame after fixtures re-measure must return to O(1) cached heights"
+        );
+        assert!(
+            (4..=16).contains(&prepainted.len()),
+            "post-invalidation steady-state draw must stay virtualized, got {}",
+            prepainted.len()
+        );
+        assert_eq!(painted, prepainted.len());
+
+        // 7. Changing display timezone or UI font invalidates `VirtualTableState` once, then
+        //    returns to O(1) cached heights on the next frame.
+        crate::messages::set_timezone_override(Some("Asia/Tokyo"));
+        vcx.update(|window, cx| {
+            reset_telemetry();
+            let _ = window.draw(cx);
+        });
+        let (measured, _, _, _, _) = snapshot_telemetry();
+        assert_eq!(
+            measured, 44,
+            "changing display timezone must invalidate and re-measure all 44 rows once"
+        );
+        vcx.update(|window, cx| {
+            reset_telemetry();
+            let _ = window.draw(cx);
+        });
+        let (measured, _, _, _, _) = snapshot_telemetry();
+        assert_eq!(
+            measured, 0,
+            "frame after timezone re-measure must return to O(1) cached heights"
+        );
+
+        vcx.update(|window, cx| {
+            crate::theme::set_font(0, cx);
+            reset_telemetry();
+            let _ = window.draw(cx);
+        });
+        let (measured, _, _, _, _) = snapshot_telemetry();
+        assert_eq!(
+            measured, 44,
+            "switching UI font must invalidate and re-measure all 44 rows once"
+        );
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            reset_telemetry();
+            let _ = window.draw(cx);
+        });
+        let (measured, _, _, before_unmount_bounds_opt, _) = snapshot_telemetry();
+        let before_unmount_bounds =
+            before_unmount_bounds_opt.expect("bounds recorded before unmount");
+        assert_eq!(
+            measured, 0,
+            "frame after font re-measure must return to O(1) cached heights"
+        );
+
+        // 8. Unmounting & remounting `VirtualTableElement` (simulating `List` off-screen
+        //    eviction of GPUI element state) hits `VIRTUAL_TABLE_HEIGHT_CACHE` with `measured == 0`
+        //    and preserves exact cached height on its very first frame.
+        vcx.update(|window, cx| {
+            host.update(cx, |h, cx| {
+                h.mounted = false;
+                cx.notify();
+            });
+            reset_telemetry();
+            let _ = window.draw(cx);
+        });
+        let (measured, prepainted, painted, _, _) = snapshot_telemetry();
+        assert_eq!(measured, 0);
+        assert!(prepainted.is_empty());
+        assert_eq!(painted, 0);
+        vcx.run_until_parked();
+
+        vcx.update(|window, cx| {
+            host.update(cx, |h, cx| {
+                h.mounted = true;
+                cx.notify();
+            });
+            reset_telemetry();
+            let _ = window.draw(cx);
+        });
+        let (measured, prepainted, painted, remount_bounds_opt, _) = snapshot_telemetry();
+        let remount_bounds = remount_bounds_opt.expect("remounted virtual table bounds recorded");
+        assert_eq!(
+            measured, 0,
+            "remounting after element_state eviction must hit VIRTUAL_TABLE_HEIGHT_CACHE with 0 row measurements"
+        );
+        assert_eq!(
+            remount_bounds.size.height, before_unmount_bounds.size.height,
+            "remounted table must preserve exact cached total height on its first frame"
+        );
+        assert!(
+            (4..=16).contains(&prepainted.len()),
+            "remounted table must stay virtualized on its first frame, got {}",
+            prepainted.len()
+        );
+        assert_eq!(painted, prepainted.len());
+        vcx.run_until_parked();
+
+        // 9. Narrow pane (e.g. ThreadPanel at 380px): once measured, unmounting and remounting
+        //    also hits `VIRTUAL_TABLE_HEIGHT_CACHE` at the real narrow width with `measured == 0`
+        //    and zero 1-frame height jump.
+        vcx.update(|window, cx| {
+            host.update(cx, |h, cx| {
+                h.width = px(380.);
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            reset_telemetry();
+            let _ = window.draw(cx);
+        });
+        let (measured, _, _, narrow_bounds_opt, _) = snapshot_telemetry();
+        let narrow_bounds = narrow_bounds_opt.expect("narrow virtual table bounds recorded");
+        assert_eq!(measured, 0);
+        assert!(
+            narrow_bounds.size.width < px(400.),
+            "narrow table bounds should reflect 380px host width, got {:?}",
+            narrow_bounds.size.width
+        );
+
+        vcx.update(|window, cx| {
+            host.update(cx, |h, cx| {
+                h.mounted = false;
+                cx.notify();
+            });
+            reset_telemetry();
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+
+        vcx.update(|window, cx| {
+            host.update(cx, |h, cx| {
+                h.mounted = true;
+                cx.notify();
+            });
+            reset_telemetry();
+            let _ = window.draw(cx);
+        });
+        let (measured, prepainted, painted, remount_narrow_opt, _) = snapshot_telemetry();
+        let remount_narrow = remount_narrow_opt.expect("remounted narrow bounds recorded");
+        assert_eq!(
+            measured, 0,
+            "remounting narrow table must hit VIRTUAL_TABLE_HEIGHT_CACHE without re-measuring"
+        );
+        assert_eq!(
+            remount_narrow.size.height, narrow_bounds.size.height,
+            "remounted narrow table must keep exact cached height on its first frame"
+        );
+        assert!(
+            (2..=16).contains(&prepainted.len()),
+            "remounted narrow table must stay virtualized, got {}",
+            prepainted.len()
+        );
+        assert_eq!(painted, prepainted.len());
+
+        crate::messages::set_timezone_override(None);
+        blocks::clear_virtual_table_height_cache();
     }
 }

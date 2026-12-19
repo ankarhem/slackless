@@ -317,23 +317,35 @@ fn render_body(
     };
     let mut rendered = 0;
     for (ix, (block, part)) in message.blocks.iter().zip(&model.parts).enumerate() {
-        let elements: Vec<AnyElement> = match part {
+        match part {
             BodyPart::Rich(containers) => {
                 let (key, order) = kcx.text_theme();
-                render_containers(
+                let elements = render_containers(
                     containers,
                     &RunTheme::body(cx, key.into(), order, body_links.clone()),
-                )
+                );
+                rendered += elements.len();
+                column = column.children(elements);
             }
-            BodyPart::Kit => match block {
-                Block::Unknown { r#type, raw } => blockkit::block(r#type, raw, ix, kcx, cx)
-                    .into_iter()
-                    .collect(),
-                Block::RichText(_) => Vec::new(),
-            },
-        };
-        rendered += elements.len();
-        column = column.children(elements);
+            BodyPart::Table(parsed) => {
+                rendered += 1;
+                column = column.child(blockkit::render_parsed_table_block(parsed, ix, kcx, cx));
+            }
+            BodyPart::DataTable(parsed) => {
+                rendered += 1;
+                column = column.child(blockkit::render_parsed_data_table_block(
+                    parsed, ix, kcx, cx,
+                ));
+            }
+            BodyPart::Kit => {
+                if let Block::Unknown { r#type, raw } = block
+                    && let Some(el) = blockkit::block(r#type, raw, ix, kcx, cx)
+                {
+                    rendered += 1;
+                    column = column.child(el);
+                }
+            }
+        }
     }
     if rendered == 0 && !message.text.is_empty() {
         let (key, order) = kcx.text_theme();

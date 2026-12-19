@@ -1,5 +1,10 @@
 //! Block Kit container and modern block renderers (video, call, alert, card, plan, tables, etc.).
 
+use gpui_kit::gpui::{
+    AvailableSpace, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, LayoutId,
+    Pixels, Style, point, relative, size,
+};
+
 use super::*;
 
 /// Slack's Block Kit `video` block: clickable title + thumbnail preview + description/provider.
@@ -1703,11 +1708,14 @@ pub(super) fn url_source_element(raw: &Json, ix: usize, kcx: &KitCx, cx: &App) -
         .into_any_element()
 }
 
-/// Slack's Block Kit `table` block: first row tinted as a header, column alignment from
-/// `column_settings`, each cell either `raw_text` or nested `rich_text`.
 /// Modern Block Kit `data_table` block (`F-COLLAB-719`): structured column headers + rows
-/// (accepts row objects keyed by column `key`/`id` or positional cell arrays).
-pub(super) fn data_table_block(raw: &Json, ix: usize, kcx: &KitCx, cx: &App) -> Div {
+/// rendered from a pre-parsed [`ParsedDataTable`] (zero JSON hashing on scroll frames).
+pub(crate) fn render_parsed_data_table_block(
+    parsed: &Rc<ParsedDataTable>,
+    ix: usize,
+    kcx: &KitCx,
+    cx: &App,
+) -> Div {
     let theme = cx.theme();
     let (border, header_bg, fg, muted) = (
         theme.border,
@@ -1715,7 +1723,6 @@ pub(super) fn data_table_block(raw: &Json, ix: usize, kcx: &KitCx, cx: &App) -> 
         theme.foreground,
         theme.muted_foreground,
     );
-    let parsed = parse_cached_data_table_block(raw);
 
     let mut table = v_flex()
         .debug_selector(|| format!("bk-table-{}-{ix}", kcx.ts.as_str()))
@@ -1798,6 +1805,13 @@ pub(super) fn data_table_block(raw: &Json, ix: usize, kcx: &KitCx, cx: &App) -> 
     table
 }
 
+/// Modern Block Kit `data_table` block (`F-COLLAB-719`): structured column headers + rows
+/// (accepts row objects keyed by column `key`/`id` or positional cell arrays).
+pub(super) fn data_table_block(raw: &Json, ix: usize, kcx: &KitCx, cx: &App) -> Div {
+    let parsed = parse_cached_data_table_block(raw);
+    render_parsed_data_table_block(&parsed, ix, kcx, cx)
+}
+
 /// Compact colored `tag` badge element (`F-COLLAB-787`).
 pub(super) fn tag_element(element: &Json, cx: &App) -> Div {
     let theme = cx.theme();
@@ -1873,10 +1887,565 @@ pub(super) fn citation_element(element: &Json, ix: usize, kcx: &KitCx, cx: &App)
     chip.into_any_element()
 }
 
-pub(super) fn table_block(raw: &Json, ix: usize, kcx: &KitCx, cx: &App) -> Div {
+/// Tables with more rows than this threshold render through [`VirtualTableElement`] so scroll
+/// frames only build, lay out, and paint rows intersecting the current viewport mask.
+const VIRTUAL_TABLE_ROW_THRESHOLD: usize = 6;
+
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct VirtualTableTelemetry {
+    pub(super) measured_rows: usize,
+    pub(super) prepainted_rows: Vec<usize>,
+    pub(super) painted_rows: usize,
+    pub(super) last_bounds: Option<Bounds<Pixels>>,
+    pub(super) row_heights: Vec<Pixels>,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static VIRTUAL_TABLE_TELEMETRY: RefCell<VirtualTableTelemetry> =
+        RefCell::new(VirtualTableTelemetry::default());
+}
+
+fn render_table_row(
+    parsed: &ParsedTable,
+    r_ix: usize,
+    ix: usize,
+    kcx: &KitCx,
+    border: Hsla,
+    header_bg: Hsla,
+    cx: &App,
+) -> Div {
+    let is_header = r_ix == 0;
+    let mut row_el = h_flex()
+        .w_full()
+        .items_stretch()
+        .when(is_header, |r| {
+            r.bg(header_bg).font_weight(FontWeight::SEMIBOLD)
+        })
+        .when(r_ix > 0, |r| r.border_t_1().border_color(border));
+    let Some(cells) = parsed.rows.get(r_ix) else {
+        return row_el;
+    };
+    for (c_ix, cell) in cells.iter().enumerate() {
+        let align = parsed
+            .alignments
+            .get(c_ix)
+            .copied()
+            .unwrap_or(TableAlign::Left);
+        let content: AnyElement = match cell {
+            ParsedTableCell::RichText(block) => {
+                let cell_ts = Ts::new(format!("{}-t{ix}r{r_ix}c{c_ix}", kcx.ts.as_str()));
+                let nested = kcx.nested(kcx.fixtures, kcx.kit, &cell_ts);
+                v_flex()
+                    .min_w_0()
+                    .children(messages::render_block(block, 0, &nested, false, cx))
+                    .into_any_element()
+            }
+            ParsedTableCell::Plain(text) => div()
+                .child(plain_label(text.as_ref(), cx))
+                .into_any_element(),
+        };
+        row_el = row_el.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .px_2p5()
+                .py_1p5()
+                .when(c_ix > 0, |c| c.border_l_1().border_color(border))
+                .when(align == TableAlign::Right, |c| c.flex().justify_end())
+                .when(align == TableAlign::Center, |c| c.flex().justify_center())
+                .child(content),
+        );
+    }
+    row_el
+}
+
+const VIRTUAL_TABLE_HEIGHT_CACHE_CAP: usize = 128;
+
+type VirtualTableCacheKey = (usize, Ts, usize);
+
+struct VirtualTableEnv {
+    rem_size: Pixels,
+    scale_factor: f32,
+    emoji_text_mode: bool,
+    clock_24h: bool,
+    tz_gen: u64,
+    font_family: SharedString,
+    mono_font_family: SharedString,
+}
+
+impl VirtualTableEnv {
+    fn capture(window: &Window, cx: &App) -> Self {
+        let prefs = crate::preferences::display_prefs(cx);
+        let theme = cx.theme();
+        Self {
+            rem_size: window.rem_size(),
+            scale_factor: window.scale_factor(),
+            emoji_text_mode: prefs.emoji_text_mode,
+            clock_24h: prefs.clock_24h,
+            tz_gen: messages::timezone_generation(),
+            font_family: theme.font_family.clone(),
+            mono_font_family: theme.mono_font_family.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct VirtualTableState {
+    parsed: Rc<ParsedTable>,
+    fixtures: Arc<Fixtures>,
+    measured_width: Pixels,
+    rem_size: Pixels,
+    scale_factor: f32,
+    emoji_text_mode: bool,
+    clock_24h: bool,
+    tz_gen: u64,
+    font_family: SharedString,
+    mono_font_family: SharedString,
+    row_heights: Rc<Vec<Pixels>>,
+    total_height: Pixels,
+}
+
+impl VirtualTableState {
+    fn empty(parsed: Rc<ParsedTable>, fixtures: Arc<Fixtures>, env: &VirtualTableEnv) -> Self {
+        Self {
+            parsed,
+            fixtures,
+            measured_width: px(0.),
+            rem_size: env.rem_size,
+            scale_factor: env.scale_factor,
+            emoji_text_mode: env.emoji_text_mode,
+            clock_24h: env.clock_24h,
+            tz_gen: env.tz_gen,
+            font_family: env.font_family.clone(),
+            mono_font_family: env.mono_font_family.clone(),
+            row_heights: Rc::new(Vec::new()),
+            total_height: px(0.),
+        }
+    }
+
+    fn measured(
+        parsed: Rc<ParsedTable>,
+        fixtures: Arc<Fixtures>,
+        measured_width: Pixels,
+        env: &VirtualTableEnv,
+        row_heights: Rc<Vec<Pixels>>,
+        total_height: Pixels,
+    ) -> Self {
+        Self {
+            parsed,
+            fixtures,
+            measured_width,
+            rem_size: env.rem_size,
+            scale_factor: env.scale_factor,
+            emoji_text_mode: env.emoji_text_mode,
+            clock_24h: env.clock_24h,
+            tz_gen: env.tz_gen,
+            font_family: env.font_family.clone(),
+            mono_font_family: env.mono_font_family.clone(),
+            row_heights,
+            total_height,
+        }
+    }
+
+    fn matches_content(
+        &self,
+        parsed: &Rc<ParsedTable>,
+        fixtures: &Arc<Fixtures>,
+        env: &VirtualTableEnv,
+    ) -> bool {
+        Rc::ptr_eq(&self.parsed, parsed)
+            && self.fixtures.shares_data(fixtures)
+            && self.row_heights.len() == parsed.rows.len()
+            && (self.rem_size - env.rem_size).abs() <= px(0.01)
+            && (self.scale_factor - env.scale_factor).abs() <= 0.001
+            && self.emoji_text_mode == env.emoji_text_mode
+            && self.clock_24h == env.clock_24h
+            && self.tz_gen == env.tz_gen
+            && self.font_family == env.font_family
+            && self.mono_font_family == env.mono_font_family
+    }
+
+    fn matches_width(&self, width: Pixels) -> bool {
+        (self.measured_width - width).abs() <= px(0.5)
+    }
+}
+
+struct CachedVirtualTableState {
+    state: VirtualTableState,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct VirtualTableHeightCache {
+    entries: HashMap<VirtualTableCacheKey, CachedVirtualTableState>,
+    tick: u64,
+}
+
+impl VirtualTableHeightCache {
+    fn lookup(
+        &mut self,
+        key: &VirtualTableCacheKey,
+        parsed: &Rc<ParsedTable>,
+        fixtures: &Arc<Fixtures>,
+        env: &VirtualTableEnv,
+    ) -> Result<VirtualTableState, Option<Pixels>> {
+        let Some(entry) = self.entries.get_mut(key) else {
+            return Err(None);
+        };
+        if !Rc::ptr_eq(&entry.state.parsed, parsed) {
+            return Err(None);
+        }
+        if entry.state.matches_content(parsed, fixtures, env) {
+            self.tick += 1;
+            entry.last_used = self.tick;
+            Ok(entry.state.clone())
+        } else {
+            let prev_width =
+                (entry.state.measured_width > px(0.)).then_some(entry.state.measured_width);
+            Err(prev_width)
+        }
+    }
+
+    fn insert(&mut self, key: VirtualTableCacheKey, state: VirtualTableState) {
+        self.tick += 1;
+        let now = self.tick;
+        if !self.entries.contains_key(&key) {
+            super::evict_lru_map(&mut self.entries, VIRTUAL_TABLE_HEIGHT_CACHE_CAP, |e| {
+                e.last_used
+            });
+        }
+        self.entries.insert(
+            key,
+            CachedVirtualTableState {
+                state,
+                last_used: now,
+            },
+        );
+    }
+}
+
+thread_local! {
+    /// Bounded LRU cache of measured [`VirtualTableState`] snapshots keyed by
+    /// `(Rc::as_ptr(&parsed), ts, block_ix)` so tables remounted after `List` off-screen
+    /// eviction resume in O(1) at their last measured width without a 1-frame height jump.
+    static VIRTUAL_TABLE_HEIGHT_CACHE: RefCell<VirtualTableHeightCache> =
+        RefCell::new(VirtualTableHeightCache::default());
+}
+
+#[cfg(test)]
+pub(super) fn clear_virtual_table_height_cache() {
+    VIRTUAL_TABLE_HEIGHT_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache.entries.clear();
+        cache.tick = 0;
+    });
+}
+
+/// Row-virtualized GPUI element for large Block Kit `table` blocks (`rows.len() > 6`): caches
+/// per-row heights in element state (and a bounded LRU across `List` evictions) so steady-state
+/// `request_layout` is O(1) and `prepaint`/`paint` only build and lay out the rows intersecting
+/// the viewport mask (or all rows while text selection is active).
+struct VirtualTableElement {
+    id: ElementId,
+    parsed: Rc<ParsedTable>,
+    kit: OwnedKitCx,
+    ix: usize,
+    table_order_base: u64,
+    border: Hsla,
+    header_bg: Hsla,
+}
+
+impl VirtualTableElement {
+    fn cache_key(&self) -> VirtualTableCacheKey {
+        (
+            Rc::as_ptr(&self.parsed) as usize,
+            self.kit.ts.clone(),
+            self.ix,
+        )
+    }
+
+    fn render_row(&self, r_ix: usize, cx: &App) -> AnyElement {
+        let rich_before = self.parsed.row_rich_prefix.get(r_ix).copied().unwrap_or(0);
+        let row_order_base = self.table_order_base + rich_before * THEME_ORDER_STRIDE;
+        let kcx = self.kit.as_kit_cx(row_order_base);
+        render_table_row(
+            &self.parsed,
+            r_ix,
+            self.ix,
+            &kcx,
+            self.border,
+            self.header_bg,
+            cx,
+        )
+        .id(r_ix)
+        .into_any_element()
+    }
+
+    fn measure_all_rows(
+        &self,
+        width: Pixels,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (Vec<Pixels>, Pixels) {
+        let row_count = self.parsed.rows.len();
+        let mut row_heights = Vec::with_capacity(row_count);
+        let mut total_height = px(0.);
+        let available = size(AvailableSpace::Definite(width), AvailableSpace::MinContent);
+        for r_ix in 0..row_count {
+            #[cfg(test)]
+            VIRTUAL_TABLE_TELEMETRY.with(|t| t.borrow_mut().measured_rows += 1);
+            let mut row_el = self.render_row(r_ix, cx);
+            let h = row_el.layout_as_root(available, window, cx).height;
+            row_heights.push(h);
+            total_height += h;
+        }
+        (row_heights, total_height)
+    }
+}
+
+impl Element for VirtualTableElement {
+    type RequestLayoutState = ();
+    type PrepaintState = Vec<AnyElement>;
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let global_id = global_id.expect("VirtualTableElement must have a stable element id");
+        let env = VirtualTableEnv::capture(window, cx);
+
+        let cached: Result<Pixels, Option<Pixels>> =
+            window.with_element_state(global_id, |state: Option<VirtualTableState>, _window| {
+                if let Some(state) = state {
+                    if state.matches_content(&self.parsed, &self.kit.fixtures, &env) {
+                        let total = state.total_height;
+                        (Ok(total), state)
+                    } else {
+                        let prev_width =
+                            (state.measured_width > px(0.)).then_some(state.measured_width);
+                        (Err(prev_width), state)
+                    }
+                } else {
+                    let key = self.cache_key();
+                    let lru = VIRTUAL_TABLE_HEIGHT_CACHE.with(|cache| {
+                        cache
+                            .borrow_mut()
+                            .lookup(&key, &self.parsed, &self.kit.fixtures, &env)
+                    });
+                    match lru {
+                        Ok(state) => {
+                            let total = state.total_height;
+                            (Ok(total), state)
+                        }
+                        Err(prev_width) => (
+                            Err(prev_width),
+                            VirtualTableState::empty(
+                                Rc::clone(&self.parsed),
+                                Arc::clone(&self.kit.fixtures),
+                                &env,
+                            ),
+                        ),
+                    }
+                }
+            });
+
+        let total_height = match cached {
+            Ok(total) => total,
+            Err(prev_width) => {
+                // Initial estimate matches outer `max_w(px(760.))` minus `border_1()` (2px)
+                // clamped to the viewport width; `prepaint` reconciles immediately if actual
+                // bounds differ (e.g. narrow thread panel or window resize).
+                let width = prev_width.unwrap_or_else(|| {
+                    (window.viewport_size().width - px(2.)).clamp(px(160.), px(758.))
+                });
+                let (row_heights, total_height) = self.measure_all_rows(width, window, cx);
+                let new_state = VirtualTableState::measured(
+                    Rc::clone(&self.parsed),
+                    Arc::clone(&self.kit.fixtures),
+                    width,
+                    &env,
+                    Rc::new(row_heights),
+                    total_height,
+                );
+                let key = self.cache_key();
+                VIRTUAL_TABLE_HEIGHT_CACHE.with(|cache| {
+                    cache.borrow_mut().insert(key, new_state.clone());
+                });
+                window.with_element_state(global_id, |_: Option<VirtualTableState>, _window| {
+                    ((), new_state)
+                });
+                total_height
+            }
+        };
+
+        let style = Style {
+            size: size(relative(1.).into(), total_height.into()),
+            ..Default::default()
+        };
+        (
+            window.request_layout(style, std::iter::empty::<LayoutId>(), cx),
+            (),
+        )
+    }
+
+    fn prepaint(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        #[cfg(test)]
+        VIRTUAL_TABLE_TELEMETRY.with(|t| t.borrow_mut().last_bounds = Some(bounds));
+
+        if bounds.size.width <= px(0.) {
+            return Vec::new();
+        }
+        let global_id = global_id.expect("VirtualTableElement must have a stable element id");
+        let env = VirtualTableEnv::capture(window, cx);
+
+        let mask = window.content_mask().bounds;
+        let selection_active = gpui_kit::base::TextSelection::has_selection(window, cx);
+        let table_visible = bounds.intersects(&mask);
+
+        let cached_heights: Option<Rc<Vec<Pixels>>> =
+            window.with_element_state(global_id, |state: Option<VirtualTableState>, _window| {
+                if let Some(state) = state {
+                    let hit = state.matches_content(&self.parsed, &self.kit.fixtures, &env)
+                        && state.matches_width(bounds.size.width);
+                    let heights = hit.then(|| Rc::clone(&state.row_heights));
+                    (heights, state)
+                } else {
+                    (
+                        None,
+                        VirtualTableState::empty(
+                            Rc::clone(&self.parsed),
+                            Arc::clone(&self.kit.fixtures),
+                            &env,
+                        ),
+                    )
+                }
+            });
+
+        let available = size(
+            AvailableSpace::Definite(bounds.size.width),
+            AvailableSpace::MinContent,
+        );
+
+        let Some(row_heights) = cached_heights else {
+            let row_count = self.parsed.rows.len();
+            let mut row_heights = Vec::with_capacity(row_count);
+            let mut total_height = px(0.);
+            let mut painted_rows = Vec::new();
+            let mut y = bounds.origin.y;
+            for r_ix in 0..row_count {
+                #[cfg(test)]
+                VIRTUAL_TABLE_TELEMETRY.with(|t| t.borrow_mut().measured_rows += 1);
+                let mut row_el = self.render_row(r_ix, cx);
+                let h = row_el.layout_as_root(available, window, cx).height;
+                row_heights.push(h);
+                total_height += h;
+                if (table_visible || selection_active)
+                    && (selection_active || (y + h >= mask.top() && y <= mask.bottom()))
+                {
+                    #[cfg(test)]
+                    VIRTUAL_TABLE_TELEMETRY.with(|t| t.borrow_mut().prepainted_rows.push(r_ix));
+                    row_el.prepaint_at(point(bounds.origin.x, y), window, cx);
+                    painted_rows.push(row_el);
+                }
+                y += h;
+            }
+            #[cfg(test)]
+            VIRTUAL_TABLE_TELEMETRY.with(|t| t.borrow_mut().row_heights = row_heights.clone());
+            let new_state = VirtualTableState::measured(
+                Rc::clone(&self.parsed),
+                Arc::clone(&self.kit.fixtures),
+                bounds.size.width,
+                &env,
+                Rc::new(row_heights),
+                total_height,
+            );
+            let key = self.cache_key();
+            VIRTUAL_TABLE_HEIGHT_CACHE.with(|cache| {
+                cache.borrow_mut().insert(key, new_state.clone());
+            });
+            window.with_element_state(global_id, |_: Option<VirtualTableState>, _window| {
+                ((), new_state)
+            });
+            if (total_height - bounds.size.height).abs() > px(0.5) {
+                window.refresh();
+            }
+            return painted_rows;
+        };
+
+        #[cfg(test)]
+        VIRTUAL_TABLE_TELEMETRY.with(|t| t.borrow_mut().row_heights = row_heights.as_ref().clone());
+
+        if !table_visible && !selection_active {
+            return Vec::new();
+        }
+
+        let mut painted_rows = Vec::new();
+        let mut y = bounds.origin.y;
+        for (r_ix, &h) in row_heights.iter().enumerate() {
+            if selection_active || (y + h >= mask.top() && y <= mask.bottom()) {
+                #[cfg(test)]
+                VIRTUAL_TABLE_TELEMETRY.with(|t| t.borrow_mut().prepainted_rows.push(r_ix));
+                let mut row_el = self.render_row(r_ix, cx);
+                row_el.layout_as_root(available, window, cx);
+                row_el.prepaint_at(point(bounds.origin.x, y), window, cx);
+                painted_rows.push(row_el);
+            }
+            y += h;
+        }
+        painted_rows
+    }
+
+    fn paint(
+        &mut self,
+        _global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        #[cfg(test)]
+        VIRTUAL_TABLE_TELEMETRY.with(|t| t.borrow_mut().painted_rows += prepaint.len());
+        for row_el in prepaint.iter_mut() {
+            row_el.paint(window, cx);
+        }
+    }
+}
+
+/// Slack's Block Kit `table` block rendered from a pre-parsed [`ParsedTable`]: first row tinted
+/// as a header, column alignment from `column_settings`, each cell either `raw_text` or nested
+/// `rich_text`. Large tables (`> VIRTUAL_TABLE_ROW_THRESHOLD` rows) virtualize their rows through
+/// [`VirtualTableElement`].
+pub(crate) fn render_parsed_table_block(
+    parsed: &Rc<ParsedTable>,
+    ix: usize,
+    kcx: &KitCx,
+    cx: &App,
+) -> Div {
     let theme = cx.theme();
     let (border, header_bg, fg) = (theme.border, theme.secondary, theme.foreground);
-    let parsed = parse_cached_table_block(raw);
     let mut table = v_flex()
         .debug_selector(|| format!("bk-table-{}-{ix}", kcx.ts.as_str()))
         .w_full()
@@ -1888,49 +2457,33 @@ pub(super) fn table_block(raw: &Json, ix: usize, kcx: &KitCx, cx: &App) -> Div {
         .overflow_hidden()
         .text_xs()
         .text_color(fg);
-    for (r_ix, cells) in parsed.rows.iter().enumerate() {
-        let is_header = r_ix == 0;
-        let mut row_el = h_flex()
-            .w_full()
-            .items_stretch()
-            .when(is_header, |r| {
-                r.bg(header_bg).font_weight(FontWeight::SEMIBOLD)
-            })
-            .when(r_ix > 0, |r| r.border_t_1().border_color(border));
-        for (c_ix, cell) in cells.iter().enumerate() {
-            let align = parsed
-                .alignments
-                .get(c_ix)
-                .copied()
-                .unwrap_or(TableAlign::Left);
-            let content: AnyElement = match cell {
-                ParsedTableCell::RichText(block) => {
-                    let cell_ts = Ts::new(format!("{}-t{ix}r{r_ix}c{c_ix}", kcx.ts.as_str()));
-                    let nested = kcx.nested(kcx.fixtures, kcx.kit, &cell_ts);
-                    v_flex()
-                        .min_w_0()
-                        .children(messages::render_block(block, 0, &nested, false, cx))
-                        .into_any_element()
-                }
-                ParsedTableCell::Plain(text) => div()
-                    .child(plain_label(text.as_ref(), cx))
-                    .into_any_element(),
-            };
-            row_el = row_el.child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .px_2p5()
-                    .py_1p5()
-                    .when(c_ix > 0, |c| c.border_l_1().border_color(border))
-                    .when(align == TableAlign::Right, |c| c.flex().justify_end())
-                    .when(align == TableAlign::Center, |c| c.flex().justify_center())
-                    .child(content),
-            );
+    if parsed.rows.len() <= VIRTUAL_TABLE_ROW_THRESHOLD {
+        for r_ix in 0..parsed.rows.len() {
+            table = table.child(render_table_row(
+                parsed, r_ix, ix, kcx, border, header_bg, cx,
+            ));
         }
-        table = table.child(row_el);
+        return table;
     }
-    table
+    let total_rich_cells = parsed.row_rich_prefix.last().copied().unwrap_or(0);
+    let table_order_base = kcx.reserve_order_slots(total_rich_cells);
+    table.child(VirtualTableElement {
+        id: ElementId::Name(SharedString::from(format!(
+            "bk-vtable-{}-{ix}",
+            kcx.ts.as_str()
+        ))),
+        parsed: Rc::clone(parsed),
+        kit: kcx.snapshot_owned(),
+        ix,
+        table_order_base,
+        border,
+        header_bg,
+    })
+}
+
+pub(super) fn table_block(raw: &Json, ix: usize, kcx: &KitCx, cx: &App) -> Div {
+    let parsed = parse_cached_table_block(raw);
+    render_parsed_table_block(&parsed, ix, kcx, cx)
 }
 
 pub(super) fn section(raw: &Json, ix: usize, kcx: &KitCx, cx: &App) -> Div {

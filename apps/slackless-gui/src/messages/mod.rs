@@ -33,8 +33,9 @@ use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerStat
 use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    AnyElement, App, AppContext as _, Bounds, Context, Div, Entity, EventEmitter, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Point, Render, SharedString,
+    AnyElement, App, AppContext as _, Bounds, Context, DispatchPhase, Div, Element, ElementId,
+    Entity, EventEmitter, FontWeight, GlobalElementId, InspectorElementId, InteractiveElement as _,
+    IntoElement, LayoutId, ParentElement as _, Pixels, Point, Render, ScrollEvent, SharedString,
     Stateful, StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription, Window,
     div, px, size,
 };
@@ -83,6 +84,7 @@ pub(crate) use shell::{
 pub use time::set_timezone_override;
 pub(crate) use time::{
     day_and_time_with, default_custom_datetime, local_utc_offset, parse_local_schedule,
+    timezone_generation,
 };
 #[cfg(test)]
 mod tests;
@@ -3037,6 +3039,90 @@ fn merge_older(history: &mut Vec<Rc<Message>>, mut older: Vec<Message>) {
     *history = merged;
 }
 
+/// Transparent element wrapper that records scroll activity in [`DispatchPhase::Capture`] before
+/// `child` paints.
+///
+/// `MessageScroller` wraps its list in `gpui_base::ScrollBounce`, which registers a Capture-phase
+/// [`ScrollEvent`] listener and calls `cx.stop_propagation()`. A bubble-phase `.on_scroll(...)`
+/// listener on a parent `div` therefore never fires during channel scrolling. Registering our
+/// Capture listener before painting `child` guarantees it runs before `ScrollBounce` (GPUI
+/// dispatches Capture listeners in forward registration order), adds zero layout/hitbox overhead,
+/// and never stops propagation.
+struct ScrollActivityCapture<E> {
+    child: E,
+}
+
+fn capture_scroll_activity<E: IntoElement>(child: E) -> ScrollActivityCapture<E::Element> {
+    ScrollActivityCapture {
+        child: child.into_element(),
+    }
+}
+
+impl<E: Element> Element for ScrollActivityCapture<E> {
+    type RequestLayoutState = E::RequestLayoutState;
+    type PrepaintState = E::PrepaintState;
+
+    fn id(&self) -> Option<ElementId> {
+        self.child.id()
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        self.child.source_location()
+    }
+
+    fn request_layout(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        self.child.request_layout(id, inspector_id, window, cx)
+    }
+
+    fn prepaint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        self.child
+            .prepaint(id, inspector_id, bounds, request_layout, window, cx)
+    }
+
+    fn paint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        window.on_mouse_event(move |event: &ScrollEvent, phase, window, _| {
+            if phase == DispatchPhase::Capture
+                && bounds.contains(&event.position)
+                && event.delta.pixel_delta(window.line_height()) != Point::default()
+            {
+                crate::perf::record_scroll_activity();
+            }
+        });
+        self.child.paint(
+            id,
+            inspector_id,
+            bounds,
+            request_layout,
+            prepaint,
+            window,
+            cx,
+        );
+    }
+}
+
 impl Render for MessageList {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let scroller = self.scroller.clone();
@@ -3121,11 +3207,12 @@ impl Render for MessageList {
         )
         .with_bottom_fade(background);
 
+        let scroller_el = capture_scroll_activity(scroller_el);
+
         if let Some(new_count) = detached_new_count {
             v_flex()
                 .size_full()
                 .min_h_0()
-                .on_scroll(|_, _, _| crate::perf::record_scroll_activity())
                 .child(div().flex_1().min_h_0().child(scroller_el))
                 .child(detached_jump_recent_bar(
                     new_count,
@@ -3134,12 +3221,7 @@ impl Render for MessageList {
                 ))
                 .into_any_element()
         } else {
-            div()
-                .size_full()
-                .min_h_0()
-                .on_scroll(|_, _, _| crate::perf::record_scroll_activity())
-                .child(scroller_el)
-                .into_any_element()
+            scroller_el.into_any_element()
         }
     }
 }
@@ -3391,5 +3473,101 @@ mod regression_tests {
             replies_1_eph.bottom(),
             day_2_eph.top()
         );
+    }
+
+    #[gpui_kit::gpui::test]
+    fn scroll_activity_fires_in_capture_phase_before_scroll_bounce(cx: &mut TestAppContext) {
+        use gpui::{ScrollDelta, TouchPhase, point};
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let fixtures = Arc::new(crate::fixtures::load());
+        let channel = ChannelId::from("C0GENERAL");
+        let slot: Rc<RefCell<Option<Entity<MessageList>>>> = Rc::new(RefCell::new(None));
+        let (_root, vcx) = cx.add_window_view({
+            let channel = channel.clone();
+            let slot = slot.clone();
+            move |window, cx| {
+                let list = MessageList::new(fixtures, channel, window, cx);
+                *slot.borrow_mut() = Some(list.clone());
+                Root::new(list, window, cx)
+            }
+        });
+        let list = slot.borrow().clone().expect("MessageList must mount");
+
+        // Populate enough rows to exceed the viewport height so `ScrollBounce` computes
+        // `max_scroll_extent > 0` and actually calls `cx.stop_propagation()` in Capture phase.
+        let messages: Vec<Message> = (0..40)
+            .map(|ix| Message {
+                ts: Ts::from(format!("170000{:04}.000100", ix * 10)),
+                user: Some(UserId::from(if ix % 2 == 0 { "U0ALICE" } else { "U0BOB" })),
+                text: format!("scrollable message {ix}"),
+                ..Default::default()
+            })
+            .collect();
+
+        let middle = vcx.update(|window, cx| {
+            list.update(cx, |list, cx| {
+                list.set_history(channel.clone(), messages, cx);
+            });
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+            let size = window.viewport_size();
+            point(size.width / 2., size.height / 2.)
+        });
+
+        crate::perf::reset_for_test();
+        assert!(
+            !crate::perf::is_actively_scrolling(),
+            "perf scroll state must start idle after reset"
+        );
+
+        // 1. Non-zero scroll inside `MessageList` must record scroll activity even though
+        //    `ScrollBounce` handles the event in `DispatchPhase::Capture` and stops propagation.
+        vcx.simulate_event(ScrollEvent {
+            position: middle,
+            delta: ScrollDelta::Pixels(point(px(0.), px(120.))),
+            touch_phase: TouchPhase::Moved,
+            ..Default::default()
+        });
+        assert!(
+            crate::perf::is_actively_scrolling(),
+            "capture-phase scroll listener must record activity before ScrollBounce stops propagation"
+        );
+        assert!(
+            !vcx.read(|cx| list.read(cx).scroller.read(cx).is_following_tail()),
+            "ScrollBounce must still receive and apply the scroll event"
+        );
+
+        // 2. Zero-delta momentum-end events must not falsely mark the window as actively scrolling.
+        crate::perf::reset_for_test();
+        vcx.simulate_event(ScrollEvent {
+            position: middle,
+            delta: ScrollDelta::Pixels(Point::default()),
+            touch_phase: TouchPhase::Ended,
+            ..Default::default()
+        });
+        assert!(
+            !crate::perf::is_actively_scrolling(),
+            "zero-delta TouchPhase::Ended scroll event must not record scroll activity"
+        );
+
+        // 3. Scroll events outside the `MessageList` bounds must not trigger its capture listener.
+        crate::perf::reset_for_test();
+        vcx.simulate_event(ScrollEvent {
+            position: point(px(-10.), px(-10.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(120.))),
+            touch_phase: TouchPhase::Moved,
+            ..Default::default()
+        });
+        assert!(
+            !crate::perf::is_actively_scrolling(),
+            "scroll outside MessageList bounds must not record scroll activity"
+        );
+
+        crate::perf::reset_for_test();
     }
 }

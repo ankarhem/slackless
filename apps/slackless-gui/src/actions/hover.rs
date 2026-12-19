@@ -1,5 +1,6 @@
 //! Floating message hover toolbar and unified [`HoverOverlay`] / [`HoverHandle`] lifecycle.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
@@ -7,9 +8,9 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, Size, h_flex};
 use gpui_kit::gpui::{
-    Anchor, AnyElement, App, Div, ElementId, Entity, EntityId, InteractiveElement as _,
+    Anchor, AnyElement, App, Div, ElementId, Entity, EntityId, Global, InteractiveElement as _,
     IntoElement, ParentElement as _, RenderOnce, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, WindowId, div, px,
 };
 
 use super::menu::{MenuOrigin, actions_menu};
@@ -58,6 +59,193 @@ type RevealCallback = Rc<dyn Fn(bool, &mut Window, &mut App)>;
 /// Builder closure for a [`HoverOverlay`] element tree.
 type HoverOverlayBuilder = Box<dyn FnOnce(HoverHandle, &mut Window, &mut App) -> AnyElement>;
 
+/// Single coalesced deferred-reveal target per window while active scrolling suppresses
+/// transient row hover churn.
+struct PendingScrollHover {
+    state: WeakEntity<HoverOverlayState>,
+    settle_gen: u64,
+    owner_view: EntityId,
+    on_revealed: Option<RevealCallback>,
+}
+
+#[derive(Default)]
+struct WindowScrollSettle {
+    pending: Option<PendingScrollHover>,
+    timer_running: bool,
+}
+
+#[derive(Default)]
+struct ScrollSettleHover {
+    windows: HashMap<WindowId, WindowScrollSettle>,
+    #[cfg(test)]
+    spawned_tasks: usize,
+}
+
+impl Global for ScrollSettleHover {}
+
+fn clear_pending_state(state: &WeakEntity<HoverOverlayState>, cx: &mut App) {
+    let _ = state.update(cx, |s, _| {
+        s.pending_host = false;
+        s.settle_gen = s.settle_gen.wrapping_add(1);
+    });
+}
+
+fn schedule_scroll_settle_hover(
+    state: &Entity<HoverOverlayState>,
+    owner_view: EntityId,
+    on_revealed: &Option<RevealCallback>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let settle_gen = state.update(cx, |s, _| {
+        if s.host {
+            return None;
+        }
+        s.pending_host = true;
+        s.settle_gen = s.settle_gen.wrapping_add(1);
+        Some(s.settle_gen)
+    });
+    let Some(settle_gen) = settle_gen else {
+        return;
+    };
+
+    let window_id = window.window_handle().window_id();
+    if cx
+        .try_global::<ScrollSettleHover>()
+        .is_some_and(|g| !g.windows.is_empty() && !g.windows.contains_key(&window_id))
+    {
+        let live: Vec<WindowId> = cx.windows().into_iter().map(|w| w.window_id()).collect();
+        cx.default_global::<ScrollSettleHover>()
+            .windows
+            .retain(|id, _| live.contains(id));
+    }
+
+    let (prev_state, should_spawn) = {
+        let global = cx.default_global::<ScrollSettleHover>();
+        let entry = global.windows.entry(window_id).or_default();
+        let prev = entry.pending.replace(PendingScrollHover {
+            state: state.downgrade(),
+            settle_gen,
+            owner_view,
+            on_revealed: on_revealed.clone(),
+        });
+        let should_spawn = !entry.timer_running;
+        if should_spawn {
+            entry.timer_running = true;
+            #[cfg(test)]
+            {
+                global.spawned_tasks += 1;
+            }
+        }
+        (prev.map(|p| p.state), should_spawn)
+    };
+
+    if let Some(prev) = prev_state
+        && prev.entity_id() != state.entity_id()
+    {
+        clear_pending_state(&prev, cx);
+    }
+
+    if !should_spawn {
+        return;
+    }
+
+    window
+        .spawn(cx, async move |cx| {
+            loop {
+                if let Some(rem) = crate::perf::scroll_settle_remaining() {
+                    cx.background_executor()
+                        .timer(rem + std::time::Duration::from_millis(20))
+                        .await;
+                    if crate::perf::scroll_settle_remaining().is_some() {
+                        let keep_running = cx
+                            .update(|_, cx| {
+                                let still_pending = cx
+                                    .try_global::<ScrollSettleHover>()
+                                    .and_then(|g| g.windows.get(&window_id))
+                                    .and_then(|w| w.pending.as_ref())
+                                    .is_some_and(|p| {
+                                        p.state.upgrade().is_some_and(|e| {
+                                            let s = e.read(cx);
+                                            s.pending_host && s.settle_gen == p.settle_gen
+                                        })
+                                    });
+                                if !still_pending && cx.has_global::<ScrollSettleHover>() {
+                                    cx.global_mut::<ScrollSettleHover>()
+                                        .windows
+                                        .remove(&window_id);
+                                }
+                                still_pending
+                            })
+                            .unwrap_or(false);
+                        if !keep_running {
+                            return;
+                        }
+                        continue;
+                    }
+                }
+                let _ = cx.update(|window, cx| {
+                    let pending = if cx.has_global::<ScrollSettleHover>() {
+                        cx.global_mut::<ScrollSettleHover>()
+                            .windows
+                            .remove(&window_id)
+                            .and_then(|w| w.pending)
+                    } else {
+                        None
+                    };
+                    let Some(pending) = pending else {
+                        return;
+                    };
+                    let Ok((was, now)) = pending.state.update(cx, |s, _| {
+                        if !s.pending_host || s.settle_gen != pending.settle_gen {
+                            return (false, false);
+                        }
+                        let was = s.revealed();
+                        s.pending_host = false;
+                        s.host = true;
+                        (was, s.revealed())
+                    }) else {
+                        return;
+                    };
+                    if was != now {
+                        if let Some(cb) = &pending.on_revealed {
+                            cb(now, window, cx);
+                        }
+                        cx.notify(pending.owner_view);
+                    }
+                });
+                return;
+            }
+        })
+        .detach();
+}
+
+fn clear_scroll_settle_slot(
+    window_id: WindowId,
+    state_id: EntityId,
+    clear_any: bool,
+    cx: &mut App,
+) {
+    if !cx.has_global::<ScrollSettleHover>() {
+        return;
+    }
+    let stale = {
+        let global = cx.global_mut::<ScrollSettleHover>();
+        global.windows.get_mut(&window_id).and_then(|entry| {
+            let matches = entry
+                .pending
+                .as_ref()
+                .is_some_and(|p| clear_any || p.state.entity_id() == state_id);
+            if matches { entry.pending.take() } else { None }
+        })
+    };
+    if let Some(prev) = stale
+        && prev.state.entity_id() != state_id
+    {
+        clear_pending_state(&prev.state, cx);
+    }
+}
+
 /// Handle passed to [`HoverOverlay`]'s builder so the host element, its overhanging floating
 /// overlay, and any dropdown menus inside the overlay share a single hover lifecycle.
 #[derive(Clone)]
@@ -96,62 +284,16 @@ impl HoverHandle {
         move |next: &bool, window: &mut Window, cx: &mut App| {
             let next = *next;
             if matches!(target, HoverTarget::Host) && next && crate::perf::is_actively_scrolling() {
-                let settle_gen = state.update(cx, |s, _| {
-                    if s.host {
-                        return None;
-                    }
-                    s.pending_host = true;
-                    s.settle_gen = s.settle_gen.wrapping_add(1);
-                    Some(s.settle_gen)
-                });
-                if let Some(settle_gen) = settle_gen {
-                    let weak_state = state.downgrade();
-                    let on_revealed = on_revealed.clone();
-                    window
-                        .spawn(cx, async move |cx| {
-                            loop {
-                                if let Some(rem) = crate::perf::scroll_settle_remaining() {
-                                    cx.background_executor()
-                                        .timer(rem + std::time::Duration::from_millis(20))
-                                        .await;
-                                    let still_pending = cx
-                                        .update(|_, cx| {
-                                            weak_state.upgrade().is_some_and(|e| {
-                                                let s = e.read(cx);
-                                                s.pending_host && s.settle_gen == settle_gen
-                                            })
-                                        })
-                                        .unwrap_or(false);
-                                    if !still_pending {
-                                        return;
-                                    }
-                                    continue;
-                                }
-                                let _ = cx.update(|window, cx| {
-                                    let Ok((was, now)) = weak_state.update(cx, |s, _| {
-                                        if !s.pending_host || s.settle_gen != settle_gen {
-                                            return (false, false);
-                                        }
-                                        let was = s.revealed();
-                                        s.pending_host = false;
-                                        s.host = true;
-                                        (was, s.revealed())
-                                    }) else {
-                                        return;
-                                    };
-                                    if was != now {
-                                        if let Some(cb) = &on_revealed {
-                                            cb(now, window, cx);
-                                        }
-                                        cx.notify(owner_view);
-                                    }
-                                });
-                                return;
-                            }
-                        })
-                        .detach();
-                }
+                schedule_scroll_settle_hover(&state, owner_view, &on_revealed, window, cx);
                 return;
+            }
+            if matches!(target, HoverTarget::Host) {
+                clear_scroll_settle_slot(
+                    window.window_handle().window_id(),
+                    state.entity_id(),
+                    next,
+                    cx,
+                );
             }
             let (was, now) = state.update(cx, |s, _| {
                 let was = s.revealed();
@@ -968,6 +1110,150 @@ mod tests {
         vcx.run_until_parked();
         assert!(!revealed_now.get());
         assert_eq!(*callbacks.borrow(), vec![true, false]);
+
+        crate::perf::reset_for_test();
+    }
+
+    #[gpui::test]
+    fn scroll_hover_across_five_rows_coalesces_to_single_task_and_reveals_only_final_row(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        crate::perf::reset_for_test();
+
+        struct FiveRowHarness {
+            renders: Rc<Cell<u32>>,
+            revealed_rows: Rc<RefCell<[bool; 5]>>,
+            reveal_events: Rc<RefCell<Vec<(usize, bool)>>>,
+            row_bounds: Rc<RefCell<[Option<Bounds<Pixels>>; 5]>>,
+        }
+
+        impl Render for FiveRowHarness {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                // Offset from (0, 0) so GPUI's default test pointer does not pre-hover row 0.
+                let mut list = v_flex().p(px(20.)).w(px(300.)).h(px(240.));
+                for idx in 0..5 {
+                    let revealed_rows = self.revealed_rows.clone();
+                    let reveal_events = self.reveal_events.clone();
+                    let row_bounds = self.row_bounds.clone();
+                    let row_id = SharedString::from(format!("scroll-row-{idx}"));
+                    list = list.child(
+                        HoverOverlay::new(row_id.clone(), move |hover, _, cx| {
+                            revealed_rows.borrow_mut()[idx] = hover.revealed(cx);
+                            let rb = row_bounds.clone();
+                            div()
+                                .id(row_id)
+                                .w(px(200.))
+                                .h(px(36.))
+                                .child(
+                                    canvas(
+                                        move |bounds, _, _| rb.borrow_mut()[idx] = Some(bounds),
+                                        |_, _, _, _| {},
+                                    )
+                                    .absolute()
+                                    .inset_0(),
+                                )
+                                .on_hover(hover.host_on_hover())
+                                .into_any_element()
+                        })
+                        .on_revealed(move |revealed, _, _| {
+                            reveal_events.borrow_mut().push((idx, revealed));
+                        }),
+                    );
+                }
+                list
+            }
+        }
+
+        let renders = Rc::new(Cell::new(0));
+        let revealed_rows = Rc::new(RefCell::new([false; 5]));
+        let reveal_events = Rc::new(RefCell::new(Vec::new()));
+        let row_bounds = Rc::new(RefCell::new([None; 5]));
+
+        let (_view, vcx) = cx.add_window_view({
+            let (renders, revealed_rows, reveal_events, row_bounds) = (
+                renders.clone(),
+                revealed_rows.clone(),
+                reveal_events.clone(),
+                row_bounds.clone(),
+            );
+            move |_, _| FiveRowHarness {
+                renders,
+                revealed_rows,
+                reveal_events,
+                row_bounds,
+            }
+        });
+        vcx.run_until_parked();
+        assert_eq!(*revealed_rows.borrow(), [false; 5]);
+        assert!(reveal_events.borrow().is_empty());
+        let base_renders = renders.get();
+        let bounds = *row_bounds.borrow();
+
+        // Hover all 5 rows in sequence while actively scrolling.
+        for (idx, maybe_bounds) in bounds.into_iter().enumerate() {
+            crate::perf::record_scroll_activity();
+            assert!(crate::perf::is_actively_scrolling());
+            let rb = maybe_bounds.expect("row bounds recorded");
+            vcx.simulate_mouse_move(rb.center(), None, Modifiers::none());
+            vcx.run_until_parked();
+            assert_eq!(
+                *revealed_rows.borrow(),
+                [false; 5],
+                "row {idx} must stay hidden while actively scrolling"
+            );
+            assert_eq!(
+                renders.get(),
+                base_renders,
+                "hovering row {idx} during active scroll must not re-render owner view"
+            );
+            assert!(
+                reveal_events.borrow().is_empty(),
+                "no on_revealed callbacks may fire while scrolling past row {idx}"
+            );
+        }
+
+        let spawned = vcx.read(|cx| {
+            cx.try_global::<ScrollSettleHover>()
+                .map_or(0, |g| g.spawned_tasks)
+        });
+        assert_eq!(
+            spawned, 1,
+            "hovering 5 rows during active scroll must coalesce to a single settle task"
+        );
+
+        // Once scrolling settles, ONLY the final row (index 4) may reveal.
+        crate::perf::reset_for_test();
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(160));
+        vcx.run_until_parked();
+
+        assert_eq!(
+            *revealed_rows.borrow(),
+            [false, false, false, false, true],
+            "only the final row under the cursor may reveal after scroll settles"
+        );
+        assert_eq!(
+            *reveal_events.borrow(),
+            vec![(4, true)],
+            "scrolled-past rows 0..=3 must never fire on_revealed"
+        );
+        assert!(renders.get() > base_renders);
+
+        let active_windows = vcx.read(|cx| {
+            cx.try_global::<ScrollSettleHover>()
+                .map_or(0, |g| g.windows.len())
+        });
+        assert_eq!(
+            active_windows, 0,
+            "window settle entry must be cleaned up after reveal"
+        );
+
+        // Leaving the final row hides it immediately.
+        vcx.simulate_mouse_move(point(px(250.), px(190.)), None, Modifiers::none());
+        vcx.run_until_parked();
+        assert_eq!(*revealed_rows.borrow(), [false; 5]);
+        assert_eq!(*reveal_events.borrow(), vec![(4, true), (4, false)]);
 
         crate::perf::reset_for_test();
     }

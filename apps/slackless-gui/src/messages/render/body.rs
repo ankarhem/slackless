@@ -457,9 +457,12 @@ pub(in crate::messages) fn body_ends_in_text(message: &Message) -> bool {
     fallback_text || ends_in_paragraph
 }
 
-/// One `rich_text` block's containers, or a Block Kit block (rendered live, from the message).
+/// One `rich_text` block's containers, a pre-parsed Block Kit table, or a Block Kit block
+/// (rendered live, from the message).
 pub(in crate::messages) enum BodyPart {
     Rich(Vec<Container>),
+    Table(Rc<crate::blockkit::ParsedTable>),
+    DataTable(Rc<crate::blockkit::ParsedDataTable>),
     Kit,
 }
 
@@ -504,6 +507,12 @@ impl BodyModel {
                         clock_24h,
                         edited_inline && ix == last_block,
                     )),
+                    Block::Unknown { r#type, raw } if r#type == "table" => {
+                        BodyPart::Table(crate::blockkit::parse_cached_table_block(raw))
+                    }
+                    Block::Unknown { r#type, raw } if r#type == "data_table" => {
+                        BodyPart::DataTable(crate::blockkit::parse_cached_data_table_block(raw))
+                    }
                     Block::Unknown { .. } => BodyPart::Kit,
                 })
                 .collect(),
@@ -1718,5 +1727,71 @@ mod tests {
                 "mrkdwn memo must retain entry {ix} of {count} without evicting active entries"
             );
         }
+    }
+
+    #[test]
+    fn body_model_caches_table_and_data_table_without_falling_back_to_kit() {
+        let fixtures = Arc::new(crate::fixtures::load());
+        let table_raw = crate::blockkit::serde_json::json!({
+            "type": "table",
+            "rows": [
+                [{ "type": "raw_text", "text": "Header" }],
+                [{ "type": "raw_text", "text": "Value" }]
+            ]
+        });
+        let data_table_raw = crate::blockkit::serde_json::json!({
+            "type": "data_table",
+            "columns": [{ "key": "svc", "label": "Service" }],
+            "rows": [{ "svc": "api" }]
+        });
+        let section_raw = crate::blockkit::serde_json::json!({
+            "type": "section",
+            "text": { "type": "mrkdwn", "text": "hello" }
+        });
+        let message = Rc::new(Message {
+            ts: slackless_core::types::Ts::from("1700000123.000777"),
+            blocks: vec![
+                Block::Unknown {
+                    r#type: "table".to_owned(),
+                    raw: table_raw,
+                },
+                Block::Unknown {
+                    r#type: "data_table".to_owned(),
+                    raw: data_table_raw,
+                },
+                Block::Unknown {
+                    r#type: "section".to_owned(),
+                    raw: section_raw,
+                },
+            ],
+            ..Default::default()
+        });
+
+        let mut cache = BodyCache::default();
+        let model1 = cache.get_or_insert(&message, &fixtures, false, false);
+        let model2 = cache.get_or_insert(&message, &fixtures, false, false);
+        assert!(Rc::ptr_eq(&model1, &model2));
+        assert_eq!(model1.parts.len(), 3);
+
+        let BodyPart::Table(ref t1) = model1.parts[0] else {
+            panic!("table block must parse directly into BodyPart::Table");
+        };
+        let BodyPart::Table(ref t2) = model2.parts[0] else {
+            panic!("cached table block must remain BodyPart::Table");
+        };
+        assert!(Rc::ptr_eq(t1, t2));
+
+        let BodyPart::DataTable(ref dt1) = model1.parts[1] else {
+            panic!("data_table block must parse directly into BodyPart::DataTable");
+        };
+        let BodyPart::DataTable(ref dt2) = model2.parts[1] else {
+            panic!("cached data_table block must remain BodyPart::DataTable");
+        };
+        assert!(Rc::ptr_eq(dt1, dt2));
+
+        assert!(
+            matches!(model1.parts[2], BodyPart::Kit),
+            "non-table Block Kit blocks must continue using BodyPart::Kit"
+        );
     }
 }

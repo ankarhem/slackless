@@ -1044,7 +1044,7 @@ impl SelectableParagraph {
         if let Some((hover_key, hovered_link)) = wheel_hover {
             window.on_mouse_event(
                 move |_: &ScrollEvent, phase, window: &mut Window, cx: &mut App| {
-                    if phase == DispatchPhase::Bubble && hovered_link.replace(None).is_some() {
+                    if phase == DispatchPhase::Capture && hovered_link.replace(None).is_some() {
                         hover_card::left(&hover_key, window, cx);
                         hover_card::link_left(&hover_key, window, cx);
                     }
