@@ -479,14 +479,17 @@ impl App {
         let scope = if self.preferences.read(cx).settings().search_in_channel {
             self.fixtures
                 .conversation(&self.channel)
-                .filter(|c| {
-                    matches!(
-                        c.kind(),
-                        ConversationKind::PublicChannel | ConversationKind::PrivateChannel
-                    )
+                .map(|c| match c.kind() {
+                    ConversationKind::PublicChannel | ConversationKind::PrivateChannel => {
+                        match c.name.as_deref().filter(|n| !n.is_empty()) {
+                            Some(name) => format!("in:#{name} "),
+                            None => format!("in:<#{}> ", c.id),
+                        }
+                    }
+                    ConversationKind::Im | ConversationKind::Mpim => {
+                        format!("in:<#{}> ", c.id)
+                    }
                 })
-                .and_then(|c| c.name.as_deref())
-                .map(|name| format!("in:#{name} "))
                 .unwrap_or_default()
         } else {
             String::new()
@@ -494,6 +497,7 @@ impl App {
         self.search
             .update(cx, |search, cx| search.set_value(scope, window, cx));
         self.search.read(cx).focus_handle(cx).focus(window, cx);
+        self.open_search_menu(cx);
     }
 
     /// Cycle keyboard focus between app panes (`F6` / `Shift+F6`), or between canvas regions
@@ -538,6 +542,13 @@ impl App {
             0 => self.sidebar.update(cx, |s, cx| s.focus_find(window, cx)),
             1 => self.focus.focus(window, cx),
             2 => self.composer.update(cx, |c, cx| c.focus_input(window, cx)),
+            3 => match self.right_pane {
+                RightPane::Profile { .. } => {
+                    self.profile.read(cx).focus_handle(cx).focus(window, cx)
+                }
+                RightPane::Thread => self.thread.update(cx, |t, cx| t.focus_composer(window, cx)),
+                RightPane::Pins | RightPane::None => self.focus.focus(window, cx),
+            },
             _ => self.focus.focus(window, cx),
         }
     }
@@ -3516,6 +3527,180 @@ mod tests {
                     "switching from Profile to Pins must close ProfilePanel"
                 );
                 assert!(!app.profile.read(cx).has_clock_task_for_test());
+            });
+        });
+    }
+
+    #[::gpui::test]
+    fn search_in_conversation_opens_menu_scopes_dm_and_escape_dismisses_cleanly(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui_kit::base::Root;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+
+        let mut fx = fixtures::load();
+        let ch = fx.channels[0].id.clone();
+        let dm = fx
+            .dms
+            .iter()
+            .find(|c| c.kind() == ConversationKind::Im)
+            .map(|c| c.id.clone())
+            .expect("sample fixtures must include a DM");
+        for id in [&ch, &dm] {
+            fx.counts.insert(
+                id.clone(),
+                slackless_core::api::ConversationCounts {
+                    id: id.clone(),
+                    has_unreads: true,
+                    mention_count: 1,
+                    ..Default::default()
+                },
+            );
+        }
+
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new(Arc::new(fx), CoreBridge::offline(), window, cx);
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted App");
+        vcx.run_until_parked();
+
+        // 1. Public channel: Cmd+F prefills `in:#<name> `, opens SearchMenu, and Escape closes
+        //    it returning focus to `app.focus` without marking the channel read.
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.select(ch.clone(), cx);
+                a.sidebar.update(cx, |s, cx| s.mark_unread(&ch, cx));
+                a.search_in_conversation(window, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let a = app.read(cx);
+            assert!(
+                a.search_menu_open,
+                "Cmd+F must open SearchMenu dropdown cleanly"
+            );
+            assert!(
+                a.search.read(cx).value().starts_with("in:#"),
+                "Cmd+F in a channel must prefill in:#name, got {:?}",
+                a.search.read(cx).value()
+            );
+            assert!(a.search.read(cx).focus_handle(cx).is_focused(window));
+        });
+
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let a = app.read(cx);
+            assert!(
+                !a.search_menu_open,
+                "Escape must close SearchMenu opened by Cmd+F"
+            );
+            assert!(
+                a.focus.is_focused(window),
+                "Escape from Cmd+F search must return focus to app.focus"
+            );
+            assert!(
+                a.sidebar.read(cx).unread_ids().contains(&ch),
+                "Escape closing Cmd+F search must NOT mark the channel read"
+            );
+        });
+
+        // 2. DM (`ConversationKind::Im`): Cmd+F scopes to `in:<#dm_id> ` and opens SearchMenu;
+        //    Escape dismisses without trapping focus or marking the DM read.
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.select(dm.clone(), cx);
+                a.sidebar.update(cx, |s, cx| s.mark_unread(&dm, cx));
+                a.search_in_conversation(window, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let a = app.read(cx);
+            let value = a.search.read(cx).value().to_string();
+            assert!(a.search_menu_open, "Cmd+F in a DM must open SearchMenu");
+            assert_eq!(
+                value,
+                format!("in:<#{dm}> "),
+                "Cmd+F in a DM must scope search to the DM's channel id"
+            );
+            let parsed = slackless_core::store::SearchQuery::parse(&value);
+            assert_eq!(
+                parsed.filters.in_channels,
+                vec![dm.as_str().to_owned()],
+                "DM Cmd+F scope must parse cleanly into SearchFilters.in_channels"
+            );
+            assert!(a.search.read(cx).focus_handle(cx).is_focused(window));
+        });
+
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let a = app.read(cx);
+            assert!(!a.search_menu_open);
+            assert!(a.focus.is_focused(window));
+            assert!(
+                a.sidebar.read(cx).unread_ids().contains(&dm),
+                "Escape closing Cmd+F in a DM must NOT mark the DM read"
+            );
+        });
+    }
+
+    #[::gpui::test]
+    fn cycle_pane_focus_focuses_open_profile_right_pane_on_index_three(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui_kit::base::Root;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new(
+                Arc::new(fixtures::load()),
+                CoreBridge::offline(),
+                window,
+                cx,
+            );
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted App");
+        vcx.run_until_parked();
+
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                let target_user = a
+                    .fixtures
+                    .people()
+                    .find(|u| !u.deleted)
+                    .map(|u| u.id.clone())
+                    .expect("sample fixtures must include an active user");
+                a.open_profile(target_user, cx);
+                a.pane_focus = 2;
+                a.cycle_pane_focus(true, window, cx);
+                assert_eq!(a.pane_focus, 3);
+                assert!(
+                    a.profile.read(cx).focus_handle(cx).is_focused(window),
+                    "F6 index 3 with RightPane::Profile open must focus ProfilePanel"
+                );
             });
         });
     }

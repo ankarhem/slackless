@@ -4,15 +4,12 @@
 //! states; every clickable row opens its file or link in the browser, and a row with
 //! nothing to open is plain (no hover).
 
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash as _, Hasher as _};
-
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    AnyElement, App, Div, FontWeight, Hsla, InteractiveElement as _, IntoElement, ListAlignment,
-    ListState, ParentElement as _, RenderOnce, SharedString, Stateful,
+    AnyElement, App, Div, ElementId, FontWeight, Hsla, InteractiveElement as _, IntoElement,
+    ListAlignment, ListState, ParentElement as _, RenderOnce, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, Window, div, list, px,
 };
 use slackless_core::api::ChannelBookmark;
@@ -24,32 +21,67 @@ use crate::fixtures::Fixtures;
 /// Overdraw px for virtualized channel tab lists (`FilesTabList` / `FolderTabList`).
 const TAB_LIST_OVERDRAW: f32 = 200.;
 
-/// Window-keyed GPUI [`ListState`] cache for stateless channel tab bodies, resetting scroll and
-/// measured row heights only when the item count or item-key fingerprint changes.
+/// Window-keyed GPUI [`ListState`] cache for stateless channel tab bodies, splicing surgically
+/// when items are inserted/removed within the same scope and resetting only on empty/disjoint
+/// list transitions.
 struct TabListCache {
     state: ListState,
-    keys_hash: u64,
-    len: usize,
+    row_keys: Vec<String>,
 }
 
 impl TabListCache {
     fn new() -> Self {
         Self {
             state: ListState::new(0, ListAlignment::Top, px(TAB_LIST_OVERDRAW)),
-            keys_hash: 0,
-            len: 0,
+            row_keys: Vec::new(),
         }
     }
 
-    fn sync(&mut self, len: usize, keys_hash: u64) -> ListState {
-        if self.len != len || self.keys_hash != keys_hash || self.state.item_count() != len {
-            self.state.reset(len);
-            self.len = len;
-            self.keys_hash = keys_hash;
+    fn sync(&mut self, new_keys: &[String]) -> ListState {
+        let old_len = self.row_keys.len();
+        let new_len = new_keys.len();
+        if old_len == 0 || new_len == 0 || self.state.item_count() != old_len {
+            self.state.reset(new_len);
+        } else if self.row_keys.as_slice() != new_keys {
+            let prefix = self
+                .row_keys
+                .iter()
+                .zip(new_keys.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let old_tail = &self.row_keys[prefix..];
+            let new_tail = &new_keys[prefix..];
+            let suffix = old_tail
+                .iter()
+                .rev()
+                .zip(new_tail.iter().rev())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let old_end = old_len - suffix;
+            let new_mid = new_len - prefix - suffix;
+            if prefix == 0 && suffix == 0 {
+                self.state.reset(new_len);
+            } else {
+                self.state.splice(prefix..old_end, new_mid);
+            }
+        }
+        if self.row_keys.as_slice() != new_keys {
+            self.row_keys.clear();
+            self.row_keys.extend_from_slice(new_keys);
         }
         self.state.clone()
     }
 }
+
+#[cfg(test)]
+#[derive(Default)]
+struct TabListProbe {
+    files: Option<ListState>,
+    folder: Option<ListState>,
+}
+
+#[cfg(test)]
+impl gpui_kit::gpui::Global for TabListProbe {}
 
 /// A lazily loaded tab's data: the items, or the error text shown in their place. While
 /// the load is in flight the tab has no entry at all.
@@ -164,20 +196,25 @@ struct FileRowData {
 
 #[derive(IntoElement)]
 struct FilesTabList {
+    scope: SharedString,
     rows: Vec<FileRowData>,
-    keys_hash: u64,
+    row_keys: Vec<String>,
     on_open_pdf: Option<FileOpenPdfFn>,
 }
 
 impl RenderOnce for FilesTabList {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let len = self.rows.len();
-        let keys_hash = self.keys_hash;
-        let cache =
-            window.use_keyed_state(SharedString::from("tab-files-list-state"), cx, |_, _| {
-                TabListCache::new()
-            });
-        let list_state = cache.update(cx, |cache, _| cache.sync(len, keys_hash));
+        let cache = window.use_keyed_state(
+            (ElementId::from("tab-files-list-state"), self.scope),
+            cx,
+            |_, _| TabListCache::new(),
+        );
+        let row_keys = self.row_keys;
+        let list_state = cache.update(cx, |cache, _| cache.sync(&row_keys));
+        #[cfg(test)]
+        if cx.has_global::<TabListProbe>() {
+            cx.global_mut::<TabListProbe>().files = Some(list_state.clone());
+        }
         let rows = self.rows;
         let on_open_pdf = self.on_open_pdf;
         list(list_state, move |ix, _window, cx| {
@@ -273,12 +310,32 @@ pub fn files_view(fixtures: &Fixtures, files: Option<&Loaded<File>>, cx: &App) -
 }
 
 /// Same as [`files_view`], opening PDF rows in the in-app multi-page viewer via `on_open_pdf`.
+#[cfg(test)]
 pub fn files_view_with_open(
     fixtures: &Fixtures,
     files: Option<&Loaded<File>>,
     on_open_pdf: Option<&FileOpenPdfFn>,
     cx: &App,
 ) -> Div {
+    files_view_for_channel(
+        SharedString::new_static("default"),
+        fixtures,
+        files,
+        on_open_pdf,
+        cx,
+    )
+}
+
+/// Same as [`files_view_with_open`], keyed by `scope` (e.g. `"{workspace_epoch}:{channel_id}"`)
+/// so switching between channels with identical cross-posted file IDs gets independent scroll state.
+pub fn files_view_for_channel(
+    scope: impl Into<SharedString>,
+    fixtures: &Fixtures,
+    files: Option<&Loaded<File>>,
+    on_open_pdf: Option<&FileOpenPdfFn>,
+    cx: &App,
+) -> Div {
+    let scope: SharedString = scope.into();
     let theme = cx.theme();
     let muted = theme.muted_foreground;
     let body: AnyElement = match files {
@@ -290,10 +347,11 @@ pub fn files_view_with_open(
             state_line("No files shared here yet.", muted).into_any_element()
         }
         Some(Ok(files)) => {
-            let mut hasher = DefaultHasher::new();
+            let mut row_keys = Vec::with_capacity(files.len());
             let mut rows = Vec::with_capacity(files.len());
             for file in files {
-                file.id.as_str().hash(&mut hasher);
+                let id_str = file.id.to_string();
+                row_keys.push(id_str.clone());
                 let (icon, tile) = file_icon(file, cx);
                 let kind = file_kind_label(file);
                 let meta = match file.size {
@@ -316,7 +374,7 @@ pub fn files_view_with_open(
                     FileRowAction::None
                 };
                 rows.push(FileRowData {
-                    id: SharedString::from(file.id.to_string()),
+                    id: SharedString::from(id_str),
                     icon,
                     tile,
                     name: SharedString::from(file_display_label(file)),
@@ -330,8 +388,9 @@ pub fn files_view_with_open(
                 .min_h_0()
                 .w_full()
                 .child(FilesTabList {
+                    scope,
                     rows,
-                    keys_hash: hasher.finish(),
+                    row_keys,
                     on_open_pdf: on_open_pdf.cloned(),
                 })
                 .into_any_element()
@@ -358,22 +417,25 @@ struct BookmarkRowData {
 
 #[derive(IntoElement)]
 struct FolderTabList {
-    folder_id: SharedString,
+    scope: SharedString,
     rows: Vec<BookmarkRowData>,
-    keys_hash: u64,
+    row_keys: Vec<String>,
     on_remove: Option<BookmarkRemoveFn>,
 }
 
 impl RenderOnce for FolderTabList {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let len = self.rows.len();
-        let keys_hash = self.keys_hash;
         let cache = window.use_keyed_state(
-            SharedString::from(format!("tab-folder-list-state-{}", self.folder_id)),
+            (ElementId::from("tab-folder-list-state"), self.scope),
             cx,
             |_, _| TabListCache::new(),
         );
-        let list_state = cache.update(cx, |cache, _| cache.sync(len, keys_hash));
+        let row_keys = self.row_keys;
+        let list_state = cache.update(cx, |cache, _| cache.sync(&row_keys));
+        #[cfg(test)]
+        if cx.has_global::<TabListProbe>() {
+            cx.global_mut::<TabListProbe>().folder = Some(list_state.clone());
+        }
         let rows = self.rows;
         let on_remove = self.on_remove;
         list(list_state, move |ix, _window, cx| {
@@ -460,6 +522,7 @@ fn bookmark_row_from_data(
 }
 
 /// A folder tab's body: the link bookmarks inside the folder, with add/remove controls (`F-CORE-062`).
+#[cfg(test)]
 pub fn folder_view(
     folder_id: &str,
     bookmarks: Option<&Loaded<ChannelBookmark>>,
@@ -467,6 +530,27 @@ pub fn folder_view(
     on_remove: Option<BookmarkRemoveFn>,
     cx: &App,
 ) -> Div {
+    folder_view_for_channel(
+        SharedString::new_static("default"),
+        folder_id,
+        bookmarks,
+        on_add,
+        on_remove,
+        cx,
+    )
+}
+
+/// Same as [`folder_view`], keyed by `channel_scope` (e.g. `"{workspace_epoch}:{channel_id}"`)
+/// so switching channels gets independent scroll state even if folder IDs collide.
+pub fn folder_view_for_channel(
+    channel_scope: impl Into<SharedString>,
+    folder_id: &str,
+    bookmarks: Option<&Loaded<ChannelBookmark>>,
+    on_add: Option<BookmarkAddFn>,
+    on_remove: Option<BookmarkRemoveFn>,
+    cx: &App,
+) -> Div {
+    let channel_scope: SharedString = channel_scope.into();
     let theme = cx.theme();
     let (muted, border, hover) = (theme.muted_foreground, theme.border, theme.accent);
     let toolbar = on_add.map(|add| {
@@ -504,7 +588,7 @@ pub fn folder_view(
             state_line(&format!("Could not load bookmarks: {error}"), muted).into_any_element()
         }
         Some(Ok(bookmarks)) => {
-            let mut hasher = DefaultHasher::new();
+            let mut row_keys = Vec::new();
             let mut rows = Vec::new();
             for bookmark in bookmarks {
                 if bookmark.parent_id.as_deref() != Some(folder_id) {
@@ -513,7 +597,7 @@ pub fn folder_view(
                 let Some(link) = bookmark.link.as_deref().filter(|link| !link.is_empty()) else {
                     continue;
                 };
-                bookmark.id.hash(&mut hasher);
+                row_keys.push(bookmark.id.clone());
                 let host = bookmark_host_suffix(link);
                 rows.push(BookmarkRowData {
                     id: SharedString::from(bookmark.id.clone()),
@@ -531,9 +615,9 @@ pub fn folder_view(
                     .min_h_0()
                     .w_full()
                     .child(FolderTabList {
-                        folder_id: SharedString::from(folder_id.to_owned()),
+                        scope: SharedString::from(format!("{channel_scope}:{folder_id}")),
                         rows,
-                        keys_hash: hasher.finish(),
+                        row_keys,
                         on_remove,
                     })
                     .into_any_element()
@@ -956,5 +1040,225 @@ mod tests {
             vcx.debug_bounds("folder-add-BkFolder").is_some(),
             "folder toolbar must remain visible in empty state"
         );
+    }
+
+    #[gpui::test]
+    fn channel_scope_resets_scroll_for_identical_files_and_folder_delete_splices_in_place(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+            cx.set_global(TabListProbe::default());
+        });
+
+        // Part 1: Switching channel scopes resets FilesTabList scroll even when both channels
+        // contain the exact same cross-posted file IDs.
+        struct FilesHost {
+            channel: String,
+            fixtures: Fixtures,
+            files: Vec<File>,
+        }
+        impl Render for FilesHost {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let loaded = Ok(self.files.clone());
+                let view = files_view_for_channel(
+                    self.channel.clone(),
+                    &self.fixtures,
+                    Some(&loaded),
+                    None,
+                    cx,
+                );
+                v_flex()
+                    .size_full()
+                    .child(div().flex_1().min_h_0().child(view))
+            }
+        }
+
+        let shared_files: Vec<File> = (0..220usize)
+            .map(|i| File {
+                id: FileId::from(format!("F{i:03}")),
+                name: Some(format!("shared-{i:03}.pdf")),
+                filetype: Some("pdf".into()),
+                pretty_type: Some("PDF".into()),
+                size: Some(2048),
+                ..Default::default()
+            })
+            .collect();
+        let files_slot: Rc<RefCell<Option<Entity<FilesHost>>>> = Rc::new(RefCell::new(None));
+        let files_in = files_slot.clone();
+        let fixtures = crate::fixtures::load();
+        let files_win = cx.open_window(gpui::size(px(640.), px(360.)), move |window, cx| {
+            let host = cx.new(|_| FilesHost {
+                channel: "0:C1".into(),
+                fixtures,
+                files: shared_files,
+            });
+            *files_in.borrow_mut() = Some(host.clone());
+            gpui_kit::base::Root::new(host, window, cx)
+        });
+        let files_host = files_slot.borrow_mut().take().expect("FilesHost mounted");
+        let mut files_vcx = VisualTestContext::from_window(files_win.into(), cx);
+
+        files_vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let list_c1 = cx
+                .global::<TabListProbe>()
+                .files
+                .clone()
+                .expect("C1 FilesTabList ListState");
+            list_c1.scroll_to(gpui::ListOffset {
+                item_ix: 60,
+                offset_in_item: px(8.),
+            });
+            let _ = window.draw(cx);
+            assert_eq!(list_c1.logical_scroll_top().item_ix, 60);
+        });
+        assert!(files_vcx.debug_bounds("file-F060").is_some());
+        assert!(files_vcx.debug_bounds("file-F000").is_none());
+
+        // Switch to channel C2 with the exact same file IDs -> independent ListState at top 0.
+        files_vcx.update(|window, cx| {
+            files_host.update(cx, |h, cx| {
+                h.channel = "0:C2".into();
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+            let list_c2 = cx
+                .global::<TabListProbe>()
+                .files
+                .clone()
+                .expect("C2 FilesTabList ListState");
+            assert_eq!(
+                list_c2.logical_scroll_top().item_ix,
+                0,
+                "switching channel scopes must reset scroll even for identical cross-posted file IDs"
+            );
+        });
+        assert!(
+            files_vcx.debug_bounds("file-F000").is_some(),
+            "C2 must start scrolled to top showing F000"
+        );
+        assert!(
+            files_vcx.debug_bounds("file-F060").is_none(),
+            "C2 must not inherit C1's scroll offset at F060"
+        );
+
+        // Part 2: Deleting a bookmark midway down FolderTabList uses surgical splice and
+        // preserves logical_scroll_top().item_ix instead of jumping to top.
+        struct FolderHost {
+            bookmarks: Vec<ChannelBookmark>,
+        }
+        impl Render for FolderHost {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let loaded = Ok(self.bookmarks.clone());
+                let weak = cx.weak_entity();
+                let on_remove: BookmarkRemoveFn = Rc::new(move |bm_id, cx| {
+                    let _ = weak.update(cx, |host, cx| {
+                        host.bookmarks.retain(|b| b.id != bm_id);
+                        cx.notify();
+                    });
+                });
+                let view = folder_view_for_channel(
+                    "0:C1",
+                    "BkFolder",
+                    Some(&loaded),
+                    None,
+                    Some(on_remove),
+                    cx,
+                );
+                v_flex()
+                    .size_full()
+                    .child(div().flex_1().min_h_0().child(view))
+            }
+        }
+
+        let bookmarks: Vec<ChannelBookmark> = (0..220usize)
+            .map(|i| ChannelBookmark {
+                id: format!("Bk{i:03}"),
+                channel_id: ChannelId::from("C1"),
+                title: format!("Runbook {i:03}"),
+                link: Some(format!("https://example.com/runbook/{i}")),
+                kind: Some("link".into()),
+                parent_id: Some("BkFolder".into()),
+                ..Default::default()
+            })
+            .collect();
+        let folder_slot: Rc<RefCell<Option<Entity<FolderHost>>>> = Rc::new(RefCell::new(None));
+        let folder_in = folder_slot.clone();
+        let folder_win = cx.open_window(gpui::size(px(640.), px(360.)), move |window, cx| {
+            let host = cx.new(|_| FolderHost { bookmarks });
+            *folder_in.borrow_mut() = Some(host.clone());
+            gpui_kit::base::Root::new(host, window, cx)
+        });
+        let folder_host = folder_slot.borrow_mut().take().expect("FolderHost mounted");
+        let mut folder_vcx = VisualTestContext::from_window(folder_win.into(), cx);
+
+        folder_vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let list_state = cx
+                .global::<TabListProbe>()
+                .folder
+                .clone()
+                .expect("FolderTabList ListState");
+            list_state.scroll_to(gpui::ListOffset {
+                item_ix: 60,
+                offset_in_item: px(10.),
+            });
+            let _ = window.draw(cx);
+            assert_eq!(list_state.logical_scroll_top().item_ix, 60);
+            assert_eq!(list_state.logical_scroll_top().offset_in_item, px(10.));
+        });
+        assert!(folder_vcx.debug_bounds("folder-bookmark-Bk060").is_some());
+        assert!(folder_vcx.debug_bounds("folder-bookmark-Bk000").is_none());
+
+        // Delete bookmark Bk062 (visible below scroll top 60) via its remove button.
+        let rm_pt = folder_vcx
+            .debug_bounds("folder-bookmark-rm-Bk062")
+            .expect("folder-bookmark-rm-Bk062 must render in viewport")
+            .center();
+        folder_vcx.simulate_click(rm_pt, Modifiers::default());
+        folder_vcx.run_until_parked();
+        folder_vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let list_state = cx
+                .global::<TabListProbe>()
+                .folder
+                .clone()
+                .expect("FolderTabList ListState after delete");
+            assert_eq!(list_state.item_count(), 219);
+            assert_eq!(
+                list_state.logical_scroll_top().item_ix,
+                60,
+                "deleting a bookmark below scroll top must splice and preserve item_ix"
+            );
+            assert_eq!(
+                list_state.logical_scroll_top().offset_in_item,
+                px(10.),
+                "deleting a bookmark below scroll top must preserve offset_in_item"
+            );
+        });
+        assert!(folder_vcx.debug_bounds("folder-bookmark-Bk062").is_none());
+        assert!(folder_vcx.debug_bounds("folder-bookmark-Bk060").is_some());
+
+        // Delete bookmark Bk020 (above scroll top 60) -> anchor shifts cleanly from 60 to 59.
+        folder_vcx.update(|window, cx| {
+            folder_host.update(cx, |h, cx| {
+                h.bookmarks.retain(|b| b.id != "Bk020");
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+            let list_state = cx
+                .global::<TabListProbe>()
+                .folder
+                .clone()
+                .expect("FolderTabList ListState after above-viewport delete");
+            assert_eq!(list_state.item_count(), 218);
+            assert_eq!(
+                list_state.logical_scroll_top().item_ix,
+                59,
+                "deleting a bookmark above scroll top must shift item_ix by -1 via splice"
+            );
+        });
     }
 }

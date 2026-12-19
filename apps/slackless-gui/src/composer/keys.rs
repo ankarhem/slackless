@@ -9,7 +9,8 @@ use gpui_kit::component::input::{
     Enter, Escape, IndentInline, MoveDown, MoveUp, Redo, SelectAll, Undo,
 };
 use gpui_kit::gpui::{
-    ClipboardEntry, ClipboardItem, Context, Focusable as _, KeyDownEvent, Window,
+    App, ClipboardEntry, ClipboardItem, Context, EntityInputHandler as _, Focusable as _,
+    KeyDownEvent, Window,
 };
 
 use super::tokens;
@@ -212,7 +213,19 @@ impl Composer {
         true
     }
 
+    /// Whether the active input field currently has an active IME composition (marked text).
+    fn is_composing(&self, cx: &App) -> bool {
+        if self.link_open {
+            self.link_text_input.read(cx).is_composing() || self.link_input.read(cx).is_composing()
+        } else {
+            self.input.read(cx).is_composing()
+        }
+    }
+
     pub(super) fn on_enter(&mut self, action: &Enter, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_composing(cx) {
+            return;
+        }
         if self.link_open {
             self.apply_link(window, cx);
         } else if action.secondary && action.shift && !self.edit_mode {
@@ -247,6 +260,9 @@ impl Composer {
     }
 
     pub(super) fn on_up(&mut self, _: &MoveUp, _: &mut Window, cx: &mut Context<Self>) {
+        if self.is_composing(cx) {
+            return;
+        }
         if let Some(menu) = &mut self.menu {
             menu.step(false);
             self.menu_scroll.scroll_to_item(menu.selected);
@@ -260,6 +276,9 @@ impl Composer {
     }
 
     pub(super) fn on_down(&mut self, _: &MoveDown, _: &mut Window, cx: &mut Context<Self>) {
+        if self.is_composing(cx) {
+            return;
+        }
         if let Some(menu) = &mut self.menu {
             menu.step(true);
             self.menu_scroll.scroll_to_item(menu.selected);
@@ -269,6 +288,9 @@ impl Composer {
     }
 
     pub(super) fn on_tab(&mut self, _: &IndentInline, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_composing(cx) {
+            return;
+        }
         if self.link_open {
             self.toggle_link_focus(window, cx);
             cx.stop_propagation();
@@ -279,6 +301,23 @@ impl Composer {
     }
 
     pub(super) fn on_escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_composing(cx) {
+            if self.link_open {
+                if self.link_text_input.read(cx).is_composing() {
+                    self.link_text_input
+                        .update(cx, |state, cx| state.unmark_text(window, cx));
+                }
+                if self.link_input.read(cx).is_composing() {
+                    self.link_input
+                        .update(cx, |state, cx| state.unmark_text(window, cx));
+                }
+            } else {
+                self.input
+                    .update(cx, |state, cx| state.unmark_text(window, cx));
+            }
+            cx.stop_propagation();
+            return;
+        }
         if self.link_open {
             self.close_link(window, cx);
         } else if let Some(menu) = self.menu.take() {
@@ -357,7 +396,7 @@ impl Composer {
     ) {
         let modifiers = event.keystroke.modifiers;
         if self.link_open {
-            if event.keystroke.key == "tab" {
+            if !self.is_composing(cx) && event.keystroke.key == "tab" {
                 self.toggle_link_focus(window, cx);
                 cx.stop_propagation();
             }
@@ -456,5 +495,328 @@ mod tests {
                 "read [docs](https://example.com) now"
             );
         });
+    }
+
+    #[gpui::test]
+    fn ime_composition_prevents_enter_escape_navigation_and_link_submit(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{EntityInputHandler as _, Focusable as _, KeyDownEvent, Keystroke};
+        use gpui_kit::component::input::{Enter, Escape, IndentInline, MoveDown, MoveUp};
+
+        use super::super::ComposerEvent;
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let fx = Arc::new(crate::fixtures::load());
+        let submitted: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let cancel_count: Rc<RefCell<usize>> = Rc::new(RefCell::new(0));
+        let edit_last_count: Rc<RefCell<usize>> = Rc::new(RefCell::new(0));
+        let submitted_sub = submitted.clone();
+        let cancel_sub = cancel_count.clone();
+        let edit_last_sub = edit_last_count.clone();
+
+        let slot: Rc<RefCell<Option<gpui::Entity<Composer>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let composer = Composer::new("Message #general".into(), fx, window, &mut *cx);
+            cx.subscribe(&composer, move |_, _, ev: &ComposerEvent, _| match ev {
+                ComposerEvent::Submit(content) => {
+                    submitted_sub.borrow_mut().push(content.text.clone());
+                }
+                ComposerEvent::Cancel => *cancel_sub.borrow_mut() += 1,
+                ComposerEvent::EditLast => *edit_last_sub.borrow_mut() += 1,
+                _ => {}
+            })
+            .detach();
+            *slot_in.borrow_mut() = Some(composer.clone());
+            gpui_kit::base::Root::new(composer, window, cx)
+        });
+        let composer = slot.borrow_mut().take().expect("mounted Composer");
+        let plain_enter = Enter {
+            secondary: false,
+            shift: false,
+        };
+
+        // 1. Main textarea IME composition: Enter does not submit, Up/Down/Tab do not steer or
+        // pick the completion menu, Up on empty draft does not emit EditLast, and Escape does not
+        // dismiss the menu or cancel edit mode.
+        vcx.update(|window, cx| {
+            composer.update(cx, |c, cx| {
+                c.input.update(cx, |state, cx| {
+                    state.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
+                });
+                assert!(c.is_composing(cx));
+
+                c.editor.replace_all("hello");
+                c.on_enter(&plain_enter, window, cx);
+                assert_eq!(c.editor.doc().text(), "hello");
+
+                // Open @mention completion menu while composing.
+                c.editor.replace_all("@");
+                c.editor.select(1..1);
+                c.changed(cx);
+                let menu_len = c.menu.as_ref().expect("@ menu should open").entries.len();
+                assert!(menu_len >= 2);
+                assert_eq!(c.menu.as_ref().expect("@ menu").selected, 0);
+
+                c.on_down(&MoveDown, window, cx);
+                assert_eq!(c.menu.as_ref().expect("@ menu").selected, 0);
+                c.on_up(&MoveUp, window, cx);
+                assert_eq!(c.menu.as_ref().expect("@ menu").selected, 0);
+                c.on_tab(&IndentInline, window, cx);
+                assert!(c.menu.is_some(), "Tab during IME must not pick menu entry");
+                c.on_escape(&Escape, window, cx);
+                assert!(
+                    c.menu.is_some(),
+                    "Escape during IME must not dismiss completion menu"
+                );
+                assert!(
+                    !c.is_composing(cx),
+                    "Escape during IME must unmark marked text in the composer input"
+                );
+
+                // Re-mark IME composition: edit mode Escape must unmark without emitting Cancel.
+                c.menu = None;
+                c.edit_mode = true;
+                c.input.update(cx, |state, cx| {
+                    state.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
+                });
+                assert!(c.is_composing(cx));
+                c.on_escape(&Escape, window, cx);
+                assert!(
+                    !c.is_composing(cx),
+                    "Escape during edit-mode IME must unmark marked text"
+                );
+
+                // Re-mark IME composition: empty draft Up must not emit EditLast while composing.
+                c.edit_mode = false;
+                c.editor.replace_all("");
+                c.input.update(cx, |state, cx| {
+                    state.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
+                });
+                assert!(c.is_composing(cx));
+                c.on_up(&MoveUp, window, cx);
+            });
+        });
+        assert!(
+            submitted.borrow().is_empty(),
+            "Enter during IME must not submit"
+        );
+        assert_eq!(
+            *cancel_count.borrow(),
+            0,
+            "Escape during IME must not cancel edit mode"
+        );
+        assert_eq!(
+            *edit_last_count.borrow(),
+            0,
+            "Up during IME must not trigger EditLast"
+        );
+
+        // 2. Link prompt IME composition: composing in either link_text_input or link_input blocks
+        // Enter (apply), Escape (close), and Tab (focus toggle).
+        let tab_key = KeyDownEvent {
+            keystroke: Keystroke::parse("tab").expect("tab"),
+            is_held: false,
+            prefer_character_input: false,
+        };
+        vcx.update(|window, cx| {
+            composer.update(cx, |c, cx| {
+                c.input
+                    .update(cx, |state, cx| state.unmark_text(window, cx));
+                assert!(!c.is_composing(cx));
+
+                c.open_link(window, cx);
+                assert!(c.link_open);
+                assert!(c.link_text_input.focus_handle(cx).is_focused(window));
+                c.link_input
+                    .update(cx, |state, cx| state.set_value("example.com", window, cx));
+                c.link_text_input.update(cx, |state, cx| {
+                    state.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
+                });
+                assert!(c.is_composing(cx));
+
+                c.on_enter(&plain_enter, window, cx);
+                assert!(
+                    c.link_open,
+                    "Enter during link-text IME must not apply link"
+                );
+                c.on_tab(&IndentInline, window, cx);
+                assert!(
+                    c.link_text_input.focus_handle(cx).is_focused(window),
+                    "Tab action during link-text IME must not toggle link focus"
+                );
+                c.on_key(&tab_key, window, cx);
+                assert!(
+                    c.link_text_input.focus_handle(cx).is_focused(window),
+                    "Tab key-down during link-text IME must not toggle link focus"
+                );
+                c.on_escape(&Escape, window, cx);
+                assert!(
+                    c.link_open,
+                    "Escape during link-text IME must not close link prompt"
+                );
+                assert!(
+                    !c.is_composing(cx),
+                    "Escape during link-text IME must unmark marked text"
+                );
+
+                // Switch composition to link_input.
+                c.link_input.update(cx, |state, cx| {
+                    state.replace_and_mark_text_in_range(None, "ex", Some(2..2), window, cx);
+                });
+                assert!(c.is_composing(cx));
+                c.on_enter(&plain_enter, window, cx);
+                assert!(c.link_open, "Enter during link-url IME must not apply link");
+                c.on_escape(&Escape, window, cx);
+                assert!(
+                    c.link_open,
+                    "Escape during link-url IME must not close link prompt"
+                );
+                assert!(
+                    !c.is_composing(cx),
+                    "Escape during link-url IME must unmark marked text"
+                );
+
+                // With composition already unmarked by Escape, a second Escape closes the prompt.
+                c.on_escape(&Escape, window, cx);
+                assert!(!c.link_open, "Escape after IME ends must close link prompt");
+
+                c.edit_mode = true;
+                c.on_escape(&Escape, window, cx);
+                c.edit_mode = false;
+                c.editor.replace_all("ni");
+                c.on_enter(&plain_enter, window, cx);
+            });
+        });
+        assert_eq!(
+            *cancel_count.borrow(),
+            1,
+            "Escape after IME ends must cancel edit mode"
+        );
+        assert_eq!(
+            *submitted.borrow(),
+            ["ni"],
+            "Enter after IME ends must submit"
+        );
+    }
+
+    #[gpui::test]
+    fn ime_escape_unmarks_text_and_stops_propagation_to_ancestor(cx: &mut gpui::TestAppContext) {
+        use std::cell::Cell;
+
+        use gpui::{
+            AppContext as _, Context, Entity, EntityInputHandler as _, InteractiveElement as _,
+            IntoElement, ParentElement as _, Render, Window, div,
+        };
+        use gpui_kit::component::input::Escape;
+
+        struct EscapeTrap {
+            composer: Entity<Composer>,
+            escapes: Rc<Cell<usize>>,
+        }
+
+        impl Render for EscapeTrap {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let escapes = self.escapes.clone();
+                div()
+                    .on_action(move |_: &Escape, _, _| {
+                        escapes.set(escapes.get() + 1);
+                    })
+                    .child(self.composer.clone())
+            }
+        }
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let fx = Arc::new(crate::fixtures::load());
+        let parent_escapes = Rc::new(Cell::new(0usize));
+        let escapes_in = parent_escapes.clone();
+        let slot: Rc<RefCell<Option<Entity<Composer>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let composer = Composer::new("Message #general".into(), fx, window, &mut *cx);
+            *slot_in.borrow_mut() = Some(composer.clone());
+            let trap = cx.new(|_| EscapeTrap {
+                composer,
+                escapes: escapes_in,
+            });
+            gpui_kit::base::Root::new(trap, window, cx)
+        });
+        let composer = slot.borrow_mut().take().expect("mounted Composer");
+
+        // 1. Main composer input IME composition: Escape unmarks text and stops propagation.
+        vcx.update(|window, cx| {
+            composer.update(cx, |c, cx| {
+                c.focus_input(window, cx);
+                c.input.update(cx, |state, cx| {
+                    state.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
+                });
+                assert!(c.is_composing(cx));
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.read(|cx| {
+            assert!(
+                !composer.read(cx).is_composing(cx),
+                "Escape during IME must unmark composer input"
+            );
+            assert_eq!(
+                parent_escapes.get(),
+                0,
+                "Escape during IME must stop propagation instead of bubbling to ancestor"
+            );
+        });
+
+        // 2. Link prompt IME composition: Escape unmarks link input, keeps prompt open, and stops propagation.
+        vcx.update(|window, cx| {
+            composer.update(cx, |c, cx| {
+                c.open_link(window, cx);
+                c.link_text_input.update(cx, |state, cx| {
+                    state.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
+                });
+                assert!(c.is_composing(cx));
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.read(|cx| {
+            let c = composer.read(cx);
+            assert!(
+                c.link_open,
+                "Escape during link-text IME must keep link prompt open"
+            );
+            assert!(
+                !c.is_composing(cx),
+                "Escape during link-text IME must unmark link text input"
+            );
+            assert_eq!(
+                parent_escapes.get(),
+                0,
+                "Escape during link-text IME must stop propagation"
+            );
+        });
+
+        // 3. Non-composing Escape on plain composer (no link/menu/edit) propagates normally.
+        vcx.update(|window, cx| {
+            composer.update(cx, |c, cx| c.close_link(window, cx));
+            let _ = window.draw(cx);
+        });
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        assert_eq!(
+            parent_escapes.get(),
+            1,
+            "non-composing Escape on idle composer should still propagate to ancestor"
+        );
     }
 }

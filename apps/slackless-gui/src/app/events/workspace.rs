@@ -100,6 +100,7 @@ impl App {
                         }
                     });
                 }
+                super::ensure_slot_notify_levels(slot);
                 self.sync_badge(cx);
                 cx.notify();
             }
@@ -123,6 +124,9 @@ impl App {
                             .views
                             .sidebar
                             .update(cx, |s, cx| s.set_activity_unread(unread, cx));
+                    }
+                    if super::slot_needs_notify_levels_for_badge(slot) {
+                        super::ensure_slot_notify_levels(slot);
                     }
                     self.sync_badge(cx);
                     cx.notify();
@@ -228,22 +232,36 @@ impl App {
                 }
             }
             Event::Conversations(_) | Event::SidebarChanged => {
-                // Notification levels may have changed: read them again when next needed.
+                // Notification levels may have changed: invalidate cache so badges and the next
+                // notification re-read authoritative levels from the store.
                 slot.state.notify_levels = None;
                 // A visited background workspace's parked snapshot is now stale: reload it on return.
                 if slot.parked.is_some() {
                     slot.state.reload = Some(Reload::Full);
                 }
+                let has_counts = !slot.state.counts.is_empty();
+                let needs_notify_levels = super::slot_needs_notify_levels_for_badge(slot);
                 // Refresh this background workspace's team name/icon if hydrate just stored a
                 // richer `team.info` record (O(1) single-row team lookup).
                 let fresh_team = slot.bridge.as_ref().and_then(CoreBridge::team_summary);
-                if let Some(team) = fresh_team
+                let team_changed = if let Some(team) = fresh_team
                     && slot.team != team
                 {
                     slot.team = team;
+                    true
+                } else {
+                    false
+                };
+                if needs_notify_levels {
+                    super::ensure_slot_notify_levels(slot);
+                }
+                if team_changed {
                     self.sync_rail(cx);
                     self.sync_badge(cx);
                     self.update_menus(cx);
+                } else if has_counts {
+                    self.sync_badge(cx);
+                    cx.notify();
                 }
             }
             // A star asked here before the person switched away still settles in this
@@ -359,6 +377,7 @@ impl App {
                             .update(cx, |s, cx| s.mark_unread(channel, cx));
                     }
                 }
+                super::ensure_slot_notify_levels(slot);
                 self.sync_badge(cx);
                 cx.notify();
             }
@@ -406,6 +425,7 @@ impl App {
                                 .sidebar
                                 .update(cx, |s, cx| s.mark_unread(channel, cx));
                         }
+                        super::ensure_slot_notify_levels(slot);
                         self.sync_badge(cx);
                         cx.notify();
                     }
@@ -428,13 +448,15 @@ impl App {
                 let Some(slot) = self.slots.get_mut(ws_index) else {
                     return;
                 };
-                let levels = slot.state.notify_levels.get_or_insert_with(|| {
-                    (slot.bridge.as_ref())
-                        .and_then(|bridge| bridge.placeholder(&HashMap::new()))
-                        .map(|mut prefs| mem::take(&mut prefs.notify_levels))
-                        .unwrap_or_default()
-                });
-                let level = levels.get(channel).copied();
+                super::ensure_slot_notify_levels(slot);
+                let level = match slot.state.notify_levels.as_ref() {
+                    Some(levels) => levels.get(channel).copied(),
+                    None => slot
+                        .parked
+                        .as_ref()
+                        .and_then(|parked| parked.fixtures.notify_levels.get(channel))
+                        .copied(),
+                };
                 let owned_ctx = super::notifications::OwnedRuleContext {
                     sender_id: message
                         .user
@@ -1295,5 +1317,444 @@ mod bg_notification_tests {
                 assert_eq!(a.slots[0].state.usergroups.len(), 1);
             });
         });
+    }
+
+    #[::gpui::test]
+    fn bg_counts_and_sidebar_changed_suppress_muted_channels_in_rail_and_dock_badges(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use slackless_core::api::{ClientCounts, ConversationCounts};
+        use slackless_core::types::TeamId;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+
+        let (b0, c0) = cx.update(|cx| make_live_workspace_bridge("T0WS0", "Alpha", "C0ALPHA", cx));
+        let (b1, c1) = cx.update(|cx| make_live_workspace_bridge("T0WS1", "Beta", "C0BETA", cx));
+        let mut fx0 = b0.snapshot(&HashMap::new()).expect("ws0 snapshot");
+        fx0.set_rail_workspaces(vec![
+            b0.team_summary().expect("ws0 team"),
+            b1.team_summary().expect("ws1 team"),
+        ]);
+
+        // Mute C0BETA in unvisited background workspace T0WS1 before mounting.
+        let mute_beta = serde_json::json!({
+            "all_notifications_prefs":
+                serde_json::json!({ "channels": { "C0BETA": { "muted": true } } }).to_string(),
+        });
+        c1.store()
+            .lock()
+            .expect("ws1 store lock")
+            .replace_prefs(&TeamId::from("T0WS1"), &mute_beta)
+            .expect("replace ws1 prefs");
+
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new_multi(Arc::new(fx0), vec![b0, b1], window, cx);
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted app");
+        vcx.run_until_parked();
+        let _ = c0.drain_commands();
+        let _ = c1.drain_commands();
+
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.preferences.update(cx, |prefs, cx| {
+                    let mut s = prefs.settings().clone();
+                    s.show_dock_badge = true;
+                    s.badge_on_unreads = true;
+                    prefs.load_settings(s, window, cx);
+                });
+                assert!(a.slots[1].parked.is_none());
+
+                // 1. Unvisited background workspace Event::Counts with only a muted unread channel
+                //    must NOT badge the workspace rail or dock.
+                a.on_workspace_event(
+                    1,
+                    &Event::Counts(Box::new(ClientCounts {
+                        channels: vec![ConversationCounts {
+                            id: ChannelId::from("C0BETA"),
+                            has_unreads: true,
+                            mention_count: 0,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    })),
+                    window,
+                    cx,
+                );
+                assert_eq!(
+                    a.slots[1].state.notify_levels,
+                    Some(HashMap::from([(
+                        ChannelId::from("C0BETA"),
+                        NotifyLevel::Muted
+                    )])),
+                    "Event::Counts must populate slot.state.notify_levels"
+                );
+                assert_eq!(
+                    a.workspace_badge(1, cx),
+                    WorkspaceBadge {
+                        mentions: 0,
+                        has_unreads: false,
+                    },
+                    "muted unread channel in unvisited background workspace must not badge rail"
+                );
+                assert_eq!(
+                    a.badge_label,
+                    Some(None),
+                    "muted unread channel in background workspace must not set dock unread dot"
+                );
+
+                // 2. Adding an unmuted unread channel (C0BETA2) lights up rail & dock badges.
+                a.on_workspace_event(
+                    1,
+                    &Event::Counts(Box::new(ClientCounts {
+                        channels: vec![
+                            ConversationCounts {
+                                id: ChannelId::from("C0BETA"),
+                                has_unreads: true,
+                                mention_count: 0,
+                                ..Default::default()
+                            },
+                            ConversationCounts {
+                                id: ChannelId::from("C0BETA2"),
+                                has_unreads: true,
+                                mention_count: 0,
+                                ..Default::default()
+                            },
+                        ],
+                        ..Default::default()
+                    })),
+                    window,
+                    cx,
+                );
+                assert_eq!(
+                    a.workspace_badge(1, cx),
+                    WorkspaceBadge {
+                        mentions: 0,
+                        has_unreads: true,
+                    },
+                    "unmuted unread channel must show unread dot on workspace rail"
+                );
+                assert_eq!(
+                    a.badge_label,
+                    Some(Some("\u{2022}".to_owned())),
+                    "unmuted unread channel must set dock unread dot"
+                );
+
+                // 3. Muting C0BETA2 and receiving Event::SidebarChanged must immediately clear
+                //    both workspace rail and dock badges.
+                let mute_both = serde_json::json!({
+                    "all_notifications_prefs": serde_json::json!({
+                        "channels": {
+                            "C0BETA": { "muted": true },
+                            "C0BETA2": { "muted": true }
+                        }
+                    })
+                    .to_string(),
+                });
+                c1.store()
+                    .lock()
+                    .expect("ws1 store lock")
+                    .replace_prefs(&TeamId::from("T0WS1"), &mute_both)
+                    .expect("mute both channels");
+                a.on_workspace_event(1, &Event::SidebarChanged, window, cx);
+                assert_eq!(
+                    a.workspace_badge(1, cx),
+                    WorkspaceBadge {
+                        mentions: 0,
+                        has_unreads: false,
+                    },
+                    "SidebarChanged after muting C0BETA2 must suppress workspace rail unread dot"
+                );
+                assert_eq!(
+                    a.badge_label,
+                    Some(None),
+                    "SidebarChanged after muting C0BETA2 must clear dock unread dot"
+                );
+
+                // 4. Visited/parked background workspace: unmuting C0BETA2 + SidebarChanged must
+                //    re-read authoritative levels from the store instead of stale parked fixtures.
+                a.switch_workspace(1, window, cx);
+                a.switch_workspace(0, window, cx);
+                assert!(a.slots[1].parked.is_some());
+                a.on_workspace_event(
+                    1,
+                    &Event::Counts(Box::new(ClientCounts {
+                        channels: vec![ConversationCounts {
+                            id: ChannelId::from("C0BETA2"),
+                            has_unreads: true,
+                            mention_count: 0,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    })),
+                    window,
+                    cx,
+                );
+                assert_eq!(
+                    a.workspace_badge(1, cx),
+                    WorkspaceBadge {
+                        mentions: 0,
+                        has_unreads: false,
+                    },
+                    "parked muted C0BETA2 must stay suppressed"
+                );
+
+                c1.store()
+                    .lock()
+                    .expect("ws1 store lock")
+                    .replace_prefs(&TeamId::from("T0WS1"), &mute_beta)
+                    .expect("unmute C0BETA2");
+                a.on_workspace_event(1, &Event::SidebarChanged, window, cx);
+                assert_eq!(
+                    a.workspace_badge(1, cx),
+                    WorkspaceBadge {
+                        mentions: 0,
+                        has_unreads: true,
+                    },
+                    "SidebarChanged on parked workspace must reflect unmuted C0BETA2 immediately"
+                );
+                assert_eq!(
+                    a.badge_label,
+                    Some(Some("\u{2022}".to_owned())),
+                    "dock unread dot must reappear once C0BETA2 is unmuted"
+                );
+            });
+        });
+    }
+
+    #[::gpui::test]
+    fn unmuting_parked_bg_channel_caches_notify_levels_on_sync_badge_and_delivers_live_notifications(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use slackless_core::api::{ClientCounts, ConversationCounts};
+        use slackless_core::types::{TeamId, User};
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+
+        let (b0, c0) = cx.update(|cx| make_live_workspace_bridge("T0WS0", "Alpha", "C0ALPHA", cx));
+        let (b1, c1) = cx.update(|cx| make_live_workspace_bridge("T0WS1", "Beta", "C0BETA", cx));
+        let mut fx0 = b0.snapshot(&HashMap::new()).expect("ws0 snapshot");
+        fx0.set_rail_workspaces(vec![
+            b0.team_summary().expect("ws0 team"),
+            b1.team_summary().expect("ws1 team"),
+        ]);
+
+        // Seed peer user and mute both C0BETA and C0BETA2 in ws1 before visiting & parking ws1.
+        let mute_both = serde_json::json!({
+            "all_notifications_prefs": serde_json::json!({
+                "channels": {
+                    "C0BETA": { "muted": true },
+                    "C0BETA2": { "muted": true }
+                }
+            })
+            .to_string(),
+        });
+        {
+            let mut store = c1.store().lock().expect("ws1 store lock");
+            store
+                .upsert_users(
+                    &TeamId::from("T0WS1"),
+                    &[User {
+                        id: UserId::from("U0PEER"),
+                        name: "peer".into(),
+                        real_name: Some("Peer".into()),
+                        ..Default::default()
+                    }],
+                )
+                .expect("upsert ws1 peer");
+            store
+                .replace_prefs(&TeamId::from("T0WS1"), &mute_both)
+                .expect("mute both ws1 channels");
+        }
+
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new_multi(Arc::new(fx0), vec![b0, b1], window, cx);
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted app");
+        vcx.run_until_parked();
+        let _ = c0.drain_commands();
+        let _ = c1.drain_commands();
+
+        let recorder = helpers::TestRecordingPlatform::default();
+        let notified = recorder.notified.clone();
+
+        // Visit ws1 so its snapshot loads with C0BETA2 muted, then return to ws0 to park ws1.
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.os = Rc::new(recorder);
+                a.preferences.update(cx, |prefs, cx| {
+                    let mut s = prefs.settings().clone();
+                    s.desktop_notifications = true;
+                    s.show_preview = true;
+                    s.notify_level = 0;
+                    s.schedule_enabled = false;
+                    s.show_dock_badge = true;
+                    s.badge_on_unreads = true;
+                    prefs.load_settings(s, window, cx);
+                });
+                a.switch_workspace(1, window, cx);
+            });
+        });
+        vcx.executor().advance_clock(RELOAD_DEBOUNCE);
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.switch_workspace(0, window, cx);
+            });
+        });
+        vcx.run_until_parked();
+
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                assert_eq!(a.workspace, 0);
+                let parked = a.slots[1].parked.as_ref().expect("ws1 must be parked");
+                assert_eq!(
+                    parked.fixtures.notify_levels.get(&ChannelId::from("C0BETA2")),
+                    Some(&NotifyLevel::Muted),
+                    "precondition: stale parked fixtures must hold C0BETA2 as Muted"
+                );
+
+                // While still muted, unread count + live message on C0BETA2 are suppressed.
+                a.on_workspace_event(
+                    1,
+                    &Event::Counts(Box::new(ClientCounts {
+                        channels: vec![ConversationCounts {
+                            id: ChannelId::from("C0BETA2"),
+                            has_unreads: true,
+                            mention_count: 0,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    })),
+                    window,
+                    cx,
+                );
+                assert_eq!(
+                    a.workspace_badge(1, cx),
+                    WorkspaceBadge {
+                        mentions: 0,
+                        has_unreads: false,
+                    },
+                    "muted C0BETA2 must remain suppressed in workspace badge"
+                );
+                a.on_workspace_event(
+                    1,
+                    &Event::MessagePosted {
+                        channel: ChannelId::from("C0BETA2"),
+                        message: Box::new(Message {
+                            ts: Ts::from("1760000300.000100"),
+                            user: Some(UserId::from("U0PEER")),
+                            text: "Suppressed while muted".into(),
+                            ..Default::default()
+                        }),
+                    },
+                    window,
+                    cx,
+                );
+                assert!(
+                    notified
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .is_empty(),
+                    "muted parked channel must suppress live desktop notifications"
+                );
+
+                // Unmute C0BETA2 in SQLite (leaving only C0BETA muted) while parked.fixtures is stale.
+                let mute_beta_only = serde_json::json!({
+                    "all_notifications_prefs":
+                        serde_json::json!({ "channels": { "C0BETA": { "muted": true } } }).to_string(),
+                });
+                c1.store()
+                    .lock()
+                    .expect("ws1 store lock")
+                    .replace_prefs(&TeamId::from("T0WS1"), &mute_beta_only)
+                    .expect("unmute C0BETA2 in ws1 store");
+
+                // SidebarChanged must invalidate and immediately re-cache authoritative levels.
+                let expected_levels = Some(HashMap::from([(
+                    ChannelId::from("C0BETA"),
+                    NotifyLevel::Muted,
+                )]));
+                a.on_workspace_event(1, &Event::SidebarChanged, window, cx);
+                assert_eq!(
+                    a.slots[1].state.notify_levels, expected_levels,
+                    "SidebarChanged on background slot with unread counts must cache fresh notify_levels"
+                );
+                assert_eq!(
+                    a.workspace_badge(1, cx),
+                    WorkspaceBadge {
+                        mentions: 0,
+                        has_unreads: true,
+                    },
+                    "unmuted C0BETA2 must immediately light up workspace badge"
+                );
+
+                // Clearing the cache and calling sync_badge directly must also cache notify_levels
+                // in slot.state so subsequent sync_badge/workspace_badge calls do not re-read SQLite.
+                a.slots[1].state.notify_levels = None;
+                a.sync_badge(cx);
+                assert_eq!(
+                    a.slots[1].state.notify_levels, expected_levels,
+                    "sync_badge must cache slot.state.notify_levels for background slots"
+                );
+                assert_eq!(
+                    a.slots[1]
+                        .parked
+                        .as_ref()
+                        .expect("ws1 still parked")
+                        .fixtures
+                        .notify_levels
+                        .get(&ChannelId::from("C0BETA2")),
+                    Some(&NotifyLevel::Muted),
+                    "parked.fixtures still holds stale Muted for C0BETA2"
+                );
+
+                // Incoming live message on unmuted C0BETA2 must deliver a desktop notification
+                // instead of falling back to stale parked.fixtures.notify_levels.
+                a.on_workspace_event(
+                    1,
+                    &Event::MessagePosted {
+                        channel: ChannelId::from("C0BETA2"),
+                        message: Box::new(Message {
+                            ts: Ts::from("1760000300.000200"),
+                            user: Some(UserId::from("U0PEER")),
+                            text: "Alerts channel is back online".into(),
+                            ..Default::default()
+                        }),
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+
+        let notes = notified
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert_eq!(
+            notes,
+            vec![(
+                "Beta — #alerts".to_owned(),
+                "Peer: Alerts channel is back online".to_owned()
+            )],
+            "unmuting a parked background channel must deliver live notifications without falling back to stale parked.fixtures"
+        );
     }
 }

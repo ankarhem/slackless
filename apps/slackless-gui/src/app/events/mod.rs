@@ -8,6 +8,32 @@ mod workspace;
 
 use super::*;
 
+/// Read authoritative per-channel notification levels from `slot`'s live store, if available.
+fn load_slot_notify_levels(slot: &WorkspaceSlot) -> Option<HashMap<ChannelId, NotifyLevel>> {
+    slot.bridge
+        .as_ref()
+        .and_then(|bridge| bridge.placeholder(&HashMap::new()))
+        .map(|mut prefs| mem::take(&mut prefs.notify_levels))
+}
+
+/// Populate `slot.state.notify_levels` from its live store if not yet cached.
+fn ensure_slot_notify_levels(slot: &mut WorkspaceSlot) {
+    if slot.state.notify_levels.is_none()
+        && let Some(levels) = load_slot_notify_levels(slot)
+    {
+        slot.state.notify_levels = Some(levels);
+    }
+}
+
+/// Whether `slot`'s badge computation depends on per-channel mute state (at least one unread
+/// conversation without direct mentions or DM count, which muting suppresses).
+fn slot_needs_notify_levels_for_badge(slot: &WorkspaceSlot) -> bool {
+    slot.state
+        .counts
+        .values()
+        .any(|entry| entry.is_unread() && entry.effective_mentions() == 0)
+}
+
 /// What a conversation is that a live `message` opens, which neither snapshot nor store holds
 /// yet: what the event names (`channel_type`), else what its id does (`D…`, a DM).
 fn event_kind(channel: &ChannelId, message: &Message) -> Option<ConversationKind> {
@@ -622,6 +648,14 @@ impl App {
             || (slot.activity_unread > 0
                 && !slot.parked.as_ref().is_some_and(|p| p.fixtures.sample))
         {
+            // Rare read-only fallback when `workspace_badge(&self, ...)` runs before `sync_badge`
+            // has cached `slot.state.notify_levels` (e.g. `cross_workspace_summary_text`).
+            let loaded_levels =
+                if slot.state.notify_levels.is_none() && slot_needs_notify_levels_for_badge(slot) {
+                    load_slot_notify_levels(slot)
+                } else {
+                    None
+                };
             return helpers::workspace_badge_from_counts_with(
                 &slot.state.counts,
                 slot.activity_unread,
@@ -637,7 +671,7 @@ impl App {
                         || helpers::is_dm_count(entry)
                 },
                 |id| {
-                    let level = match slot.state.notify_levels.as_ref() {
+                    let level = match slot.state.notify_levels.as_ref().or(loaded_levels.as_ref()) {
                         Some(levels) => levels.get(id),
                         None => slot
                             .parked
@@ -655,6 +689,16 @@ impl App {
     /// Hand the total unread count (across every workspace) to the dock badge, and push
     /// per-workspace badges to the workspace switcher rail (`F-CORE-006`).
     pub(super) fn sync_badge(&mut self, cx: &mut Context<Self>) {
+        // Eagerly cache authoritative notification levels once per background slot that needs
+        // mute filtering, avoiding uncached SQLite locks & JSON parses in `workspace_badge`.
+        for &ix in &self.rail {
+            if ix != self.workspace
+                && let Some(slot) = self.slots.get_mut(ix)
+                && slot_needs_notify_levels_for_badge(slot)
+            {
+                ensure_slot_notify_levels(slot);
+            }
+        }
         let mut badges = Vec::with_capacity(self.rail.len());
         let mut status_workspaces = Vec::with_capacity(self.rail.len());
         let mut total_dock: u32 = 0;

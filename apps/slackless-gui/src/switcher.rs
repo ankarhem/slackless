@@ -18,10 +18,10 @@ use gpui_kit::component::input::{Enter, Escape, InputEvent, InputState, MoveDown
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, Focusable as _, FontWeight,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, ScrollStrategy,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, UniformListScrollHandle,
-    Window, div, px, uniform_list,
+    AnyElement, App, AppContext as _, Context, Entity, EntityInputHandler as _, EventEmitter,
+    Focusable as _, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent,
+    ParentElement as _, Render, ScrollStrategy, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, UniformListScrollHandle, Window, div, px, uniform_list,
 };
 use slackless_core::api::EdgeSearchResults;
 use slackless_core::types::{ChannelId, Conversation, ConversationKind, User, UserId};
@@ -225,7 +225,9 @@ impl QuickSwitcher {
                     }
                     InputEvent::PressEnter {
                         secondary: false, ..
-                    } => this.confirm(cx),
+                    } if !input.read(cx).is_composing() => {
+                        this.confirm(cx);
+                    }
                     _ => {}
                 },
             )];
@@ -621,16 +623,25 @@ impl QuickSwitcher {
     }
 
     fn on_up(&mut self, _: &MoveUp, _: &mut Window, cx: &mut Context<Self>) {
+        if self.input.read(cx).is_composing() {
+            return;
+        }
         self.step(-1, cx);
         cx.stop_propagation();
     }
 
     fn on_down(&mut self, _: &MoveDown, _: &mut Window, cx: &mut Context<Self>) {
+        if self.input.read(cx).is_composing() {
+            return;
+        }
         self.step(1, cx);
         cx.stop_propagation();
     }
 
     fn on_enter(&mut self, action: &Enter, _: &mut Window, cx: &mut Context<Self>) {
+        if self.input.read(cx).is_composing() {
+            return;
+        }
         if action.secondary || action.shift {
             cx.stop_propagation();
             return;
@@ -639,13 +650,25 @@ impl QuickSwitcher {
         cx.stop_propagation();
     }
 
-    fn on_escape(&mut self, _: &Escape, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
+        if self.input.read(cx).is_composing() {
+            self.input.update(cx, |s, cx| s.unmark_text(window, cx));
+            cx.stop_propagation();
+            return;
+        }
         self.cancel_pending();
         cx.emit(SwitcherEvent::Close);
         cx.stop_propagation();
     }
 
-    fn on_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.input.read(cx).is_composing() {
+            if !event.keystroke.modifiers.modified() && event.keystroke.key.as_str() == "escape" {
+                self.input.update(cx, |s, cx| s.unmark_text(window, cx));
+                cx.stop_propagation();
+            }
+            return;
+        }
         if event.keystroke.modifiers.modified() {
             return;
         }
@@ -2349,5 +2372,229 @@ mod tests {
                 matches!(after.get(s.selected), Some((Target::Channel(id), _)) if id.as_str() == "C_ENG_TEAM")
             );
         });
+    }
+
+    #[gpui::test]
+    fn quick_switcher_ignores_enter_escape_and_arrows_during_ime_composition(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::Keystroke;
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let mut fixtures = crate::fixtures::load();
+        fixtures.channels = vec![
+            Conversation {
+                id: ChannelId::from("C_ENG"),
+                name: Some("eng".into()),
+                is_channel: true,
+                is_member: true,
+                ..Default::default()
+            },
+            Conversation {
+                id: ChannelId::from("C_ENG_TEAM"),
+                name: Some("engineering".into()),
+                is_channel: true,
+                is_member: true,
+                ..Default::default()
+            },
+        ];
+        fixtures.dms.clear();
+        fixtures.directory.clear();
+        fixtures.users_mut().clear();
+
+        let fixtures = Arc::new(fixtures);
+        let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let entity = QuickSwitcher::new(fixtures.clone(), window, cx);
+            *slot.borrow_mut() = Some(entity.clone());
+            gpui_kit::component::Root::new(entity, window, cx)
+        });
+        let switcher = mounted.borrow_mut().take().expect("mounted QuickSwitcher");
+
+        let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let closed = std::rc::Rc::new(std::cell::RefCell::new(0usize));
+        let opened_sub = opened.clone();
+        let closed_sub = closed.clone();
+        vcx.update(|_, cx| {
+            cx.subscribe(&switcher, move |_, event, _| match event {
+                SwitcherEvent::Open(ch) => opened_sub.borrow_mut().push(ch.to_string()),
+                SwitcherEvent::Close => *closed_sub.borrow_mut() += 1,
+                _ => {}
+            })
+            .detach();
+        });
+
+        let key_event = |spec: &'static str| KeyDownEvent {
+            keystroke: Keystroke::parse(spec).expect("valid keystroke"),
+            is_held: false,
+            prefer_character_input: false,
+        };
+        let plain_enter = Enter {
+            secondary: false,
+            shift: false,
+        };
+
+        // Start IME composition with text matching both channels; arrows and Enter must be
+        // ignored, and Escape (via both action and key-down handlers) must unmark without closing.
+        vcx.update(|window, cx| {
+            switcher.update(cx, |s, cx| {
+                s.input.update(cx, |state, cx| {
+                    state.replace_and_mark_text_in_range(None, "eng", Some(3..3), window, cx);
+                });
+                assert!(s.input.read(cx).is_composing());
+                assert_eq!(s.selected, 0);
+
+                s.on_down(&MoveDown, window, cx);
+                assert_eq!(s.selected, 0);
+                s.on_up(&MoveUp, window, cx);
+                assert_eq!(s.selected, 0);
+                s.on_enter(&plain_enter, window, cx);
+                s.on_escape(&Escape, window, cx);
+                assert!(
+                    !s.input.read(cx).is_composing(),
+                    "Escape action during IME must unmark marked text"
+                );
+
+                // Re-mark IME composition to test key-down path independently.
+                s.input.update(cx, |state, cx| {
+                    state.set_value("", window, cx);
+                    state.replace_and_mark_text_in_range(None, "eng", Some(3..3), window, cx);
+                });
+                assert!(s.input.read(cx).is_composing());
+
+                s.on_key(&key_event("down"), window, cx);
+                assert_eq!(s.selected, 0);
+                s.on_key(&key_event("up"), window, cx);
+                assert_eq!(s.selected, 0);
+                s.on_key(&key_event("enter"), window, cx);
+                s.on_key(&key_event("escape"), window, cx);
+                assert!(
+                    !s.input.read(cx).is_composing(),
+                    "Escape key-down during IME must unmark marked text"
+                );
+            });
+        });
+        vcx.run_until_parked();
+        assert!(
+            opened.borrow().is_empty(),
+            "Enter during IME must not jump to row 0, got {:?}",
+            opened.borrow()
+        );
+        assert_eq!(
+            *closed.borrow(),
+            0,
+            "Escape during IME must not close QuickSwitcher"
+        );
+
+        // Once IME composition has ended, navigation, Enter, and Escape work again.
+        vcx.update(|window, cx| {
+            switcher.update(cx, |s, cx| {
+                assert!(!s.input.read(cx).is_composing());
+                assert_eq!(s.matches().len(), 2);
+
+                s.on_down(&MoveDown, window, cx);
+                assert_eq!(s.selected, 1);
+                s.on_enter(&plain_enter, window, cx);
+                s.on_escape(&Escape, window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            *opened.borrow(),
+            ["C_ENG_TEAM"],
+            "Enter after IME ends must open the selected conversation"
+        );
+        assert_eq!(
+            *closed.borrow(),
+            1,
+            "Escape after IME ends must close QuickSwitcher"
+        );
+    }
+
+    #[gpui::test]
+    fn quick_switcher_ime_escape_unmarks_and_keeps_dialog_open(cx: &mut gpui::TestAppContext) {
+        struct EmptyHost;
+        impl Render for EmptyHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let fixtures = Arc::new(crate::fixtures::load());
+        let (_root, vcx) = cx.add_window_view(|window, cx| {
+            let host = cx.new(|_| EmptyHost);
+            gpui_kit::component::Root::new(host, window, cx)
+        });
+
+        let closed = std::rc::Rc::new(std::cell::RefCell::new(0usize));
+        let closed_sub = closed.clone();
+        let switcher = vcx.update(|window, cx| {
+            let sw = QuickSwitcher::new(fixtures.clone(), window, cx);
+            cx.subscribe(&sw, move |_, event, _| {
+                if matches!(event, SwitcherEvent::Close) {
+                    *closed_sub.borrow_mut() += 1;
+                }
+            })
+            .detach();
+            let sw_dialog = sw.clone();
+            window.open_dialog(cx, move |dialog, _, _| {
+                dialog
+                    .w(px(560.))
+                    .close_button(false)
+                    .overlay_closable(true)
+                    .child(sw_dialog.clone())
+            });
+            let _ = window.draw(cx);
+            sw.update(cx, |s, cx| {
+                s.focus_input(window, cx);
+                s.input.update(cx, |state, cx| {
+                    state.replace_and_mark_text_in_range(None, "gen", Some(3..3), window, cx);
+                });
+            });
+            let _ = window.draw(cx);
+            assert!(window.has_active_dialog(cx));
+            assert!(sw.read(cx).input.read(cx).is_composing());
+            sw
+        });
+
+        // Escape while composing must unmark IME text and stop propagation so neither
+        // SwitcherEvent::Close nor Dialog::Cancel closes the modal.
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            assert!(
+                !switcher.read(cx).input.read(cx).is_composing(),
+                "Escape during IME must unmark QuickSwitcher input"
+            );
+            assert!(
+                window.has_active_dialog(cx),
+                "Escape during IME must stop propagation so Dialog::Cancel does not close QuickSwitcher"
+            );
+            assert_eq!(
+                *closed.borrow(),
+                0,
+                "Escape during IME must not emit SwitcherEvent::Close"
+            );
+        });
+
+        // Pressing Escape again once unmarked closes QuickSwitcher normally.
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        assert_eq!(
+            *closed.borrow(),
+            1,
+            "Escape after IME ends must emit SwitcherEvent::Close"
+        );
     }
 }

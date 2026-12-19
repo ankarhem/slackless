@@ -1189,8 +1189,13 @@ impl App {
                         app.open_pdf_viewer(&file, label.clone(), window, cx);
                     });
                 });
-                let view =
-                    tab_views::files_view_with_open(&self.fixtures, files, Some(&open_pdf), cx);
+                let view = tab_views::files_view_for_channel(
+                    format!("{}:{}", self.workspace_epoch, self.channel),
+                    &self.fixtures,
+                    files,
+                    Some(&open_pdf),
+                    cx,
+                );
                 column.child(div().flex_1().min_h_0().child(view))
             }
             ConversationTab::Folder { bookmark_id, .. } => {
@@ -1231,7 +1236,14 @@ impl App {
                 } else {
                     (None, None)
                 };
-                let view = tab_views::folder_view(bookmark_id, bookmarks, on_add, on_remove, cx);
+                let view = tab_views::folder_view_for_channel(
+                    format!("{}:{}", self.workspace_epoch, self.channel),
+                    bookmark_id,
+                    bookmarks,
+                    on_add,
+                    on_remove,
+                    cx,
+                );
                 column.child(div().flex_1().min_h_0().child(view))
             }
         }

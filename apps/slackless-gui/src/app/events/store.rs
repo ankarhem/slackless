@@ -510,7 +510,9 @@ impl App {
         });
         let allow_mark = self.transcript_visible(cx)
             && mark_read_mode != 2
-            && (!no_bg_mark_read || self.window_active);
+            && (!no_bg_mark_read || self.window_active)
+            && self.messages.read(cx).is_at_live_bottom(cx)
+            && !self.ws.explicit_unread.contains(channel);
         if allow_mark && let Some(newest) = newest {
             self.mark_read(channel, newest, cx);
         }
@@ -1635,5 +1637,176 @@ mod tests {
             .map(|id| id.as_str().to_owned())
             .collect();
         assert_eq!(ids, vec!["U0123ABC", "W99XYZ", "U1"]);
+    }
+
+    #[::gpui::test]
+    fn apply_loaded_history_guards_mark_read_on_live_bottom_and_explicit_unread(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::sync::Mutex;
+
+        use gpui_kit::base::Root;
+        use slackless_core::auth::Session;
+        use slackless_core::store::Store;
+        use slackless_core::types::TeamId;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+
+        let mut store = Store::open_in_memory().expect("in-memory store");
+        let team_id = TeamId::from("T0HIST");
+        let ch = ChannelId::from("C0HIST");
+        store
+            .upsert_team(
+                &team_id,
+                &Team {
+                    id: team_id.clone(),
+                    name: "HistGuard".into(),
+                    domain: "histguard".into(),
+                    ..Default::default()
+                },
+            )
+            .expect("upsert team");
+        store
+            .upsert_conversation(
+                &team_id,
+                &Conversation {
+                    id: ch.clone(),
+                    name: Some("general".into()),
+                    is_channel: true,
+                    is_member: true,
+                    ..Default::default()
+                },
+            )
+            .expect("upsert channel");
+        let shared: SharedStore = Arc::new(Mutex::new(store));
+        let session = Session {
+            team_id,
+            user_id: UserId::from("U0ME"),
+            workspace_url: "https://histguard.slack.com".into(),
+            xoxc_token: "xoxc-test".into(),
+            d_cookie: "xoxd-test".into(),
+        };
+        let (bridge, handle) = cx.update(|cx| CoreBridge::test_harness(session, shared, cx));
+        let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new(Arc::new(fx), bridge, window, cx);
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted app");
+        vcx.run_until_parked();
+        let _ = handle.drain_commands();
+
+        let make_history = |count: usize| -> Vec<Message> {
+            (0..count)
+                .map(|ix| Message {
+                    ts: Ts::from(format!("1700001{:03}.000100", ix)),
+                    user: Some(UserId::from("U0PEER")),
+                    text: format!("history msg {ix}"),
+                    ..Default::default()
+                })
+                .collect()
+        };
+        let has_mark_read = |cmds: &[Command]| {
+            cmds.iter()
+                .any(|c| matches!(c, Command::Messaging(MessagingCommand::MarkRead { .. })))
+        };
+
+        // 1. Fresh channel at live bottom marks read.
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.window_active = true;
+                a.preferences.update(cx, |prefs, cx| {
+                    let mut s = prefs.settings().clone();
+                    s.mark_read = 1;
+                    s.no_bg_mark_read = false;
+                    prefs.load_settings(s, window, cx);
+                });
+                a.select(ch.clone(), cx);
+            });
+            let _ = handle.drain_commands();
+            app.update(cx, |a, cx| {
+                a.apply_loaded_history(&ch, make_history(40), None, cx);
+            });
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        assert!(
+            has_mark_read(&handle.drain_commands()),
+            "apply_loaded_history at live bottom must send MarkRead"
+        );
+
+        // 2. Scrolled up into older history must NOT send MarkRead on history reload.
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.messages
+                    .update(cx, |list, cx| list.scroll_to_item_for_test(0, cx));
+            });
+            let _ = window.draw(cx);
+            app.update(cx, |a, cx| {
+                assert!(!a.messages.read(cx).is_at_live_bottom(cx));
+                a.apply_loaded_history(&ch, make_history(41), None, cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert!(
+            !has_mark_read(&handle.drain_commands()),
+            "apply_loaded_history while scrolled up must NOT mark newer messages read"
+        );
+
+        // 3. Detached far-back window must NOT send MarkRead on history reload.
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.messages.update(cx, |list, cx| {
+                    list.show_latest(cx);
+                    list.set_detached_history(
+                        ch.clone(),
+                        vec![Message {
+                            ts: Ts::from("1600000000.000100"),
+                            user: Some(UserId::from("U0PEER")),
+                            text: "far back".into(),
+                            ..Default::default()
+                        }],
+                        crate::messages::DetachedSource::Local,
+                        cx,
+                    );
+                });
+                assert!(!a.messages.read(cx).is_at_live_bottom(cx));
+                a.apply_loaded_history(&ch, make_history(42), None, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        assert!(
+            !has_mark_read(&handle.drain_commands()),
+            "apply_loaded_history while detached must NOT mark read"
+        );
+
+        // 4. Reattached at live bottom, but channel in explicit_unread must NOT send MarkRead.
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.messages.update(cx, |list, cx| list.show_latest(cx));
+            });
+            let _ = window.draw(cx);
+            app.update(cx, |a, cx| {
+                assert!(a.messages.read(cx).is_at_live_bottom(cx));
+                a.ws.explicit_unread.insert(ch.clone());
+                a.apply_loaded_history(&ch, make_history(43), None, cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert!(
+            !has_mark_read(&handle.drain_commands()),
+            "apply_loaded_history must NOT wipe out explicit Mark as unread"
+        );
     }
 }

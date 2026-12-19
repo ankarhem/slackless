@@ -1584,6 +1584,25 @@ mod tests {
         assert_eq!(tied.get("c", t0), Some(404));
         assert_eq!(tied.get("d", t0), Some(410));
 
+        // When at capacity, insert prunes all expired entries (including exact `elapsed == ttl`
+        // boundary) rather than only evicting a single oldest key, and does not prune before cap.
+        let ttl = Duration::from_secs(60);
+        let mut prune = NegativeCache::new(ttl, 3);
+        prune.insert("exp1".to_owned(), 404, t0);
+        prune.insert("exp2".to_owned(), 404, t0);
+        prune.insert("live".to_owned(), 404, t0 + Duration::from_secs(10));
+        // At exact `t0 + ttl`, both `exp1` and `exp2` have `elapsed == ttl` and must be pruned.
+        prune.insert("fresh".to_owned(), 410, t0 + ttl);
+        assert_eq!(
+            prune.entries.len(),
+            2,
+            "at capacity, both exact-TTL-boundary expired entries must be pruned"
+        );
+        assert!(!prune.entries.contains_key("exp1"));
+        assert!(!prune.entries.contains_key("exp2"));
+        assert!(prune.entries.contains_key("live"));
+        assert!(prune.entries.contains_key("fresh"));
+
         // Expired entries are evicted first before any live entry is dropped.
         let mut expiring = NegativeCache::new(Duration::from_secs(60), 2);
         expiring.insert("expired".to_owned(), 404, t0);

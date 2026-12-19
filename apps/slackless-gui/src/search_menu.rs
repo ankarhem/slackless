@@ -323,6 +323,9 @@ impl SearchMenu {
     /// key bindings): `true` when the panel consumed it (moving the highlight, confirming,
     /// dismissing), so the caller stops it there. Modified keys stay the field's.
     pub fn handle_key(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) -> bool {
+        if self.search.read(cx).is_composing() {
+            return false;
+        }
         let modifiers = &keystroke.modifiers;
         if modifiers.control || modifiers.alt || modifiers.shift || modifiers.platform {
             return false;
@@ -1702,6 +1705,125 @@ mod tests {
         assert!(
             emitted.contains(&"search:incident-42".to_owned()),
             "confirming history row must emit Search('incident-42'), got {emitted:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn search_menu_ignores_keys_during_ime_composition(cx: &mut gpui::TestAppContext) {
+        use gpui::EntityInputHandler as _;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let fx = Arc::new(crate::fixtures::load());
+        let unreads: Vec<ChannelId> = fx.channels.iter().take(2).map(|c| c.id.clone()).collect();
+        assert!(
+            unreads.len() >= 2,
+            "fixtures must provide at least 2 channels"
+        );
+
+        let events: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let ev_sub = events.clone();
+        let menu_slot: Rc<RefCell<Option<Entity<SearchMenu>>>> = Rc::new(RefCell::new(None));
+        let input_slot: Rc<RefCell<Option<Entity<InputState>>>> = Rc::new(RefCell::new(None));
+        let menu_in = menu_slot.clone();
+        let input_in = input_slot.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let input = cx.new(|cx| InputState::new(window, cx));
+            let menu = SearchMenu::new(fx, input.clone(), cx);
+            cx.subscribe(&menu, move |_, _, ev: &SearchMenuEvent, _| {
+                let tag = match ev {
+                    SearchMenuEvent::Open(ch) => format!("open:{}", ch.as_str()),
+                    SearchMenuEvent::OpenThreads => "threads".into(),
+                    SearchMenuEvent::Search(q) => format!("search:{q}"),
+                    SearchMenuEvent::Dismiss => "dismiss".into(),
+                    SearchMenuEvent::SetHistoryShown(_) => "hist_toggle".into(),
+                    SearchMenuEvent::SetFiltersShown(_) => "filter_toggle".into(),
+                };
+                ev_sub.borrow_mut().push(tag);
+            })
+            .detach();
+            *input_in.borrow_mut() = Some(input);
+            *menu_in.borrow_mut() = Some(menu.clone());
+            gpui_kit::base::Root::new(menu, window, cx)
+        });
+        let menu = menu_slot.borrow_mut().take().expect("mounted SearchMenu");
+        let input = input_slot.borrow_mut().take().expect("mounted InputState");
+
+        let down = Keystroke::parse("down").expect("down");
+        let up = Keystroke::parse("up").expect("up");
+        let enter = Keystroke::parse("enter").expect("enter");
+        let esc = Keystroke::parse("escape").expect("escape");
+        let tab = Keystroke::parse("tab").expect("tab");
+
+        // During IME composition, handle_key must return false for every key so bootstrap does
+        // not swallow Enter/Escape/Up/Down/Tab or emit Search/Open/Dismiss.
+        vcx.update(|window, cx| {
+            menu.update(cx, |m, cx| {
+                m.open(
+                    Snapshot {
+                        unreads: unreads.clone(),
+                        ..Snapshot::default()
+                    },
+                    "",
+                    cx,
+                );
+            });
+            input.update(cx, |state, cx| {
+                state.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
+            });
+            assert!(input.read(cx).is_composing());
+
+            menu.update(cx, |m, cx| {
+                assert!(!m.handle_key(&down, cx));
+                assert!(!m.handle_key(&up, cx));
+                assert!(!m.handle_key(&enter, cx));
+                assert!(!m.handle_key(&esc, cx));
+                assert!(!m.handle_key(&tab, cx));
+                assert_eq!(m.selected, 0);
+                assert!(!m.keyboard_moved);
+            });
+
+            // Also verify typed-query search submission is suppressed during composition.
+            menu.update(cx, |m, cx| {
+                m.set_query("ni", cx);
+                assert!(!m.handle_key(&enter, cx));
+                assert!(!m.handle_key(&esc, cx));
+            });
+        });
+        vcx.run_until_parked();
+        assert!(
+            events.borrow().is_empty(),
+            "IME composition must suppress SearchMenu events, got {:?}",
+            events.borrow()
+        );
+
+        // Once IME composition ends, handle_key consumes Enter/Escape/arrows normally.
+        vcx.update(|window, cx| {
+            input.update(cx, |state, cx| state.unmark_text(window, cx));
+            assert!(!input.read(cx).is_composing());
+
+            menu.update(cx, |m, cx| {
+                m.set_query("canary", cx);
+                assert!(m.handle_key(&enter, cx));
+                assert!(m.handle_key(&esc, cx));
+            });
+        });
+        vcx.run_until_parked();
+        assert!(
+            events.borrow().contains(&"search:canary".to_owned()),
+            "Enter after IME ends must submit search, got {:?}",
+            events.borrow()
+        );
+        assert!(
+            events.borrow().contains(&"dismiss".to_owned()),
+            "Escape after IME ends must dismiss search menu, got {:?}",
+            events.borrow()
         );
     }
 }

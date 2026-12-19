@@ -330,6 +330,11 @@ pub struct ThreadPanel {
 impl EventEmitter<ThreadPanelEvent> for ThreadPanel {}
 
 impl ThreadPanel {
+    /// Focus the thread reply composer (used by `F6` / `Shift+F6` pane focus cycling).
+    pub(crate) fn focus_composer(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer.update(cx, |c, cx| c.focus_input(window, cx));
+    }
+
     pub fn new(
         fixtures: Arc<Fixtures>,
         window: &mut Window,

@@ -5446,3 +5446,411 @@ fn plain_label_and_attachment_footer_honor_html_entities_emoji_text_mode_and_clo
         let _ = window.draw(cx);
     });
 }
+
+#[test]
+fn classifies_colored_link_and_video_unfurls_separately_from_bot_cards() {
+    use slackless_core::types::{AttachmentAction, AttachmentField, Block};
+
+    // Uncolored page preview matches both helpers.
+    let page_preview = Attachment {
+        from_url: Some("https://example.com/article".into()),
+        service_name: Some("Example".into()),
+        ..Default::default()
+    };
+    assert!(attachments::is_page_preview_attachment(&page_preview));
+    assert!(attachments::is_link_unfurl_attachment(&page_preview));
+
+    // Colored YouTube-style video unfurl keeps its color bar (not a plain page preview)
+    // while still being treated as a link/video unfurl for preferences and dismissal.
+    let mut yt_extra = serde_json::Map::new();
+    yt_extra.insert(
+        "video_html".into(),
+        json!("<iframe src=\"https://www.youtube.com/embed/abc\"></iframe>"),
+    );
+    let yt_unfurl = Attachment {
+        color: Some("ff0000".into()),
+        from_url: Some("https://www.youtube.com/watch?v=abc".into()),
+        service_name: Some("YouTube".into()),
+        thumb_url: Some("https://i.ytimg.com/vi/abc/hqdefault.jpg".into()),
+        extra: yt_extra.clone(),
+        ..Default::default()
+    };
+    assert!(!attachments::is_page_preview_attachment(&yt_unfurl));
+    assert!(attachments::is_link_unfurl_attachment(&yt_unfurl));
+
+    // Colored video unfurl with video_html alone (no service_name) is also a link unfurl.
+    let video_only = Attachment {
+        color: Some("1ab7ea".into()),
+        from_url: Some("https://vimeo.com/42".into()),
+        extra: yt_extra,
+        ..Default::default()
+    };
+    assert!(attachments::is_link_unfurl_attachment(&video_only));
+
+    // Empty/null video_html without service_name is NOT a link unfurl.
+    let mut empty_video = serde_json::Map::new();
+    empty_video.insert("video_html".into(), json!("   "));
+    let not_video = Attachment {
+        color: Some("1ab7ea".into()),
+        from_url: Some("https://example.com".into()),
+        extra: empty_video,
+        ..Default::default()
+    };
+    assert!(!attachments::is_link_unfurl_attachment(&not_video));
+
+    // Structured colored bot cards (fields, actions, blocks, is_app_unfurl, or missing from_url)
+    // are never classified as dismissible/hideable link unfurls.
+    let mut bot_with_fields = Attachment {
+        color: Some("#2BAC76".into()),
+        from_url: Some("https://jira.example/browse/ENG-7".into()),
+        service_name: Some("Jira".into()),
+        fields: vec![AttachmentField {
+            title: Some("Status".into()),
+            value: Some("Open".into()),
+            short: true,
+        }],
+        ..Default::default()
+    };
+    assert!(!attachments::is_link_unfurl_attachment(&bot_with_fields));
+
+    bot_with_fields.fields.clear();
+    bot_with_fields.actions.push(AttachmentAction {
+        name: "ack".into(),
+        text: "Acknowledge".into(),
+        ..Default::default()
+    });
+    assert!(!attachments::is_link_unfurl_attachment(&bot_with_fields));
+
+    bot_with_fields.actions.clear();
+    bot_with_fields.blocks.push(Block::Unknown {
+        r#type: "divider".into(),
+        raw: json!({ "type": "divider" }),
+    });
+    assert!(!attachments::is_link_unfurl_attachment(&bot_with_fields));
+
+    bot_with_fields.blocks.clear();
+    bot_with_fields
+        .extra
+        .insert("is_app_unfurl".into(), json!(true));
+    assert!(!attachments::is_link_unfurl_attachment(&bot_with_fields));
+
+    // Plain color + text notification without from_url and message unfurls are untouched.
+    let plain_alert = Attachment {
+        color: Some("danger".into()),
+        service_name: Some("Alertmanager".into()),
+        text: Some("High CPU".into()),
+        ..Default::default()
+    };
+    assert!(!attachments::is_link_unfurl_attachment(&plain_alert));
+
+    let msg_unfurl = Attachment {
+        is_msg_unfurl: true,
+        color: Some("ff0000".into()),
+        from_url: Some("https://acme.slack.com/archives/C1/p1".into()),
+        service_name: Some("Slack".into()),
+        ..Default::default()
+    };
+    assert!(!attachments::is_link_unfurl_attachment(&msg_unfurl));
+}
+
+#[gpui::test]
+fn colored_video_unfurls_and_bot_cards_render_thumbs_play_overlay_prefs_and_dismiss(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::{Context, Modifiers, Render, Resource, SharedUri};
+    use slackless_core::types::AttachmentField;
+
+    let cache = cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+        cx.set_http_client(Arc::new(crate::media::OfflineHttp));
+        let cache =
+            crate::media::BoundedImageCache::new(crate::media::DEFAULT_MEDIA_IMAGE_CACHE_BYTES, cx);
+        crate::media::set_default_image_cache(cache.clone(), cx);
+        cx.set_global(crate::preferences::DisplayPrefs {
+            link_previews: true,
+            ..Default::default()
+        });
+        cache
+    });
+
+    let ts = Ts::from("1700021400.000100");
+    let yt_url = "https://www.youtube.com/watch?v=gpui123";
+    let yt_thumb = "https://example.invalid/yt-thumb.jpg";
+    let vimeo_url = "https://vimeo.com/987654";
+    let vimeo_poster = "https://example.invalid/vimeo-poster.jpg";
+    let jira_thumb = "https://example.invalid/jira-thumb.png";
+    let recovered_thumb = "https://example.invalid/recovered-thumb.png";
+    let only_thumb = "https://example.invalid/only-thumb.png";
+
+    let mut video_extra = serde_json::Map::new();
+    video_extra.insert("video_html".into(), json!("<iframe/>"));
+
+    let message = Message {
+        ts: ts.clone(),
+        attachments: vec![
+            // 0: Colored YouTube-style unfurl (thumb_url + video_html, image_url: None)
+            Attachment {
+                color: Some("ff0000".into()),
+                from_url: Some(yt_url.into()),
+                service_name: Some("YouTube".into()),
+                author_name: Some("RustConf".into()),
+                title: Some("GPUI Performance".into()),
+                title_link: Some(yt_url.into()),
+                thumb_url: Some(yt_thumb.into()),
+                extra: video_extra.clone(),
+                ..Default::default()
+            },
+            // 1: Colored Vimeo-style unfurl (image_url + video_html)
+            Attachment {
+                color: Some("1ab7ea".into()),
+                from_url: Some(vimeo_url.into()),
+                service_name: Some("Vimeo".into()),
+                title: Some("Vimeo Walkthrough".into()),
+                image_url: Some(vimeo_poster.into()),
+                extra: video_extra,
+                ..Default::default()
+            },
+            // 2: Colored bot card with fields + thumb_url (must NOT hide when link_previews=false)
+            Attachment {
+                color: Some("#2BAC76".into()),
+                from_url: Some("https://jira.example/browse/ENG-42".into()),
+                service_name: Some("Jira".into()),
+                title: Some("ENG-42: Render attachment thumbs".into()),
+                fields: vec![AttachmentField {
+                    title: Some("Status".into()),
+                    value: Some("In Progress".into()),
+                    short: true,
+                }],
+                thumb_url: Some(jira_thumb.into()),
+                ..Default::default()
+            },
+            // 3: Invalid thumb_url must be safely ignored via valid_http_image_url
+            Attachment {
+                color: Some("warning".into()),
+                title: Some("Invalid thumb card".into()),
+                thumb_url: Some("javascript:alert(1)".into()),
+                fallback: Some("Fallback shown only when rich empty".into()),
+                ..Default::default()
+            },
+            // 4: Invalid image_url falls back cleanly to valid thumb_url
+            Attachment {
+                color: Some("good".into()),
+                title: Some("Recovered thumb card".into()),
+                image_url: Some("/relative/broken.png".into()),
+                thumb_url: Some(recovered_thumb.into()),
+                ..Default::default()
+            },
+            // 5: Thumb-only card (empty_rich must consider valid thumb_url)
+            Attachment {
+                color: Some("good".into()),
+                thumb_url: Some(only_thumb.into()),
+                fallback: Some("Should not be treated as empty_rich".into()),
+                ..Default::default()
+            },
+            // 6: Empty/whitespace thumb_url must be safely ignored via valid_http_image_url
+            Attachment {
+                color: Some("warning".into()),
+                thumb_url: Some("   ".into()),
+                fallback: Some("Empty thumb falls back".into()),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+
+    struct AttachmentCardHost {
+        fixtures: Arc<Fixtures>,
+        kit: Entity<BlockKitState>,
+        cache: Entity<crate::media::BoundedImageCache>,
+        message: Message,
+        links: LinkHandler,
+    }
+    impl Render for AttachmentCardHost {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let kcx = KitCx::new(&self.fixtures, Some(&self.kit), &self.message.ts)
+                .with_links(self.links.clone());
+            div()
+                .size_full()
+                .p_4()
+                .image_cache(self.cache.clone())
+                .children(attachments(&self.message, &kcx, cx))
+        }
+    }
+
+    let links_opened: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let links_cb = links_opened.clone();
+    let links: LinkHandler = Rc::new(move |target, _, _| {
+        if let LinkTarget::Url(u) = target {
+            links_cb.borrow_mut().push(u.to_string());
+        }
+    });
+
+    let mut fx = crate::fixtures::load();
+    fx.sample = false;
+    let fixtures = Arc::new(fx);
+    let host_cache = cache.clone();
+    let kit_slot: Rc<RefCell<Option<Entity<BlockKitState>>>> = Rc::new(RefCell::new(None));
+    let kit_in = kit_slot.clone();
+    let host_slot: Rc<RefCell<Option<Entity<AttachmentCardHost>>>> = Rc::new(RefCell::new(None));
+    let host_in = host_slot.clone();
+
+    let win = cx.open_window(gpui::size(px(800.), px(1400.)), move |window, cx| {
+        let kit = cx.new(|_| BlockKitState::default());
+        *kit_in.borrow_mut() = Some(kit.clone());
+        let host = cx.new(|_| AttachmentCardHost {
+            fixtures,
+            kit,
+            cache: host_cache,
+            message,
+            links,
+        });
+        *host_in.borrow_mut() = Some(host.clone());
+        gpui_kit::base::Root::new(host, window, cx)
+    });
+    let kit = kit_slot.borrow_mut().take().expect("BlockKitState");
+    let host = host_slot.borrow_mut().take().expect("AttachmentCardHost");
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+
+    // 1. Colored YouTube unfurl renders card, thumb, play overlay, and dismiss button.
+    for selector in [
+        "bk-att-card-0",
+        "bk-1700021400.000100-att-0-thumb",
+        "bk-1700021400.000100-att-0-play",
+        "bk-1700021400.000100-unfurl-0-dismiss",
+        "bk-att-card-1",
+        "bk-1700021400.000100-att-1-image",
+        "bk-1700021400.000100-att-1-play",
+        "bk-1700021400.000100-unfurl-1-dismiss",
+        "bk-att-card-2",
+        "bk-1700021400.000100-att-2-thumb",
+        "bk-att-card-3",
+        "bk-1700021400.000100-att-4-thumb",
+        "bk-1700021400.000100-att-5-thumb",
+        "bk-att-card-6",
+    ] {
+        let bounds = vcx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} must render"));
+        assert!(
+            bounds.size.width > px(0.) && bounds.size.height > px(0.),
+            "{selector} must have non-zero bounds"
+        );
+    }
+
+    // Bot card must not render play overlay or dismiss button; invalid thumb/image URLs must not render.
+    for absent in [
+        "bk-1700021400.000100-att-2-play",
+        "bk-1700021400.000100-unfurl-2-dismiss",
+        "bk-1700021400.000100-att-3-thumb",
+        "bk-1700021400.000100-att-3-play",
+        "bk-1700021400.000100-att-4-image",
+        "bk-1700021400.000100-att-6-thumb",
+    ] {
+        assert!(
+            vcx.debug_bounds(absent).is_none(),
+            "{absent} must not render"
+        );
+    }
+
+    // Valid HTTP thumb/image URLs load into the cache; invalid URLs are never submitted.
+    vcx.read(|cx| {
+        let c = cache.read(cx);
+        for valid in [
+            yt_thumb,
+            vimeo_poster,
+            jira_thumb,
+            recovered_thumb,
+            only_thumb,
+        ] {
+            assert!(
+                c.contains(&Resource::Uri(SharedUri::from(valid))),
+                "valid attachment image URL must load into cache: {valid}"
+            );
+        }
+        assert!(!c.contains(&Resource::Uri(SharedUri::from("javascript:alert(1)"))));
+        assert!(!c.contains(&Resource::Uri(SharedUri::from("/relative/broken.png"))));
+    });
+
+    // 2. Clicking the play-button overlays routes both the YouTube and Vimeo URLs.
+    for sel in [
+        "bk-1700021400.000100-att-0-play",
+        "bk-1700021400.000100-att-1-play",
+    ] {
+        let pt = vcx.debug_bounds(sel).expect(sel).center();
+        vcx.simulate_click(pt, Modifiers::default());
+        vcx.run_until_parked();
+    }
+    assert_eq!(
+        *links_opened.borrow(),
+        vec![yt_url.to_owned(), vimeo_url.to_owned()],
+        "play overlays must route their video URLs"
+    );
+
+    // 3. Disabling DisplayPrefs::link_previews hides colored video unfurls while keeping bot cards visible.
+    vcx.update(|window, cx| {
+        cx.set_global(crate::preferences::DisplayPrefs {
+            link_previews: false,
+            ..Default::default()
+        });
+        host.update(cx, |_, cx| cx.notify());
+        let _ = window.draw(cx);
+    });
+    assert!(
+        vcx.debug_bounds("bk-att-card-0").is_none(),
+        "YouTube unfurl must hide when link_previews is false"
+    );
+    assert!(
+        vcx.debug_bounds("bk-att-card-1").is_none(),
+        "Vimeo unfurl must hide when link_previews is false"
+    );
+    assert!(
+        vcx.debug_bounds("bk-att-card-2").is_some()
+            && vcx
+                .debug_bounds("bk-1700021400.000100-att-2-thumb")
+                .is_some(),
+        "colored bot card with fields + thumb_url must remain visible when link_previews is false"
+    );
+
+    // 4. Re-enabling link_previews restores the YouTube unfurl; clicking dismiss hides only it.
+    vcx.update(|window, cx| {
+        cx.set_global(crate::preferences::DisplayPrefs {
+            link_previews: true,
+            ..Default::default()
+        });
+        host.update(cx, |_, cx| cx.notify());
+        let _ = window.draw(cx);
+    });
+    let dismiss_pt = vcx
+        .debug_bounds("bk-1700021400.000100-unfurl-0-dismiss")
+        .expect("YouTube unfurl dismiss button")
+        .center();
+    vcx.simulate_click(dismiss_pt, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        host.update(cx, |_, cx| cx.notify());
+        let _ = window.draw(cx);
+        assert!(
+            kit.read(cx)
+                .dismissed_unfurls
+                .contains("1700021400.000100-unfurl-0"),
+            "clicking dismiss on colored unfurl must record key in dismissed_unfurls"
+        );
+        cache.update(cx, |c, cx| c.clear(Some(window), cx));
+    });
+    assert!(
+        vcx.debug_bounds("bk-att-card-0").is_none(),
+        "dismissed colored YouTube unfurl must no longer render"
+    );
+    assert!(
+        vcx.debug_bounds("bk-att-card-1").is_some(),
+        "sibling colored Vimeo unfurl must remain visible"
+    );
+    assert!(
+        vcx.debug_bounds("bk-att-card-2").is_some(),
+        "bot card must remain visible after dismissing unfurl"
+    );
+}

@@ -959,6 +959,12 @@ impl MessageList {
         }
     }
 
+    /// Whether the open transcript is attached to the live tail and at the bottom (not scrolled
+    /// up into older history or viewing a detached far-back jump window).
+    pub fn is_at_live_bottom(&self, cx: &App) -> bool {
+        !self.detached.contains_key(&self.channel) && !self.scroller.read(cx).is_scrolled_up()
+    }
+
     /// Whether the newest message is in view (new ones keep it so).
     #[cfg(test)]
     pub fn shows_latest(&self, cx: &App) -> bool {

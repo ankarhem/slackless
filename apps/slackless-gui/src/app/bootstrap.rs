@@ -1,5 +1,7 @@
 //! Root `App` initialization (`App::new` / `App::new_multi`), subscriptions, and startup hydration.
 
+use gpui_kit::gpui::EntityInputHandler as _;
+
 use super::*;
 
 type ThemeKey = (SlackTheme, Palette, bool, bool, bool);
@@ -297,11 +299,6 @@ fn wire_window_and_input_subscriptions(
 ) -> Vec<Subscription> {
     let main_window = window.window_handle();
     let this = cx.weak_entity();
-    let viewer_keys = cx.weak_entity();
-    let menu_keys = cx.weak_entity();
-    let card_keys = cx.weak_entity();
-    let activity_keys = cx.weak_entity();
-    let unreads_keys = cx.weak_entity();
     vec![
         cx.observe_window_bounds(window, |this, window, cx| {
             this.save_window_state(window, cx);
@@ -323,162 +320,150 @@ fn wire_window_and_input_subscriptions(
                 }
             }
         }),
-        // While the search panel is open, Up/Down/Enter/Escape steer its rows. GPUI
-        // resolves the focused field's own key bindings (caret moves, a newline)
-        // before any listener around it, so the keys are taken here, ahead of them.
+        // Single ordered keystroke interceptor for the main window. Consolidating overlays,
+        // search, Activity, and Unreads into one callback guarantees that dismissing a
+        // topmost overlay (e.g. closing the emoji picker or blurring search) stops right here:
+        // GPUI invokes every registered `intercept_keystrokes` closure regardless of
+        // `cx.stop_propagation()`, so separate interceptors would otherwise see the newly
+        // cleared state and dismiss an underlying pane on the same Escape press.
         cx.intercept_keystrokes(move |event, window, cx| {
-            if event.input_preference == InputPreference::CharacterInput {
+            if window.window_handle() != main_window
+                || event.input_preference == InputPreference::CharacterInput
+            {
                 return;
             }
+            let has_dialog = window.has_active_dialog(cx);
+            let is_escape = event.keystroke.key.as_str() == "escape";
+            let is_plain_escape = is_escape && !event.keystroke.modifiers.modified();
             let _ = this.update(cx, |app, cx| {
-                if !app.search_menu_open || !app.search.read(cx).focus_handle(cx).is_focused(window)
-                {
-                    return;
+                // 1. Image viewer lightbox (ahead of focused fields like search).
+                if !has_dialog && let Some(viewer) = app.image_viewer.clone() {
+                    match viewer
+                        .update(cx, |v, cx| v.handle_keystroke(&event.keystroke, window, cx))
+                    {
+                        crate::image_viewer::ViewerKeyOutcome::Close => {
+                            app.close_image_viewer(window, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                        crate::image_viewer::ViewerKeyOutcome::Handled => {
+                            cx.stop_propagation();
+                            return;
+                        }
+                        crate::image_viewer::ViewerKeyOutcome::Ignored => {}
+                    }
                 }
-                if app
-                    .search_menu
-                    .update(cx, |menu, cx| menu.handle_key(&event.keystroke, cx))
-                {
+                // 2. Profile menu: Escape closes the whole menu, submenu included.
+                if is_escape && !has_dialog && app.user_menu_open {
+                    app.user_menu_open = false;
+                    app.user_menu.update(cx, |menu, cx| menu.closed(cx));
+                    cx.notify();
                     cx.stop_propagation();
-                }
-            });
-        }),
-        // While the image viewer is open, Escape closes it and the arrows step
-        // through the conversation's images (ahead of any focused field, like the
-        // search panel's keys above).
-        cx.intercept_keystrokes(move |event, window, cx| {
-            if window.window_handle() != main_window
-                || event.input_preference == InputPreference::CharacterInput
-                || window.has_active_dialog(cx)
-            {
-                return;
-            }
-            let _ = viewer_keys.update(cx, |app, cx| {
-                let Some(viewer) = app.image_viewer.clone() else {
-                    return;
-                };
-                match viewer.update(cx, |v, cx| v.handle_keystroke(&event.keystroke, window, cx)) {
-                    crate::image_viewer::ViewerKeyOutcome::Close => {
-                        app.close_image_viewer(window, cx);
-                        cx.stop_propagation();
-                    }
-                    crate::image_viewer::ViewerKeyOutcome::Handled => {
-                        cx.stop_propagation();
-                    }
-                    crate::image_viewer::ViewerKeyOutcome::Ignored => {}
-                }
-            });
-        }),
-        // While the profile menu is open, Escape closes it, submenu included —
-        // Slack closes the whole menu, not just the open submenu.
-        cx.intercept_keystrokes(move |event, window, cx| {
-            if window.window_handle() != main_window
-                || event.input_preference == InputPreference::CharacterInput
-                || event.keystroke.key.as_str() != "escape"
-                || window.has_active_dialog(cx)
-            {
-                return;
-            }
-            let _ = menu_keys.update(cx, |app, cx| {
-                if !app.user_menu_open {
                     return;
                 }
-                app.user_menu_open = false;
-                app.user_menu.update(cx, |menu, cx| menu.closed(cx));
-                cx.notify();
-                cx.stop_propagation();
-            });
-        }),
-        // While the member hover card is open, Escape closes it, like Slack's hovercard.
-        cx.intercept_keystrokes(move |event, window, cx| {
-            if window.window_handle() != main_window
-                || event.input_preference == InputPreference::CharacterInput
-                || event.keystroke.key.as_str() != "escape"
-                || window.has_active_dialog(cx)
-            {
-                return;
-            }
-            let _ = card_keys.update(cx, |app, cx| {
-                if app.profile_hover.card.is_some() || app.link_hover.card.is_some() {
+                // 3. Emoji / GIF picker: Escape unmarks any active IME composition in its
+                //    search field or closes the picker without leaking into mark-read.
+                if is_plain_escape && !has_dialog && app.picker.is_some() {
+                    if app.emoji_picker.read(cx).is_composing(cx) {
+                        app.emoji_picker
+                            .update(cx, |picker, cx| picker.unmark_search(window, cx));
+                    } else {
+                        app.close_picker(window, cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                // 4. Title-bar search field: IME-safe Escape/Enter, dropdown row navigation,
+                //    and blur-to-shell on Escape so focus is never trapped in the pill.
+                if app.search.read(cx).focus_handle(cx).is_focused(window) {
+                    if is_plain_escape && !has_dialog {
+                        if app.search.read(cx).is_composing() {
+                            app.search.update(cx, |s, cx| s.unmark_text(window, cx));
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if app.search_menu_open {
+                            app.close_search_menu(window, cx);
+                        } else {
+                            app.focus.focus(window, cx);
+                        }
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if event.keystroke.key.as_str() == "enter"
+                        && !event.keystroke.modifiers.modified()
+                        && app.search.read(cx).is_composing()
+                    {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if app.search_menu_open
+                        && app
+                            .search_menu
+                            .update(cx, |menu, cx| menu.handle_key(&event.keystroke, cx))
+                    {
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
+                // 5. Member / link hover cards: Escape closes them.
+                if is_escape
+                    && !has_dialog
+                    && (app.profile_hover.card.is_some() || app.link_hover.card.is_some())
+                {
                     app.close_hover_card(cx);
                     app.close_link_hover_card(cx);
                     cx.stop_propagation();
-                }
-            });
-        }),
-        // While Activity has an open search field, popover ("Filter by", "+", "Select options", or
-        // Settings), or active bulk-select mode, Escape closes/exits it without swallowing Escape
-        // for unrelated search inputs or dialogs outside Activity. When none of those are open and
-        // the Activity split conversation or thread pane is showing, Escape closes the split pane.
-        cx.intercept_keystrokes(move |event, window, cx| {
-            if window.window_handle() != main_window
-                || event.input_preference == InputPreference::CharacterInput
-                || event.keystroke.key.as_str() != "escape"
-            {
-                return;
-            }
-            let _ = activity_keys.update(cx, |app, cx| {
-                if app.page != MainPage::Activity {
                     return;
                 }
-                let activity_focus = app.activity.read(cx).focus_handle(cx);
-                let focus_in_activity = activity_focus.contains_focused(window, cx)
-                    || window
-                        .focused(cx)
-                        .is_none_or(|focused| focused == app.focus);
-                if !focus_in_activity {
-                    return;
+                // 6. Activity page: Escape dismisses open search/popover/bulk-select, or closes
+                //    the Activity split pane when no overlay or unrelated input is active.
+                if is_escape && app.page == MainPage::Activity {
+                    let activity_focus = app.activity.read(cx).focus_handle(cx);
+                    let focus_in_activity = activity_focus.contains_focused(window, cx)
+                        || window
+                            .focused(cx)
+                            .is_none_or(|focused| focused == app.focus);
+                    if focus_in_activity {
+                        if app
+                            .activity
+                            .update(cx, |feed, cx| feed.handle_escape(window, cx))
+                        {
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if app.activity_split.is_open()
+                            && !has_dialog
+                            && !app.search_menu_open
+                            && app.picker.is_none()
+                            && app.remind_menu.is_none()
+                            && app.image_viewer.is_none()
+                            && !app.user_menu_open
+                        {
+                            app.close_activity_split_in(window, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                    }
                 }
-                if app
-                    .activity
-                    .update(cx, |feed, cx| feed.handle_escape(window, cx))
-                {
-                    cx.stop_propagation();
-                    return;
-                }
-                if app.activity_split.is_open()
-                    && !window.has_active_dialog(cx)
+                // 7. All Unreads view: arrow navigation, fold, and Esc mark-group-read when
+                //    no field, dialog, overlay, or right pane holds focus.
+                if !event.keystroke.modifiers.modified()
+                    && app.page == MainPage::Unreads
+                    && !has_dialog
                     && !app.search_menu_open
                     && app.picker.is_none()
                     && app.remind_menu.is_none()
                     && app.image_viewer.is_none()
                     && !app.user_menu_open
-                {
-                    app.close_activity_split_in(window, cx);
-                    cx.stop_propagation();
-                }
-            });
-        }),
-        // While the All Unreads view is open and no field, dialog or menu holds the
-        // focus, its keys steer the cards (Slack's "Navigate unread messages"):
-        // Up/Down walk, Left/Right fold, Esc marks the focused group read - ahead of
-        // the transcript's own arrow and Esc actions.
-        cx.intercept_keystrokes(move |event, window, cx| {
-            if window.window_handle() != main_window
-                || event.input_preference == InputPreference::CharacterInput
-                || event.keystroke.modifiers.modified()
-            {
-                return;
-            }
-            let _ = unreads_keys.update(cx, |app, cx| {
-                if app.page != MainPage::Unreads
-                    || window.has_active_dialog(cx)
-                    || app.search_menu_open
-                    || app.picker.is_some()
-                    || app.remind_menu.is_some()
-                    || app.image_viewer.is_some()
-                    || app.user_menu_open
-                    || app.right_pane != RightPane::None
-                    || !window
+                    && app.right_pane == RightPane::None
+                    && window
                         .focused(cx)
                         .is_none_or(|focused| focused == app.focus)
+                    && app
+                        .unreads
+                        .update(cx, |view, cx| view.handle_key(&event.keystroke.key, cx))
                 {
-                    return;
-                }
-                let handled = app
-                    .unreads
-                    .update(cx, |view, cx| view.handle_key(&event.keystroke.key, cx));
-                if handled {
                     cx.stop_propagation();
                 }
             });
@@ -500,6 +485,9 @@ fn wire_feature_view_subscriptions(
             window,
             |this: &mut App, search, event: &InputEvent, window, cx| match event {
                 InputEvent::PressEnter { .. } => {
+                    if search.read(cx).is_composing() {
+                        return;
+                    }
                     let query = search.read(cx).value().trim().to_owned();
                     this.run_message_search(query, cx);
                 }
@@ -3415,6 +3403,345 @@ mod close_behavior_tests {
                 matches!(a.right_pane, RightPane::Profile { .. }),
                 "SearchLinkEvent(Profile) must open the profile right pane, got {:?}",
                 a.right_pane
+            );
+        });
+    }
+
+    #[gpui_kit::gpui::test]
+    fn escape_closes_emoji_picker_and_focused_search_without_marking_read(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+
+        use gpui_kit::base::Root;
+        use slackless_core::api::{ThreadSubscription, ThreadsView as SlackThreads};
+
+        use super::*;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+
+        let mut fx = fixtures::load();
+        let initial_ch = fx.channels[0].id.clone();
+        fx.counts.insert(
+            initial_ch.clone(),
+            slackless_core::api::ConversationCounts {
+                id: initial_ch.clone(),
+                has_unreads: true,
+                mention_count: 1,
+                ..Default::default()
+            },
+        );
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new(Arc::new(fx), CoreBridge::offline(), window, cx);
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted App");
+        vcx.run_until_parked();
+
+        // 1. MainPage::Channel: mark the open channel unread, open the emoji picker (focusing
+        //    its internal search InputState), and press Escape. Picker must close and channel
+        //    must remain unread.
+        let ch = vcx.update(|window, cx| {
+            let ch = initial_ch.clone();
+            app.update(cx, |a, cx| {
+                a.select(ch.clone(), cx);
+                a.sidebar.update(cx, |s, cx| s.mark_unread(&ch, cx));
+                a.open_picker(
+                    PickerTarget::Composer,
+                    point(px(100.), px(100.)),
+                    window,
+                    cx,
+                );
+            });
+            let _ = window.draw(cx);
+            ch
+        });
+        vcx.run_until_parked();
+        vcx.read(|cx| {
+            assert!(app.read(cx).picker.is_some());
+            assert!(app.read(cx).sidebar.read(cx).unread_ids().contains(&ch));
+        });
+
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.read(|cx| {
+            let a = app.read(cx);
+            assert!(
+                a.picker.is_none(),
+                "Escape on MainPage::Channel must close the emoji picker"
+            );
+            assert!(
+                a.sidebar.read(cx).unread_ids().contains(&ch),
+                "Escape closing emoji picker must NOT mark the open channel read"
+            );
+        });
+
+        // 2. MainPage::Threads: seed an unread thread, open the emoji picker, and press Escape.
+        //    Picker must close and ThreadsView must keep its unread thread.
+        vcx.update(|window, cx| {
+            let ch_for_thread = ch.clone();
+            app.update(cx, |a, cx| {
+                a.open_threads(cx);
+                a.threads.update(cx, |view, cx| {
+                    view.set_remote(
+                        SlackThreads {
+                            threads: vec![ThreadSubscription {
+                                root: Message {
+                                    channel: Some(ch_for_thread),
+                                    ts: Ts::from("1760000001.000100"),
+                                    text: "unread thread".into(),
+                                    reply_count: Some(1),
+                                    ..Default::default()
+                                },
+                                latest_replies: vec![],
+                                unread_replies: vec![Message {
+                                    ts: Ts::from("1760000001.000200"),
+                                    text: "unread reply".into(),
+                                    ..Default::default()
+                                }],
+                            }],
+                            has_more: false,
+                            total_unread_replies: 1,
+                        },
+                        cx,
+                    );
+                });
+                a.open_picker(
+                    PickerTarget::ThreadsComposer,
+                    point(px(100.), px(100.)),
+                    window,
+                    cx,
+                );
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        vcx.read(|cx| {
+            let a = app.read(cx);
+            assert_eq!(a.page, MainPage::Threads);
+            assert!(a.picker.is_some());
+            assert!(a.threads.read(cx).has_unreads());
+        });
+
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.read(|cx| {
+            let a = app.read(cx);
+            assert!(
+                a.picker.is_none(),
+                "Escape on MainPage::Threads must close the emoji picker"
+            );
+            assert!(
+                a.threads.read(cx).has_unreads(),
+                "Escape closing emoji picker on MainPage::Threads must NOT mark threads read"
+            );
+        });
+
+        // 3. Focused search input with search_menu_open == false: Escape returns focus to
+        //    `app.focus` without marking the open channel read.
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.open_home(cx);
+                a.sidebar.update(cx, |s, cx| s.mark_unread(&ch, cx));
+                a.search_menu_open = false;
+                a.search.read(cx).focus_handle(cx).focus(window, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            assert!(
+                app.read(cx)
+                    .search
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+        });
+
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let a = app.read(cx);
+            assert!(
+                !a.search.read(cx).focus_handle(cx).is_focused(window),
+                "Escape must blur search field even when search_menu_open is false"
+            );
+            assert!(
+                a.focus.is_focused(window),
+                "Escape from search field must return focus to app.focus"
+            );
+            assert!(
+                a.sidebar.read(cx).unread_ids().contains(&ch),
+                "Escape blurring search field must NOT mark the open channel read"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn ime_escape_and_enter_guard_search_and_emoji_picker(cx: &mut gpui::TestAppContext) {
+        use std::cell::RefCell;
+
+        use gpui_kit::base::Root;
+
+        use super::*;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+
+        let mut fx = fixtures::load();
+        let initial_ch = fx.channels[0].id.clone();
+        fx.counts.insert(
+            initial_ch.clone(),
+            slackless_core::api::ConversationCounts {
+                id: initial_ch.clone(),
+                has_unreads: true,
+                mention_count: 1,
+                ..Default::default()
+            },
+        );
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new(Arc::new(fx), CoreBridge::offline(), window, cx);
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted App");
+        vcx.run_until_parked();
+
+        // 1. Title-bar search IME composition: Enter does NOT execute run_message_search, and
+        //    Escape unmarks marked text and stops propagation without blurring or marking read.
+        let ch = vcx.update(|window, cx| {
+            let ch = initial_ch.clone();
+            app.update(cx, |a, cx| {
+                a.select(ch.clone(), cx);
+                a.sidebar.update(cx, |s, cx| s.mark_unread(&ch, cx));
+                a.open_search_menu(cx);
+                a.search.read(cx).focus_handle(cx).focus(window, cx);
+                a.search.update(cx, |state, cx| {
+                    state.replace_and_mark_text_in_range(None, "deploy", Some(6..6), window, cx);
+                });
+            });
+            let _ = window.draw(cx);
+            ch
+        });
+        vcx.run_until_parked();
+        vcx.read(|cx| {
+            let a = app.read(cx);
+            assert_eq!(a.page, MainPage::Channel);
+            assert!(a.search.read(cx).is_composing());
+            assert!(a.sidebar.read(cx).unread_ids().contains(&ch));
+        });
+
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        vcx.read(|cx| {
+            let a = app.read(cx);
+            assert_eq!(
+                a.page,
+                MainPage::Channel,
+                "PressEnter during search IME composition must NOT run_message_search"
+            );
+            assert!(a.search.read(cx).is_composing());
+        });
+
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let a = app.read(cx);
+            assert!(
+                !a.search.read(cx).is_composing(),
+                "Escape during search IME must unmark marked text"
+            );
+            assert!(
+                a.search.read(cx).focus_handle(cx).is_focused(window),
+                "Escape unmarking search IME must keep focus in the search input"
+            );
+            assert!(
+                a.sidebar.read(cx).unread_ids().contains(&ch),
+                "Escape during search IME must stop propagation and NOT mark open channel read"
+            );
+        });
+
+        // Once unmarked, Enter on the title-bar search runs message search normally.
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        vcx.read(|cx| {
+            assert_eq!(
+                app.read(cx).page,
+                MainPage::Search,
+                "PressEnter after search IME ends must run_message_search"
+            );
+        });
+
+        // 2. EmojiPicker IME composition: Escape unmarks search text and stops propagation
+        //    without closing the picker or marking the open channel read.
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.open_home(cx);
+                a.sidebar.update(cx, |s, cx| s.mark_unread(&ch, cx));
+                a.open_picker(
+                    PickerTarget::Composer,
+                    point(px(100.), px(100.)),
+                    window,
+                    cx,
+                );
+                let picker_search = a.emoji_picker.read(cx).search_input();
+                picker_search.update(cx, |state, cx| {
+                    state.replace_and_mark_text_in_range(None, "smile", Some(5..5), window, cx);
+                });
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        vcx.read(|cx| {
+            let a = app.read(cx);
+            assert!(a.picker.is_some());
+            assert!(a.emoji_picker.read(cx).is_composing(cx));
+            assert!(a.sidebar.read(cx).unread_ids().contains(&ch));
+        });
+
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.read(|cx| {
+            let a = app.read(cx);
+            assert!(
+                a.picker.is_some(),
+                "Escape during EmojiPicker IME must NOT close the picker"
+            );
+            assert!(
+                !a.emoji_picker.read(cx).is_composing(cx),
+                "Escape during EmojiPicker IME must unmark its search input"
+            );
+            assert!(
+                a.sidebar.read(cx).unread_ids().contains(&ch),
+                "Escape during EmojiPicker IME must stop propagation and NOT mark channel read"
+            );
+        });
+
+        // Pressing Escape a second time (now not composing) closes the picker without marking read.
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.read(|cx| {
+            let a = app.read(cx);
+            assert!(
+                a.picker.is_none(),
+                "Escape after EmojiPicker IME ends must close the picker"
+            );
+            assert!(
+                a.sidebar.read(cx).unread_ids().contains(&ch),
+                "Escape closing EmojiPicker must NOT mark open channel read"
             );
         });
     }

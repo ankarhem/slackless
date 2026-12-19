@@ -13,10 +13,10 @@ pub fn attachments(message: &Message, kcx: &KitCx, cx: &App) -> Option<Div> {
         .iter()
         .enumerate()
         .filter(|(n, attachment)| {
-            if !show_previews && is_page_preview_attachment(attachment) {
-                return false;
-            }
-            if is_page_preview_attachment(attachment) {
+            if is_link_unfurl_attachment(attachment) {
+                if !show_previews {
+                    return false;
+                }
                 let key = format!("{}-unfurl-{n}", kcx.ts.as_str());
                 if kcx
                     .kit
@@ -36,17 +36,58 @@ pub fn attachments(message: &Message, kcx: &KitCx, cx: &App) -> Option<Div> {
     Some(v_flex().gap_2().children(cards))
 }
 
+fn is_app_unfurl(attachment: &Attachment) -> bool {
+    attachment
+        .extra
+        .get("is_app_unfurl")
+        .and_then(|value| value.as_bool())
+        == Some(true)
+}
+
+fn is_video_attachment(attachment: &Attachment) -> bool {
+    let has_html = attachment
+        .extra
+        .get("video_html")
+        .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()));
+    let has_width = attachment
+        .extra
+        .get("video_html_width")
+        .is_some_and(|v| v.as_i64().is_some_and(|w| w > 0));
+    has_html || has_width
+}
+
+fn attachment_open_url(attachment: &Attachment) -> Option<String> {
+    attachment
+        .title_link
+        .clone()
+        .or_else(|| attachment.from_url.clone())
+        .or_else(|| attachment.original_url.clone())
+}
+
 pub(super) fn is_page_preview_attachment(attachment: &Attachment) -> bool {
     !attachment.is_msg_unfurl
         && attachment.from_url.is_some()
         && attachment.service_name.is_some()
         && attachment.color.is_none()
         && attachment.actions.is_empty()
-        && attachment
-            .extra
-            .get("is_app_unfurl")
-            .and_then(|value| value.as_bool())
-            != Some(true)
+        && !is_app_unfurl(attachment)
+}
+
+/// True for any link or video unfurl preview — both uncolored page previews
+/// ([`is_page_preview_attachment`]) and colored link/video unfurls (YouTube, Vimeo, Loom,
+/// Spotify) that carry no structured bot fields, blocks, or interactive actions.
+pub(super) fn is_link_unfurl_attachment(attachment: &Attachment) -> bool {
+    if is_page_preview_attachment(attachment) {
+        return true;
+    }
+    !attachment.is_msg_unfurl
+        && !is_app_unfurl(attachment)
+        && attachment.from_url.is_some()
+        && (attachment.service_name.is_some() || is_video_attachment(attachment))
+        && attachment.pretext.is_none()
+        && attachment.actions.is_empty()
+        && attachment.fields.is_empty()
+        && attachment.blocks.is_empty()
 }
 
 /// The color bar's color: `good` / `warning` / `danger`, a hex value, or the border color.
@@ -245,6 +286,112 @@ fn message_unfurl(attachment: &Attachment, n: usize, kcx: &KitCx, cx: &App) -> D
         .children(body)
 }
 
+struct MediaPreview<'a> {
+    url: &'a str,
+    alt: &'a str,
+    size: (f32, f32),
+    selector_suffix: &'a str,
+}
+
+/// Renders an attachment preview image or thumbnail with a centered clickable play-button overlay
+/// when the attachment carries `video_html` / `video_html_width`.
+fn attachment_media_preview(
+    attachment: &Attachment,
+    media: MediaPreview<'_>,
+    n: usize,
+    kcx: &KitCx,
+    cx: &App,
+) -> Div {
+    let (width, height) = media.size;
+    let suffix = media.selector_suffix;
+    let mut inner = div()
+        .self_start()
+        .relative()
+        .debug_selector(|| format!("bk-{}-att-{n}-{suffix}", kcx.ts.as_str()))
+        .child(picture(Some(media.url), media.alt, width, height, kcx, cx));
+    if is_video_attachment(attachment) {
+        let target = attachment_open_url(attachment);
+        let links = kcx.links.clone();
+        let (circle, icon) = if width >= 160. {
+            (44., 18.)
+        } else {
+            (32., 14.)
+        };
+        inner = inner.child(
+            div()
+                .id(SharedString::from(format!(
+                    "bk-{}-att-{n}-play",
+                    kcx.ts.as_str()
+                )))
+                .debug_selector(|| format!("bk-{}-att-{n}-play", kcx.ts.as_str()))
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .size(px(circle))
+                        .rounded_full()
+                        .bg(crate::theme::media_overlay_scrim())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            Icon::new(IconName::Play)
+                                .size(px(icon))
+                                .text_color(crate::theme::media_overlay_foreground()),
+                        ),
+                )
+                .when_some(target, |el, url| {
+                    el.cursor_pointer().on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        messages::route_link(
+                            links.as_ref(),
+                            LinkTarget::Url(url.clone().into()),
+                            window,
+                            cx,
+                        );
+                    })
+                }),
+        );
+    }
+    inner
+}
+
+/// Top-right dismiss `×` button for link/video unfurl cards; stores the dismissal key in
+/// [`BlockKitState::dismissed_unfurls`].
+fn unfurl_dismiss_button(n: usize, kcx: &KitCx, cx: &App) -> Option<impl IntoElement> {
+    let kit = kcx.kit.cloned()?;
+    let theme = cx.theme();
+    let (muted, hover, fg) = (theme.muted_foreground, theme.accent, theme.foreground);
+    let key = format!("{}-unfurl-{n}", kcx.ts.as_str());
+    Some(
+        div()
+            .id(SharedString::from(format!("bk-{key}-dismiss")))
+            .debug_selector(|| format!("bk-{key}-dismiss"))
+            .absolute()
+            .top_1p5()
+            .right_1p5()
+            .size(px(20.))
+            .rounded_sm()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .text_color(muted)
+            .hover(move |b| b.bg(hover).text_color(fg))
+            .child(Icon::new(IconName::X).size(px(12.)))
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                kit.update(cx, |state, cx| {
+                    state.dismissed_unfurls.insert(key.clone());
+                    cx.notify();
+                });
+            }),
+    )
+}
+
 /// Slack's card for a plain link preview (a page's title, description, site and image): a
 /// bordered box with the text on the left and the image as a thumbnail on the right.
 fn link_unfurl(attachment: &Attachment, n: usize, kcx: &KitCx, cx: &App) -> Div {
@@ -300,12 +447,7 @@ fn link_unfurl(attachment: &Attachment, n: usize, kcx: &KitCx, cx: &App) -> Div 
             )
             .child(plain_label(name, cx))
     });
-    let is_video_unfurl = attachment.extra.contains_key("video_html")
-        || attachment.extra.contains_key("video_html_width");
-    let open_url = attachment
-        .title_link
-        .clone()
-        .or_else(|| attachment.from_url.clone());
+    let open_url = attachment_open_url(attachment);
     let call_provider = open_url
         .as_deref()
         .and_then(slackless_core::domain::calling::call_provider_for_url);
@@ -334,54 +476,26 @@ fn link_unfurl(attachment: &Attachment, n: usize, kcx: &KitCx, cx: &App) -> Div 
     let thumb = attachment
         .image_url
         .as_deref()
-        .or(attachment.thumb_url.as_deref())
+        .and_then(valid_http_image_url)
+        .or_else(|| {
+            attachment
+                .thumb_url
+                .as_deref()
+                .and_then(valid_http_image_url)
+        })
         .map(|url| {
-            let mut inner = div()
-                .relative()
-                .child(picture(Some(url), "", 88., 88., kcx, cx));
-            if is_video_unfurl {
-                let target = open_url.clone();
-                let links = kcx.links.clone();
-                inner = inner.child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "bk-{}-att-{n}-play",
-                            kcx.ts.as_str()
-                        )))
-                        .debug_selector(|| format!("bk-{}-att-{n}-play", kcx.ts.as_str()))
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .child(
-                            div()
-                                .size(px(32.))
-                                .rounded_full()
-                                .bg(crate::theme::media_overlay_scrim())
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    Icon::new(IconName::Play)
-                                        .size(px(14.))
-                                        .text_color(crate::theme::media_overlay_foreground()),
-                                ),
-                        )
-                        .when_some(target, |el, url| {
-                            el.on_click(move |_, window, cx| {
-                                cx.stop_propagation();
-                                messages::route_link(
-                                    links.as_ref(),
-                                    LinkTarget::Url(url.clone().into()),
-                                    window,
-                                    cx,
-                                );
-                            })
-                        }),
-                );
-            }
+            let inner = attachment_media_preview(
+                attachment,
+                MediaPreview {
+                    url,
+                    alt: "",
+                    size: (88., 88.),
+                    selector_suffix: "thumb",
+                },
+                n,
+                kcx,
+                cx,
+            );
             div()
                 .flex_none()
                 .p_2()
@@ -389,33 +503,7 @@ fn link_unfurl(attachment: &Attachment, n: usize, kcx: &KitCx, cx: &App) -> Div 
                 .border_color(border)
                 .child(inner)
         });
-    let dismiss = kcx.kit.cloned().map(|kit| {
-        let key = format!("{}-unfurl-{n}", kcx.ts.as_str());
-        let hover = theme.accent;
-        let fg = theme.foreground;
-        div()
-            .id(SharedString::from(format!("bk-{key}-dismiss")))
-            .debug_selector(|| format!("bk-{key}-dismiss"))
-            .absolute()
-            .top_1p5()
-            .right_1p5()
-            .size(px(20.))
-            .rounded_sm()
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .text_color(muted)
-            .hover(move |b| b.bg(hover).text_color(fg))
-            .child(Icon::new(IconName::X).size(px(12.)))
-            .on_click(move |_, _, cx| {
-                cx.stop_propagation();
-                kit.update(cx, |state, cx| {
-                    state.dismissed_unfurls.insert(key.clone());
-                    cx.notify();
-                });
-            })
-    });
+    let dismiss = unfurl_dismiss_button(n, kcx, cx);
     h_flex()
         .debug_selector(move || format!("bk-link-unfurl-{n}"))
         .relative()
@@ -457,7 +545,9 @@ fn attachment_card(attachment: &Attachment, n: usize, kcx: &KitCx, cx: &App) -> 
         .as_deref()
         .map(|pretext| messages::mrkdwn(pretext, kcx, false, cx));
     let mut body = v_flex().flex_1().min_w_0().gap_1();
+    let mut has_body = false;
     if let Some(author) = &attachment.author_name {
+        has_body = true;
         let author_text = plain_label(author, cx);
         let label = match &attachment.author_link {
             Some(url) => routed_link(
@@ -498,6 +588,7 @@ fn attachment_card(attachment: &Attachment, n: usize, kcx: &KitCx, cx: &App) -> 
         );
     }
     if let Some(title) = &attachment.title {
+        has_body = true;
         let title_text = plain_label(title, cx);
         body = body.child(match &attachment.title_link {
             Some(url) => routed_link(
@@ -521,6 +612,7 @@ fn attachment_card(attachment: &Attachment, n: usize, kcx: &KitCx, cx: &App) -> 
         .as_ref()
         .filter(|_| attachment.blocks.is_empty())
     {
+        has_body = true;
         // Slack collapses text of 700+ characters or 5+ line breaks behind "Show more";
         // static cards (no kit state to expand into) show it whole.
         let key = format!("{}-att-{n}", kcx.ts.as_str());
@@ -556,6 +648,9 @@ fn attachment_card(attachment: &Attachment, n: usize, kcx: &KitCx, cx: &App) -> 
         }
     }
     // Short fields pair up in two columns; long fields take a full row.
+    if !attachment.fields.is_empty() {
+        has_body = true;
+    }
     let mut fields = attachment.fields.iter().peekable();
     while let Some(field) = fields.next() {
         let cell = |field: &slackless_core::types::message::AttachmentField| {
@@ -582,6 +677,7 @@ fn attachment_card(attachment: &Attachment, n: usize, kcx: &KitCx, cx: &App) -> 
         body = body.child(row);
     }
     if !attachment.blocks.is_empty() {
+        has_body = true;
         let block_ts = Ts::new(format!("{}-att{n}", kcx.ts.as_str()));
         let mut nested = kcx.nested(fixtures, kcx.kit, &block_ts);
         nested.attachment = attachment.id;
@@ -590,9 +686,19 @@ fn attachment_card(attachment: &Attachment, n: usize, kcx: &KitCx, cx: &App) -> 
         }
     }
     if let Some(actions_row) = render_attachment_actions(attachment, n, kcx, cx) {
+        has_body = true;
         body = body.child(actions_row);
     }
-    if let Some(url) = attachment.image_url.as_deref() {
+    let valid_image_url = attachment
+        .image_url
+        .as_deref()
+        .and_then(valid_http_image_url);
+    let valid_thumb_url = attachment
+        .thumb_url
+        .as_deref()
+        .and_then(valid_http_image_url);
+    if let Some(url) = valid_image_url {
+        has_body = true;
         let img_w = attachment
             .extra
             .get("image_width")
@@ -606,8 +712,40 @@ fn attachment_card(attachment: &Attachment, n: usize, kcx: &KitCx, cx: &App) -> 
         } else {
             (360., 200.)
         };
-        body = body.child(picture(Some(url), "attachment image", w, h, kcx, cx));
+        body = body.child(attachment_media_preview(
+            attachment,
+            MediaPreview {
+                url,
+                alt: "attachment image",
+                size: (w, h),
+                selector_suffix: "image",
+            },
+            n,
+            kcx,
+            cx,
+        ));
     }
+    let thumb = if valid_image_url.is_none() {
+        valid_thumb_url.map(|url| {
+            div()
+                .flex_none()
+                .self_start()
+                .child(attachment_media_preview(
+                    attachment,
+                    MediaPreview {
+                        url,
+                        alt: "",
+                        size: (88., 88.),
+                        selector_suffix: "thumb",
+                    },
+                    n,
+                    kcx,
+                    cx,
+                ))
+        })
+    } else {
+        None
+    };
     // Legacy attachment fallback text (`F-COLLAB-655`) when rich fields are all absent.
     let empty_rich = attachment.title.is_none()
         && attachment.text.is_none()
@@ -615,7 +753,8 @@ fn attachment_card(attachment: &Attachment, n: usize, kcx: &KitCx, cx: &App) -> 
         && attachment.fields.is_empty()
         && attachment.blocks.is_empty()
         && attachment.actions.is_empty()
-        && attachment.image_url.is_none();
+        && valid_image_url.is_none()
+        && valid_thumb_url.is_none();
     if empty_rich
         && let Some(fallback) = attachment
             .fallback
@@ -623,11 +762,13 @@ fn attachment_card(attachment: &Attachment, n: usize, kcx: &KitCx, cx: &App) -> 
             .map(str::trim)
             .filter(|s| !s.is_empty())
     {
+        has_body = true;
         body = body.child(messages::mrkdwn(fallback, kcx, false, cx));
     }
     // Slack's footer line: the footer icon, then "<footer> | Yesterday at 9:25 AM" (or 24h),
     // its links shown as their labels.
     if let Some(footer) = attachment_footer_text(attachment, cx) {
+        has_body = true;
         body = body.child(
             h_flex()
                 .gap_1()
@@ -661,30 +802,55 @@ fn attachment_card(attachment: &Attachment, n: usize, kcx: &KitCx, cx: &App) -> 
         || attachment.text.is_some()
         || !attachment.fields.is_empty()
         || !attachment.actions.is_empty()
-        || attachment.image_url.is_some()
+        || valid_image_url.is_some()
+        || valid_thumb_url.is_some()
         || attachment.footer.is_some();
 
+    let is_link_unfurl = is_link_unfurl_attachment(attachment);
+    let dismiss = is_link_unfurl
+        .then(|| unfurl_dismiss_button(n, kcx, cx))
+        .flatten();
+    let has_dismiss = dismiss.is_some();
+    let constrain_width = is_link_unfurl || thumb.is_some();
+
+    let content = if has_bar {
+        h_flex()
+            .items_stretch()
+            .gap_3()
+            .min_w_0()
+            .when(has_dismiss, |el| el.relative().pr_7())
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(4.))
+                    .rounded_full()
+                    .bg(bar_color(attachment.color.as_deref(), cx)),
+            )
+            .when(has_body, |el| el.child(body))
+            .children(thumb)
+            .children(dismiss)
+            .into_any_element()
+    } else if thumb.is_some() || has_dismiss {
+        h_flex()
+            .items_start()
+            .gap_3()
+            .min_w_0()
+            .when(has_dismiss, |el| el.relative().pr_7())
+            .when(has_body, |el| el.child(body))
+            .children(thumb)
+            .children(dismiss)
+            .into_any_element()
+    } else {
+        body.into_any_element()
+    };
+
     v_flex()
+        .debug_selector(move || format!("bk-att-card-{n}"))
         .gap_1()
         .min_w_0()
+        .when(constrain_width, |el| el.max_w(px(640.)))
         .children(pretext)
-        .child(if has_bar {
-            h_flex()
-                .items_stretch()
-                .gap_3()
-                .min_w_0()
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(4.))
-                        .rounded_full()
-                        .bg(bar_color(attachment.color.as_deref(), cx)),
-                )
-                .child(body)
-                .into_any_element()
-        } else {
-            body.into_any_element()
-        })
+        .child(content)
 }
 
 /// Formatted attachment footer line (`<footer> | <day and time>`), honoring `clock_24h` and
@@ -1534,5 +1700,40 @@ mod icon_url_tests {
             assert!(c.contains(&Resource::Uri(SharedUri::from(valid_footer))));
             cache.update(cx, |c, cx| c.clear(Some(window), cx));
         });
+    }
+
+    #[test]
+    fn pretext_webhook_and_non_positive_video_width_are_not_misclassified() {
+        let mut webhook = Attachment {
+            color: Some("danger".into()),
+            from_url: Some("https://alerts.example/incidents/42".into()),
+            service_name: Some("PagerBot".into()),
+            pretext: Some("Production error rate exceeded threshold".into()),
+            text: Some("HTTP 5xx spike in eu-north-1".into()),
+            ..Default::default()
+        };
+        assert!(
+            !is_link_unfurl_attachment(&webhook),
+            "colored webhook alerts with pretext must not be treated as link unfurls"
+        );
+        webhook.pretext = None;
+        assert!(is_link_unfurl_attachment(&webhook));
+
+        for non_positive in [
+            serde_json::json!(0),
+            serde_json::json!(-1),
+            serde_json::json!("480"),
+            serde_json::Value::Null,
+        ] {
+            let mut att = Attachment::default();
+            att.extra.insert("video_html_width".into(), non_positive);
+            assert!(!is_video_attachment(&att));
+        }
+
+        let mut valid_video = Attachment::default();
+        valid_video
+            .extra
+            .insert("video_html_width".into(), serde_json::json!(480));
+        assert!(is_video_attachment(&valid_video));
     }
 }

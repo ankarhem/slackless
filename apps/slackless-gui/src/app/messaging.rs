@@ -379,10 +379,15 @@ impl App {
         self.sync_counts_to_views(cx);
     }
 
-    /// Mark the open conversation read if the transcript is visible and the user's preferences
-    /// allow auto-marking read (`mark_read != 2`, and window focused when `no_bg_mark_read` is on).
+    /// Mark the open conversation read if the transcript is visible, at the live bottom (not
+    /// scrolled up or viewing a detached jump window), not explicitly pinned unread, and the
+    /// user's preferences allow auto-marking read (`mark_read != 2`, and window focused when
+    /// `no_bg_mark_read` is on).
     pub(super) fn maybe_mark_open_read(&mut self, cx: &mut Context<Self>) {
-        if !self.transcript_visible(cx) || self.ws.explicit_unread.contains(&self.channel) {
+        if !self.transcript_visible(cx)
+            || self.ws.explicit_unread.contains(&self.channel)
+            || !self.messages.read(cx).is_at_live_bottom(cx)
+        {
             return;
         }
         let (mark_read, no_bg_mark_read) = {
@@ -566,15 +571,18 @@ impl App {
     /// Esc: mark the open conversation read up to its newest message - or, while All Unreads or
     /// Threads is open, mark its unreads read. A page that shows no conversation (Activity,
     /// Files, ...) marks nothing: the conversation behind it is not what the reader is looking at.
+    /// Any open overlay blocks marking read so Escape never leaks through an overlay.
     pub(super) fn mark_open_read(&mut self, cx: &mut Context<Self>) {
+        if self.picker.is_some()
+            || self.remind_menu.is_some()
+            || self.image_viewer.is_some()
+            || self.user_menu_open
+            || self.search_menu_open
+        {
+            return;
+        }
         if self.page == MainPage::Unreads {
-            if self.right_pane != RightPane::None
-                || self.search_menu_open
-                || self.picker.is_some()
-                || self.remind_menu.is_some()
-                || self.image_viewer.is_some()
-                || self.user_menu_open
-            {
+            if self.right_pane != RightPane::None {
                 return;
             }
             self.unreads.update(cx, |view, cx| {
@@ -7200,5 +7208,230 @@ mod tests {
             );
             assert!(app.read(cx).in_flight_schedules.is_empty());
         });
+    }
+
+    #[gpui_kit::gpui::test]
+    fn maybe_mark_open_read_gates_on_live_bottom_and_explicit_unread_and_overlay_guard(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+        use std::rc::Rc;
+        use std::sync::{Arc, Mutex};
+
+        use gpui::px;
+        use gpui_kit::base::Root;
+        use slackless_core::api::{
+            ConversationCounts, ThreadSubscription, ThreadsView as SlackThreads,
+        };
+        use slackless_core::auth::Session;
+        use slackless_core::store::Store;
+        use slackless_core::types::{Message, Team, TeamId, Ts};
+        use slackless_core::{Command, MessagingCommand, SharedStore};
+
+        use super::{App, CoreBridge, MainPage, PickerTarget};
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let mut store = Store::open_in_memory().expect("in-memory store");
+        let team_id = TeamId::from("T0READ");
+        let ch = ChannelId::from("C0READ");
+        store
+            .upsert_team(
+                &team_id,
+                &Team {
+                    id: team_id.clone(),
+                    name: "ReadGate".into(),
+                    domain: "readgate".into(),
+                    ..Default::default()
+                },
+            )
+            .expect("upsert team");
+        store
+            .upsert_conversation(
+                &team_id,
+                &Conversation {
+                    id: ch.clone(),
+                    name: Some("general".into()),
+                    is_channel: true,
+                    is_member: true,
+                    ..Default::default()
+                },
+            )
+            .expect("upsert channel");
+        let mut history = Vec::with_capacity(40);
+        for ix in 0..40_u32 {
+            let msg = Message {
+                ts: Ts::from(format!("170000{:04}.000100", ix + 1)),
+                user: Some(UserId::from("U0OTHER")),
+                text: format!("message line {ix}"),
+                ..Default::default()
+            };
+            store
+                .upsert_message(&team_id, &ch, &msg)
+                .expect("upsert message");
+            history.push(msg);
+        }
+        let newest_ts = history.last().expect("40 messages").ts.clone();
+        let older_ts = history.first().expect("40 messages").ts.clone();
+        let shared: SharedStore = Arc::new(Mutex::new(store));
+        let session = Session {
+            team_id,
+            user_id: UserId::from("U0ME"),
+            workspace_url: "https://readgate.slack.com".into(),
+            xoxc_token: "xoxc-test".into(),
+            d_cookie: "xoxd-test".into(),
+        };
+        let (bridge, handle) = cx.update(|cx| CoreBridge::test_harness(session, shared, cx));
+        let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new_multi(Arc::new(fx), vec![bridge], window, cx);
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted App");
+        vcx.run_until_parked();
+
+        // Populate messages and unread state, then scroll up to item 0.
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.window_active = true;
+                a.messages
+                    .update(cx, |list, cx| list.set_history(ch.clone(), history, cx));
+                a.ws.counts.insert(
+                    ch.clone(),
+                    ConversationCounts {
+                        id: ch.clone(),
+                        last_read: Some(older_ts.clone()),
+                        latest: Some(newest_ts.clone()),
+                        has_unreads: true,
+                        ..Default::default()
+                    },
+                );
+                a.sidebar.update(cx, |s, cx| s.mark_unread(&ch, cx));
+            });
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+            app.update(cx, |a, cx| {
+                a.messages
+                    .update(cx, |list, cx| list.scroll_to_item_for_test(0, cx));
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        handle.drain_commands();
+
+        // 1. Scrolled up: maybe_mark_open_read must NOT mark the channel read.
+        vcx.update(|_, cx| {
+            assert!(
+                !app.read(cx).messages.read(cx).is_at_live_bottom(cx),
+                "scrolling to item 0 must leave MessageList away from live bottom"
+            );
+            app.update(cx, |a, cx| a.maybe_mark_open_read(cx));
+        });
+        vcx.run_until_parked();
+        let cmds_scrolled = handle.drain_commands();
+        assert!(
+            !cmds_scrolled
+                .iter()
+                .any(|c| matches!(c, Command::Messaging(MessagingCommand::MarkRead { .. }))),
+            "maybe_mark_open_read must NOT emit MarkRead while scrolled up: {cmds_scrolled:?}"
+        );
+
+        // 2. Return to live bottom, but pin channel in `explicit_unread`: still must NOT mark read.
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.messages
+                    .update(cx, |list, cx| list.jump(crate::messages::Jump::Recent, cx));
+                a.ws.explicit_unread.insert(ch.clone());
+            });
+            let _ = window.draw(cx);
+            assert!(
+                app.read(cx).messages.read(cx).is_at_live_bottom(cx),
+                "Jump::Recent must return MessageList to live bottom"
+            );
+            app.update(cx, |a, cx| a.maybe_mark_open_read(cx));
+        });
+        vcx.run_until_parked();
+        let cmds_explicit = handle.drain_commands();
+        assert!(
+            !cmds_explicit
+                .iter()
+                .any(|c| matches!(c, Command::Messaging(MessagingCommand::MarkRead { .. }))),
+            "maybe_mark_open_read must NOT emit MarkRead when channel is in explicit_unread: {cmds_explicit:?}"
+        );
+
+        // 3. Overlay open (picker): direct mark_open_read must NOT mark Channel or Threads read.
+        vcx.update(|_, cx| {
+            app.update(cx, |a, cx| {
+                a.ws.explicit_unread.remove(&ch);
+                a.picker = Some((PickerTarget::Composer, gpui::point(px(0.), px(0.))));
+                a.mark_open_read(cx);
+                a.page = MainPage::Threads;
+                a.threads.update(cx, |view, cx| {
+                    view.set_remote(
+                        SlackThreads {
+                            threads: vec![ThreadSubscription {
+                                root: Message {
+                                    channel: Some(ch.clone()),
+                                    ts: Ts::from("1760000001.000100"),
+                                    text: "unread thread".into(),
+                                    reply_count: Some(1),
+                                    ..Default::default()
+                                },
+                                latest_replies: vec![],
+                                unread_replies: vec![Message {
+                                    ts: Ts::from("1760000001.000200"),
+                                    text: "unread reply".into(),
+                                    ..Default::default()
+                                }],
+                            }],
+                            has_more: false,
+                            total_unread_replies: 1,
+                        },
+                        cx,
+                    );
+                });
+                a.mark_open_read(cx);
+                assert!(
+                    a.threads.read(cx).has_unreads(),
+                    "mark_open_read with open picker must NOT mark Threads read"
+                );
+                a.picker = None;
+                a.page = MainPage::Channel;
+            });
+        });
+        vcx.run_until_parked();
+        let cmds_overlay = handle.drain_commands();
+        assert!(
+            !cmds_overlay.iter().any(|c| matches!(
+                c,
+                Command::Messaging(
+                    MessagingCommand::MarkRead { .. } | MessagingCommand::MarkThreadRead { .. }
+                )
+            )),
+            "mark_open_read while picker is open must emit neither MarkRead nor MarkThreadRead: {cmds_overlay:?}"
+        );
+
+        // 4. At live bottom with no explicit_unread and no overlay: maybe_mark_open_read marks read.
+        vcx.update(|_, cx| {
+            app.update(cx, |a, cx| a.maybe_mark_open_read(cx));
+        });
+        vcx.run_until_parked();
+        let cmds_live = handle.drain_commands();
+        assert!(
+            cmds_live.iter().any(|c| matches!(
+                c,
+                Command::Messaging(MessagingCommand::MarkRead { channel, .. }) if channel == &ch
+            )),
+            "maybe_mark_open_read at live bottom without explicit_unread must emit MarkRead: {cmds_live:?}"
+        );
     }
 }

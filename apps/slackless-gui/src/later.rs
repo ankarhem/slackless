@@ -13,7 +13,9 @@
 //! emits `LaterEvent::Open { workspace, channel }` / `LaterEvent::Unsaved { workspace, ts }`
 //! / `LaterEvent::Changed` / `LaterEvent::Close`
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash as _, Hasher as _};
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
@@ -25,9 +27,10 @@ use gpui_kit::component::{
 };
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    App, AppContext as _, Context, Entity, EventEmitter, Focusable as _, FontWeight,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
+    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, Focusable as _, FontWeight,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ListAlignment, ListOffset, ListState,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window, div, list, px,
 };
 use slackless_core::api::SavedMark;
 use slackless_core::types::{ChannelId, File, Ts};
@@ -38,6 +41,10 @@ use crate::fixtures::Fixtures;
 const DAY: u64 = 86_400;
 const HOUR: u64 = 3_600;
 const MINUTE: u64 = 60;
+
+/// Overdraw past the virtualized Later list's viewport edges (in px) so scrolling and
+/// reminder-chip height changes measure smoothly without clipping.
+const LATER_LIST_OVERDRAW: f32 = 200.;
 
 type OnCustomDatetimeConfirm = Rc<dyn Fn(u64, String, String, &mut Window, &mut App)>;
 
@@ -276,7 +283,7 @@ pub struct SaveRequest {
     pub due: Option<u64>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LaterState {
     InProgress,
     Archived,
@@ -405,11 +412,30 @@ impl LaterItem {
 
 /// A Later item's identity, what the row actions capture instead of a position that a save
 /// or a refresh landing meanwhile can shift onto another item.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct LaterKey {
     workspace: usize,
     channel: ChannelId,
     ts: Ts,
+}
+
+fn later_row_fingerprint(item: &LaterItem) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    item.state.hash(&mut hasher);
+    item.due.hash(&mut hasher);
+    item.fired.hash(&mut hasher);
+    item.is_todo.hash(&mut hasher);
+    item.author.hash(&mut hasher);
+    item.label.hash(&mut hasher);
+    item.text.hash(&mut hasher);
+    if let Some(file) = &item.file {
+        file.id.as_str().hash(&mut hasher);
+        file.title.hash(&mut hasher);
+        file.name.hash(&mut hasher);
+        file.filetype.hash(&mut hasher);
+        file.pretty_type.hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 pub enum LaterEvent {
@@ -461,6 +487,18 @@ pub struct LaterView {
     thread_roots: HashMap<(usize, ChannelId, Ts), Ts>,
     /// Workspaces whose local persisted to-dos have already been hydrated from SQLite.
     hydrated_todos: HashSet<usize>,
+    /// Virtualized GPUI `ListState` backing the visible rows of the active tab/filter.
+    list_state: ListState,
+    /// Indices into `self.items` currently shown by `list_state`.
+    visible_indices: Vec<usize>,
+    /// Row identities matching `visible_indices` for surgical `ListState::splice` diffs.
+    synced_keys: Vec<LaterKey>,
+    /// Visual fingerprints matching `visible_indices` for in-place `remeasure_items`.
+    synced_fingerprints: Vec<u64>,
+    /// `(workspace, tab, filter)` last synced into `list_state`.
+    synced_scope: (usize, LaterState, LaterFilter),
+    /// Forces a full `list_state.reset` on the next render after a tab/filter/workspace switch.
+    list_needs_reset: bool,
 }
 
 impl EventEmitter<LaterEvent> for LaterView {}
@@ -479,6 +517,12 @@ impl LaterView {
             persisted_todo_keys: HashMap::new(),
             thread_roots: HashMap::new(),
             hydrated_todos: HashSet::new(),
+            list_state: ListState::new(0, ListAlignment::Top, px(LATER_LIST_OVERDRAW)),
+            visible_indices: Vec::new(),
+            synced_keys: Vec::new(),
+            synced_fingerprints: Vec::new(),
+            synced_scope: (0, LaterState::InProgress, LaterFilter::All),
+            list_needs_reset: true,
         })
     }
 
@@ -530,9 +574,13 @@ impl LaterView {
                 file: None,
             },
         );
-        self.tab = LaterState::InProgress;
+        if self.tab != LaterState::InProgress {
+            self.tab = LaterState::InProgress;
+            self.list_needs_reset = true;
+        }
         if self.filter == LaterFilter::Saved {
             self.filter = LaterFilter::All;
+            self.list_needs_reset = true;
         }
         cx.emit(LaterEvent::Changed);
         cx.notify();
@@ -710,6 +758,7 @@ impl LaterView {
             self.workspace = workspace;
             self.creating_todo = false;
             self.todo_input = None;
+            self.list_needs_reset = true;
             cx.emit(LaterEvent::Changed);
             cx.notify();
         }
@@ -1031,6 +1080,7 @@ impl LaterView {
     pub fn show(&mut self, tab: LaterState, cx: &mut Context<Self>) {
         if self.tab != tab {
             self.tab = tab;
+            self.list_needs_reset = true;
             cx.notify();
         }
     }
@@ -1257,31 +1307,20 @@ impl LaterView {
                 menu
             })
     }
-}
 
-impl Render for LaterView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let (border, muted, foreground, link, hover, danger) = (
-            theme.border,
-            theme.muted_foreground,
-            theme.foreground,
-            theme.link,
-            theme.accent,
-            theme.danger,
-        );
-        let now = now_secs();
-        let offset_secs = crate::messages::local_offset_now();
-
-        let tab = self.tab;
-        let filter = self.filter;
-        let ws = self.workspace;
+    /// Synchronize `self.list_state` against the active `(workspace, tab, filter)` slice.
+    /// Resets on tab/filter/workspace switch, splices surgically on add/remove/archive/complete,
+    /// and remeasures individual rows on in-place due-chip/state updates.
+    fn sync_visible_rows(&mut self) -> (usize, usize, usize) {
+        let scope = (self.workspace, self.tab, self.filter);
         let mut in_progress_count = 0usize;
         let mut archived_count = 0usize;
         let mut completed_count = 0usize;
-        let mut shown: Vec<(usize, &LaterItem)> = Vec::new();
+        let mut new_indices = Vec::new();
+        let mut new_keys = Vec::new();
+        let mut new_fingerprints = Vec::new();
         for (ix, item) in self.items.iter().enumerate() {
-            if item.workspace != ws || !filter.matches(item) {
+            if item.workspace != scope.0 || !scope.2.matches(item) {
                 continue;
             }
             match item.state {
@@ -1289,10 +1328,359 @@ impl Render for LaterView {
                 LaterState::Archived => archived_count += 1,
                 LaterState::Completed => completed_count += 1,
             }
-            if item.state == tab {
-                shown.push((ix, item));
+            if item.state == scope.1 {
+                new_indices.push(ix);
+                new_keys.push(item.key());
+                new_fingerprints.push(later_row_fingerprint(item));
             }
         }
+
+        let old_len = self.synced_keys.len();
+        let new_len = new_keys.len();
+        if self.list_needs_reset
+            || self.synced_scope != scope
+            || old_len == 0
+            || new_len == 0
+            || self.list_state.item_count() != old_len
+        {
+            self.list_state.reset(new_len);
+            self.list_needs_reset = false;
+        } else if self.synced_keys == new_keys {
+            for pos in 0..new_len {
+                if self.synced_fingerprints.get(pos) != new_fingerprints.get(pos) {
+                    self.list_state.remeasure_items(pos..pos + 1);
+                }
+            }
+        } else {
+            let prefix = self
+                .synced_keys
+                .iter()
+                .zip(new_keys.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let old_tail = &self.synced_keys[prefix..];
+            let new_tail = &new_keys[prefix..];
+            let suffix = old_tail
+                .iter()
+                .rev()
+                .zip(new_tail.iter().rev())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let old_end = old_len - suffix;
+            let new_mid = new_len - prefix - suffix;
+            if prefix == 0 && suffix == 0 {
+                self.list_state.reset(new_len);
+            } else {
+                let was_at_top = {
+                    let top = self.list_state.logical_scroll_top();
+                    top.item_ix == 0 && top.offset_in_item == px(0.)
+                };
+                self.list_state.splice(prefix..old_end, new_mid);
+                if was_at_top && prefix == 0 && old_end == 0 && new_mid > 0 {
+                    self.list_state.scroll_to(ListOffset {
+                        item_ix: 0,
+                        offset_in_item: px(0.),
+                    });
+                }
+                for pos in 0..prefix {
+                    if self.synced_fingerprints.get(pos) != new_fingerprints.get(pos) {
+                        self.list_state.remeasure_items(pos..pos + 1);
+                    }
+                }
+                for tail_offset in 0..suffix {
+                    let old_pos = old_end + tail_offset;
+                    let new_pos = prefix + new_mid + tail_offset;
+                    if self.synced_fingerprints.get(old_pos) != new_fingerprints.get(new_pos) {
+                        self.list_state.remeasure_items(new_pos..new_pos + 1);
+                    }
+                }
+            }
+        }
+
+        self.visible_indices = new_indices;
+        self.synced_keys = new_keys;
+        self.synced_fingerprints = new_fingerprints;
+        self.synced_scope = scope;
+        (in_progress_count, archived_count, completed_count)
+    }
+
+    /// Render one virtualized row at `list_ix` for `gpui::list`.
+    fn render_list_row(
+        &self,
+        list_ix: usize,
+        now: u64,
+        offset_secs: i64,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(&ix) = self.visible_indices.get(list_ix) else {
+            return div().into_any_element();
+        };
+        let Some(item) = self.items.get(ix) else {
+            return div().into_any_element();
+        };
+        let theme = cx.theme();
+        let (border, muted, link, hover, danger) = (
+            theme.border,
+            theme.muted_foreground,
+            theme.link,
+            theme.accent,
+            theme.danger,
+        );
+        let due_chip = item.due.map(|due| {
+            let overdue = due <= now && item.state == LaterState::InProgress;
+            let color = if overdue { danger } else { muted };
+            let text = if overdue {
+                format!("Overdue: {}", when_label_with_offset(due, now, offset_secs))
+            } else {
+                format!("Due {}", when_label_with_offset(due, now, offset_secs))
+            };
+            h_flex()
+                .flex_none()
+                .items_center()
+                .gap_1()
+                .px_1p5()
+                .rounded_md()
+                .text_xs()
+                .text_color(color)
+                .bg(color.opacity(0.12))
+                .child(
+                    Icon::new(IconName::AlarmClock)
+                        .text_color(color)
+                        .size(px(12.)),
+                )
+                .child(text)
+        });
+        let mut actions = h_flex().flex_none().gap_0p5();
+        let key = Rc::new(item.key());
+        match item.state {
+            LaterState::InProgress => {
+                let complete_key = Rc::clone(&key);
+                let archive_key = Rc::clone(&key);
+                actions = actions
+                    .child(
+                        Button::new(("later-complete", ix))
+                            .debug_selector(move || format!("later-complete-{ix}"))
+                            .ghost()
+                            .with_size(Size::Small)
+                            .icon(IconName::CircleCheck)
+                            .tooltip("Mark complete")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_state(&complete_key, LaterState::Completed, cx);
+                            })),
+                    )
+                    .child(self.reminder_button(Rc::clone(&key), item.due.is_some(), cx))
+                    .child(
+                        Button::new(("later-archive", ix))
+                            .debug_selector(move || format!("later-archive-{ix}"))
+                            .ghost()
+                            .with_size(Size::Small)
+                            .icon(IconName::Archive)
+                            .tooltip("Archive")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_state(&archive_key, LaterState::Archived, cx);
+                            })),
+                    );
+            }
+            LaterState::Archived | LaterState::Completed => {
+                let restore_key = Rc::clone(&key);
+                actions = actions.child(
+                    Button::new(("later-restore", ix))
+                        .debug_selector(move || format!("later-restore-{ix}"))
+                        .ghost()
+                        .with_size(Size::Small)
+                        .icon(IconName::RotateCcw)
+                        .tooltip("Move to in progress")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_state(&restore_key, LaterState::InProgress, cx);
+                        })),
+                );
+            }
+        }
+        let is_personal_todo = item.is_personal_todo();
+        let is_file = item.is_file();
+        let is_todo_item = item.is_todo;
+        let todo_key = Rc::clone(&key);
+        let remove_key = Rc::clone(&key);
+        actions = actions
+            .when(!is_personal_todo, |actions| {
+                actions.child(
+                    Button::new(("later-toggle-todo", ix))
+                        .debug_selector(move || format!("later-toggle-todo-{ix}"))
+                        .ghost()
+                        .with_size(Size::Small)
+                        .icon(if is_todo_item {
+                            IconName::Bookmark
+                        } else {
+                            IconName::ListChecks
+                        })
+                        .tooltip(if is_todo_item {
+                            "Move to Saved"
+                        } else {
+                            "Move to To-dos"
+                        })
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.toggle_todo(&todo_key, cx)),
+                        ),
+                )
+            })
+            .child(
+                Button::new(("later-remove", ix))
+                    .debug_selector(move || format!("later-remove-{ix}"))
+                    .ghost()
+                    .with_size(Size::Small)
+                    .icon(IconName::Trash)
+                    .tooltip("Remove from Later")
+                    .on_click(cx.listener(move |this, _, _, cx| this.remove(&remove_key, cx))),
+            );
+        let completed = item.state == LaterState::Completed;
+        let row_icon = if is_file {
+            item.file
+                .as_ref()
+                .map(|f| crate::files::file_icon(f, cx).0)
+                .unwrap_or(IconName::File)
+        } else if completed {
+            IconName::BookmarkCheck
+        } else {
+            IconName::Bookmark
+        };
+        let (heading, sublabel, body_text) = if is_file {
+            let file_title = item.file.as_ref().and_then(|f| {
+                f.title
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or(f.name.as_deref().filter(|s| !s.is_empty()))
+            });
+            let heading = file_title
+                .map(str::to_owned)
+                .or_else(|| {
+                    (!item.author.is_empty() && item.author != "Saved message")
+                        .then(|| item.author.clone())
+                })
+                .unwrap_or_else(|| "Saved file".to_owned());
+            let sublabel = if !item.label.is_empty() && item.label != item.channel.as_str() {
+                item.label.clone()
+            } else {
+                "File".to_owned()
+            };
+            (heading, sublabel, item.text.replace('\n', " "))
+        } else {
+            (
+                item.author.clone(),
+                format!("in {}", item.label),
+                item.text.replace('\n', " "),
+            )
+        };
+        let row_group = SharedString::from(format!("later-row-grp-{ix}"));
+        h_flex()
+            .id(("later-row", ix))
+            .group(row_group.clone())
+            .w_full()
+            .items_start()
+            .gap_3()
+            .px_4()
+            .py_2()
+            .border_b_1()
+            .border_color(border)
+            .hover(|el| el.bg(hover))
+            .child(
+                h_flex()
+                    .id(("later-row-open", ix))
+                    .debug_selector(move || format!("later-row-open-{ix}"))
+                    .flex_1()
+                    .min_w_0()
+                    .items_start()
+                    .gap_3()
+                    .cursor_pointer()
+                    .child(
+                        Icon::new(row_icon)
+                            .text_color(if completed { muted } else { link })
+                            .size(px(16.)),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                h_flex()
+                                    .min_w_0()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .when(completed && is_file, |el| {
+                                                el.text_color(muted).line_through()
+                                            })
+                                            .child(heading),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(sublabel),
+                                    )
+                                    .children(due_chip),
+                            )
+                            .when(!is_file || !body_text.is_empty(), |col| {
+                                col.child(
+                                    div()
+                                        .text_sm()
+                                        .truncate()
+                                        .when(completed, |text| {
+                                            text.text_color(muted).line_through()
+                                        })
+                                        .child(body_text),
+                                )
+                            }),
+                    )
+                    .on_click(cx.listener({
+                        let key = Rc::clone(&key);
+                        move |this, _, _, cx| {
+                            if is_personal_todo {
+                                let next = if completed {
+                                    LaterState::InProgress
+                                } else {
+                                    LaterState::Completed
+                                };
+                                this.set_state(&key, next, cx);
+                            } else {
+                                cx.emit(LaterEvent::Open {
+                                    workspace: key.workspace,
+                                    channel: key.channel.clone(),
+                                    ts: key.ts.clone(),
+                                });
+                            }
+                        }
+                    })),
+            )
+            .child(
+                actions
+                    .opacity(0.6)
+                    .group_hover(row_group, |el| el.opacity(1.0)),
+            )
+            .into_any_element()
+    }
+}
+
+impl Render for LaterView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (border, muted, foreground, link) = (
+            theme.border,
+            theme.muted_foreground,
+            theme.foreground,
+            theme.link,
+        );
+        let now = now_secs();
+        let offset_secs = crate::messages::local_offset_now();
+
+        let tab = self.tab;
+        let filter = self.filter;
+        let (in_progress_count, archived_count, completed_count) = self.sync_visible_rows();
 
         let tabs = [
             (LaterState::InProgress, "In progress", in_progress_count),
@@ -1356,6 +1744,7 @@ impl Render for LaterView {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if this.filter != f {
                             this.filter = f;
+                            this.list_needs_reset = true;
                             cx.notify();
                         }
                     }))
@@ -1363,269 +1752,46 @@ impl Render for LaterView {
         );
         let tab_row = tab_row.child(filter_pills);
 
-        let rows: Vec<_> = shown
-            .into_iter()
-            .map(|(ix, item)| {
-                let due_chip = item.due.map(|due| {
-                    let overdue = due <= now && item.state == LaterState::InProgress;
-                    let color = if overdue { danger } else { muted };
-                    let text = if overdue {
-                        format!("Overdue: {}", when_label_with_offset(due, now, offset_secs))
-                    } else {
-                        format!("Due {}", when_label_with_offset(due, now, offset_secs))
-                    };
-                    h_flex()
-                        .flex_none()
-                        .items_center()
-                        .gap_1()
-                        .px_1p5()
-                        .rounded_md()
-                        .text_xs()
-                        .text_color(color)
-                        .bg(color.opacity(0.12))
-                        .child(
-                            Icon::new(IconName::AlarmClock)
-                                .text_color(color)
-                                .size(px(12.)),
-                        )
-                        .child(text)
-                });
-                let mut actions = h_flex().flex_none().gap_0p5();
-                let key = Rc::new(item.key());
-                match item.state {
-                    LaterState::InProgress => {
-                        let complete_key = Rc::clone(&key);
-                        let archive_key = Rc::clone(&key);
-                        actions = actions
-                            .child(
-                                Button::new(("later-complete", ix))
-                                    .debug_selector(move || format!("later-complete-{ix}"))
-                                    .ghost()
-                                    .with_size(Size::Small)
-                                    .icon(IconName::CircleCheck)
-                                    .tooltip("Mark complete")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.set_state(&complete_key, LaterState::Completed, cx);
-                                    })),
-                            )
-                            .child(self.reminder_button(Rc::clone(&key), item.due.is_some(), cx))
-                            .child(
-                                Button::new(("later-archive", ix))
-                                    .debug_selector(move || format!("later-archive-{ix}"))
-                                    .ghost()
-                                    .with_size(Size::Small)
-                                    .icon(IconName::Archive)
-                                    .tooltip("Archive")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.set_state(&archive_key, LaterState::Archived, cx);
-                                    })),
-                            );
-                    }
-                    LaterState::Archived | LaterState::Completed => {
-                        let restore_key = Rc::clone(&key);
-                        actions = actions.child(
-                            Button::new(("later-restore", ix))
-                                .debug_selector(move || format!("later-restore-{ix}"))
-                                .ghost()
-                                .with_size(Size::Small)
-                                .icon(IconName::RotateCcw)
-                                .tooltip("Move to in progress")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.set_state(&restore_key, LaterState::InProgress, cx);
-                                })),
-                        );
-                    }
-                }
-                let is_personal_todo = item.is_personal_todo();
-                let is_file = item.is_file();
-                let is_todo_item = item.is_todo;
-                let todo_key = Rc::clone(&key);
-                let remove_key = Rc::clone(&key);
-                actions = actions
-                    .when(!is_personal_todo, |actions| {
-                        actions.child(
-                            Button::new(("later-toggle-todo", ix))
-                                .debug_selector(move || format!("later-toggle-todo-{ix}"))
-                                .ghost()
-                                .with_size(Size::Small)
-                                .icon(if is_todo_item {
-                                    IconName::Bookmark
-                                } else {
-                                    IconName::ListChecks
-                                })
-                                .tooltip(if is_todo_item {
-                                    "Move to Saved"
-                                } else {
-                                    "Move to To-dos"
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.toggle_todo(&todo_key, cx)
-                                })),
-                        )
-                    })
-                    .child(
-                        Button::new(("later-remove", ix))
-                            .debug_selector(move || format!("later-remove-{ix}"))
-                            .ghost()
-                            .with_size(Size::Small)
-                            .icon(IconName::Trash)
-                            .tooltip("Remove from Later")
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| this.remove(&remove_key, cx)),
-                            ),
-                    );
-                let completed = item.state == LaterState::Completed;
-                let row_icon = if is_file {
-                    item.file
-                        .as_ref()
-                        .map(|f| crate::files::file_icon(f, cx).0)
-                        .unwrap_or(IconName::File)
-                } else if completed {
-                    IconName::BookmarkCheck
-                } else {
-                    IconName::Bookmark
-                };
-                let (heading, sublabel, body_text) = if is_file {
-                    let file_title = item.file.as_ref().and_then(|f| {
-                        f.title
-                            .as_deref()
-                            .filter(|s| !s.is_empty())
-                            .or(f.name.as_deref().filter(|s| !s.is_empty()))
-                    });
-                    let heading = file_title
-                        .map(str::to_owned)
-                        .or_else(|| {
-                            (!item.author.is_empty() && item.author != "Saved message")
-                                .then(|| item.author.clone())
-                        })
-                        .unwrap_or_else(|| "Saved file".to_owned());
-                    let sublabel = if !item.label.is_empty() && item.label != item.channel.as_str()
-                    {
-                        item.label.clone()
-                    } else {
-                        "File".to_owned()
-                    };
-                    (heading, sublabel, item.text.replace('\n', " "))
-                } else {
-                    (
-                        item.author.clone(),
-                        format!("in {}", item.label),
-                        item.text.replace('\n', " "),
-                    )
-                };
-                let row_group = SharedString::from(format!("later-row-grp-{ix}"));
-                h_flex()
-                    .id(("later-row", ix))
-                    .group(row_group.clone())
-                    .items_start()
-                    .gap_3()
-                    .px_4()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(border)
-                    .hover(|el| el.bg(hover))
-                    .child(
-                        h_flex()
-                            .id(("later-row-open", ix))
-                            .debug_selector(move || format!("later-row-open-{ix}"))
-                            .flex_1()
-                            .min_w_0()
-                            .items_start()
-                            .gap_3()
-                            .cursor_pointer()
-                            .child(
-                                Icon::new(row_icon)
-                                    .text_color(if completed { muted } else { link })
-                                    .size(px(16.)),
-                            )
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_0p5()
-                                    .child(
-                                        h_flex()
-                                            .min_w_0()
-                                            .gap_2()
-                                            .items_center()
-                                            .child(
-                                                div()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .when(completed && is_file, |el| {
-                                                        el.text_color(muted).line_through()
-                                                    })
-                                                    .child(heading),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_none()
-                                                    .text_xs()
-                                                    .text_color(muted)
-                                                    .child(sublabel),
-                                            )
-                                            .children(due_chip),
-                                    )
-                                    .when(!is_file || !body_text.is_empty(), |col| {
-                                        col.child(
-                                            div()
-                                                .text_sm()
-                                                .truncate()
-                                                .when(completed, |text| {
-                                                    text.text_color(muted).line_through()
-                                                })
-                                                .child(body_text),
-                                        )
-                                    }),
-                            )
-                            .on_click(cx.listener({
-                                let key = Rc::clone(&key);
-                                move |this, _, _, cx| {
-                                    if is_personal_todo {
-                                        let next = if completed {
-                                            LaterState::InProgress
-                                        } else {
-                                            LaterState::Completed
-                                        };
-                                        this.set_state(&key, next, cx);
-                                    } else {
-                                        cx.emit(LaterEvent::Open {
-                                            workspace: key.workspace,
-                                            channel: key.channel.clone(),
-                                            ts: key.ts.clone(),
-                                        });
-                                    }
-                                }
-                            })),
-                    )
-                    .child(
-                        actions
-                            .opacity(0.6)
-                            .group_hover(row_group, |el| el.opacity(1.0)),
-                    )
-            })
-            .collect();
-
-        let show_clear_completed = tab == LaterState::Completed && !rows.is_empty();
-        let empty = rows.is_empty().then(|| {
+        let is_empty = self.visible_indices.is_empty();
+        let show_clear_completed = tab == LaterState::Completed && !is_empty;
+        let list_body = if is_empty {
             let (icon, title, subtitle) = empty_state_copy(tab, filter);
+            v_flex().id("later-list").flex_1().min_h_0().w_full().child(
+                v_flex()
+                    .debug_selector(|| "later-empty-state".to_owned())
+                    .items_center()
+                    .gap_2()
+                    .py_10()
+                    .text_sm()
+                    .text_color(muted)
+                    .child(Icon::new(icon).text_color(muted).size(px(28.)))
+                    .child(
+                        div()
+                            .text_color(foreground)
+                            .font_weight(FontWeight::BOLD)
+                            .child(title),
+                    )
+                    .children(subtitle),
+            )
+        } else {
             v_flex()
-                .debug_selector(|| "later-empty-state".to_owned())
-                .items_center()
-                .gap_2()
-                .py_10()
-                .text_sm()
-                .text_color(muted)
-                .child(Icon::new(icon).text_color(muted).size(px(28.)))
+                .id("later-list")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .on_scroll(|_, _, _| crate::perf::record_scroll_activity())
                 .child(
-                    div()
-                        .text_color(foreground)
-                        .font_weight(FontWeight::BOLD)
-                        .child(title),
+                    list(
+                        self.list_state.clone(),
+                        cx.processor(move |this, list_ix, _window, cx| {
+                            this.render_list_row(list_ix, now, offset_secs, cx)
+                        }),
+                    )
+                    .flex_1()
+                    .min_h_0()
+                    .w_full(),
                 )
-                .children(subtitle)
-        });
+        };
 
         let todo_composer = (self.creating_todo)
             .then(|| self.todo_input.clone())
@@ -1792,15 +1958,7 @@ impl Render for LaterView {
             )
             .child(tab_row)
             .children(todo_composer)
-            .child(
-                v_flex()
-                    .id("later-list")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .children(rows)
-                    .children(empty),
-            )
+            .child(list_body)
     }
 }
 
@@ -3415,6 +3573,180 @@ mod tests {
             assert!(
                 !v.items.iter().any(|it| it.text == "Abandoned todo"),
                 "Escape must not submit the abandoned to-do"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn later_view_virtualizes_200_plus_items_and_preserves_scroll_on_complete_and_archive(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::Modifiers;
+        use gpui_kit::VisualTestContext;
+        use std::cell::RefCell;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let slot: Rc<RefCell<Option<Entity<LaterView>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let win = cx.open_window(gpui::size(px(800.), px(500.)), move |window, cx| {
+            let view = LaterView::new(cx);
+            *slot_in.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let view = slot.borrow_mut().take().expect("mounted LaterView");
+        let mut vcx = VisualTestContext::from_window(win.into(), cx);
+
+        let ch = ChannelId::from("C0VIRT");
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                for i in 0..160usize {
+                    v.save(
+                        SaveRequest {
+                            channel: ch.clone(),
+                            ts: Ts::from(format!("170000{i:04}.000100")),
+                            author: format!("User {i}"),
+                            text: format!("Saved message #{i}"),
+                            saved: true,
+                            due: None,
+                        },
+                        0,
+                        "# engineering".into(),
+                        cx,
+                    );
+                }
+                for i in 0..60usize {
+                    v.add_todo(format!("Personal to-do #{i}"), cx);
+                }
+            });
+            let _ = window.draw(cx);
+        });
+
+        assert_eq!(vcx.read(|cx| view.read(cx).list_state.item_count()), 220);
+        let built = (0..220usize)
+            .filter(|i| {
+                vcx.debug_bounds(Box::leak(format!("later-row-open-{i}").into_boxed_str()))
+                    .is_some()
+            })
+            .count();
+        assert!(
+            built > 0 && built < 30,
+            "220-item LaterView must virtualize per frame (< 30 rows); built {built}"
+        );
+        assert!(vcx.debug_bounds("later-row-open-0").is_some());
+        assert!(vcx.debug_bounds("later-row-open-219").is_none());
+
+        // Scroll midway down the list and verify virtualization follows the viewport.
+        vcx.update(|window, cx| {
+            view.read(cx).list_state.scroll_to(ListOffset {
+                item_ix: 80,
+                offset_in_item: px(12.),
+            });
+            let _ = window.draw(cx);
+        });
+        let top_before = vcx.read(|cx| view.read(cx).list_state.logical_scroll_top());
+        assert_eq!(top_before.item_ix, 80);
+        assert_eq!(top_before.offset_in_item, px(12.));
+        assert!(vcx.debug_bounds("later-row-open-80").is_some());
+        assert!(vcx.debug_bounds("later-row-open-0").is_none());
+
+        // Completing a visible item below scroll top splices cleanly and preserves scroll position.
+        let complete_pt = vcx
+            .debug_bounds("later-complete-82")
+            .expect("later-complete-82 must render in viewport")
+            .center();
+        vcx.simulate_click(complete_pt, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert_eq!(vcx.read(|cx| view.read(cx).list_state.item_count()), 219);
+        let top_after_complete = vcx.read(|cx| view.read(cx).list_state.logical_scroll_top());
+        assert_eq!(
+            top_after_complete, top_before,
+            "completing an item below scroll top must preserve scroll position"
+        );
+
+        // Archiving a visible item below scroll top also splices cleanly and preserves scroll.
+        let archive_pt = vcx
+            .debug_bounds("later-archive-81")
+            .expect("later-archive-81 must render in viewport")
+            .center();
+        vcx.simulate_click(archive_pt, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert_eq!(vcx.read(|cx| view.read(cx).list_state.item_count()), 218);
+        let top_after_archive = vcx.read(|cx| view.read(cx).list_state.logical_scroll_top());
+        assert_eq!(
+            top_after_archive, top_before,
+            "archiving an item below scroll top must preserve scroll position"
+        );
+
+        // In-place reminder update remeasures the affected row without shifting scroll position.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                let key = v.items[80].key();
+                v.set_due(&key, Some(2_000_000_000), cx);
+            });
+            let _ = window.draw(cx);
+        });
+        assert_eq!(vcx.read(|cx| view.read(cx).list_state.item_count()), 218);
+        assert_eq!(
+            vcx.read(|cx| view.read(cx).list_state.logical_scroll_top()),
+            top_before,
+            "in-place due-chip update must preserve scroll position"
+        );
+
+        // Archiving an item ABOVE scroll top shifts item_ix by -1 so the viewport stays anchored.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                let key = v.items[50].key();
+                v.set_state(&key, LaterState::Archived, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        assert_eq!(vcx.read(|cx| view.read(cx).list_state.item_count()), 217);
+        assert_eq!(
+            vcx.read(|cx| view.read(cx).list_state.logical_scroll_top().item_ix),
+            79,
+            "archiving an item above scroll top must shift scroll anchor smoothly to keep the same row visible"
+        );
+
+        // Switching filter resets scroll cleanly to top.
+        let saved_f = vcx
+            .debug_bounds("later-filter-Saved")
+            .expect("Saved filter pill")
+            .center();
+        vcx.simulate_click(saved_f, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            vcx.read(|cx| view.read(cx).list_state.logical_scroll_top().item_ix),
+            0,
+            "switching filter must reset scroll position to top"
+        );
+
+        // Switching tab resets scroll cleanly to top.
+        vcx.update(|window, cx| {
+            view.read(cx).list_state.scroll_to(ListOffset {
+                item_ix: 40,
+                offset_in_item: px(0.),
+            });
+            let _ = window.draw(cx);
+            assert_eq!(view.read(cx).list_state.logical_scroll_top().item_ix, 40);
+            view.update(cx, |v, cx| v.show(LaterState::Archived, cx));
+            let _ = window.draw(cx);
+            assert_eq!(
+                view.read(cx).list_state.logical_scroll_top().item_ix,
+                0,
+                "switching tab must reset scroll position to top"
             );
         });
     }

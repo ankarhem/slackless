@@ -306,6 +306,9 @@ struct ListPanelState {
     table_list: VirtualListCache,
     /// Per-lane virtualized GPUI `ListState` cache for Board layout cards.
     board_lanes: BoardLaneCache,
+    /// Deferred record ID to scroll into view once the virtualized list finishes syncing
+    /// (e.g. `select_list_record` called on an unopened List before its first render).
+    pending_reveal_record: Rc<std::cell::RefCell<Option<String>>>,
     adding: bool,
     new_item_input: Option<Entity<InputState>>,
     /// Currently edited cell in the item detail drawer (with optional inline validation error).
@@ -359,6 +362,7 @@ impl Default for ListPanelState {
             focus_handle: None,
             table_list: VirtualListCache::new(LIST_TABLE_OVERDRAW, LIST_TABLE_ROW_HEIGHT_HINT),
             board_lanes: BoardLaneCache::default(),
+            pending_reveal_record: Rc::new(std::cell::RefCell::new(None)),
             adding: false,
             new_item_input: None,
             editing_cell: None,
@@ -519,8 +523,13 @@ pub fn select_list_record(list_id: &str, record_id: &str, data: &SlackListData, 
             .or_default();
         entry.selected_record_id = Some(record_id.to_owned());
         entry.focused_row_id = Some(record_id.to_owned());
-        if let Some(ix) = entry.table_list.index_of(record_id) {
+        if entry.layout == ListLayout::Table
+            && let Some(ix) = entry.table_list.index_of(record_id)
+        {
+            *entry.pending_reveal_record.borrow_mut() = None;
             reveal_list_item(&entry.table_list.list_state, ix);
+        } else {
+            *entry.pending_reveal_record.borrow_mut() = Some(record_id.to_owned());
         }
     }
 }
@@ -567,6 +576,14 @@ pub fn reconcile_list_loaded(list_id: &str, data: &SlackListData, cx: &mut App) 
             .is_some_and(|id| !data.rows.iter().any(|r| r.id == id))
         {
             panel.focused_row_id = None;
+        }
+        if panel
+            .pending_reveal_record
+            .borrow()
+            .as_deref()
+            .is_some_and(|id| !data.rows.iter().any(|r| r.id == id))
+        {
+            *panel.pending_reveal_record.borrow_mut() = None;
         }
     }
 }

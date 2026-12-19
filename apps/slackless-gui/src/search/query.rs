@@ -24,7 +24,7 @@ use slackless_core::semantic_index::{
     open_existing_semantic_index,
 };
 use slackless_core::store::{SearchFilters, SearchMode, SearchQuery, SearchSort, Store};
-use slackless_core::types::{Conversation, ConversationKind, TeamId, User};
+use slackless_core::types::{ChannelId, Conversation, ConversationKind, TeamId, User};
 
 use super::state::{RESULT_LIMIT, SearchEvent, SearchScope, SearchSource, SearchTab, SearchView};
 use crate::fixtures::Fixtures;
@@ -586,14 +586,6 @@ impl SearchView {
 
     /// Build the remote query string, appending any active filter-chip modifiers.
     pub(super) fn remote_query_string(&self) -> String {
-        let is_slack_channel_id = |s: &str| {
-            s.len() >= 2
-                && matches!(s.as_bytes().first(), Some(b'C' | b'G' | b'D'))
-                && s.bytes()
-                    .skip(1)
-                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-                && s.bytes().skip(1).any(|b| b.is_ascii_digit())
-        };
         let is_slack_user_id = |s: &str| {
             s.len() >= 2
                 && matches!(s.as_bytes().first(), Some(b'U' | b'W'))
@@ -602,7 +594,7 @@ impl SearchView {
                     .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
                 && s.bytes().skip(1).any(|b| b.is_ascii_digit())
         };
-        let mut out = self.query.trim().to_owned();
+        let mut out = rewrite_remote_query(&self.fixtures, &self.query);
         let mut push_tok = |tok: String| {
             if !out.is_empty() {
                 out.push(' ');
@@ -610,18 +602,10 @@ impl SearchView {
             out.push_str(&tok);
         };
         for ch in &self.filters.in_channels {
-            if is_slack_channel_id(ch) {
-                push_tok(format!("in:<#{ch}>"));
-            } else {
-                push_tok(format!("in:#{ch}"));
-            }
+            push_tok(remote_in_modifier(&self.fixtures, "in:", ch));
         }
         for ch in &self.filters.exclude_channels {
-            if is_slack_channel_id(ch) {
-                push_tok(format!("-in:<#{ch}>"));
-            } else {
-                push_tok(format!("-in:#{ch}"));
-            }
+            push_tok(remote_in_modifier(&self.fixtures, "-in:", ch));
         }
         for u in &self.filters.from_users {
             if is_slack_user_id(u) {
@@ -975,4 +959,223 @@ pub(super) fn transcript_match_excerpt_for_terms(
         out.push('\u{2026}');
     }
     Some(out)
+}
+
+fn is_slack_channel_id(s: &str) -> bool {
+    s.len() >= 2
+        && matches!(s.as_bytes().first(), Some(b'C' | b'G' | b'D'))
+        && s.bytes()
+            .skip(1)
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        && s.bytes().skip(1).any(|b| b.is_ascii_digit())
+}
+
+/// Resolve a 1:1 DM channel ID (`D...`) to its peer user ID (`U...`) for Slack's remote search
+/// API, which rejects `in:<#D...>` and requires `in:<@U...>` for `ConversationKind::Im`.
+fn dm_peer_user_id<'a>(fixtures: &'a Fixtures, channel_id: &str) -> Option<&'a str> {
+    if !is_slack_channel_id(channel_id) {
+        return None;
+    }
+    fixtures
+        .conversation(&ChannelId::from(channel_id))
+        .filter(|c| c.is_im)
+        .and_then(|c| c.user.as_ref())
+        .map(|u| u.as_str())
+        .filter(|uid| !uid.is_empty())
+}
+
+/// Format an `in:` or `-in:` filter modifier for Slack's remote search API, rewriting 1:1 DM IDs
+/// to `<@peer_user_id>` while leaving public, private, and MPIM channel IDs untouched.
+fn remote_in_modifier(fixtures: &Fixtures, prefix: &str, ch: &str) -> String {
+    if let Some(peer) = dm_peer_user_id(fixtures, ch) {
+        format!("{prefix}<@{peer}>")
+    } else if is_slack_channel_id(ch) {
+        format!("{prefix}<#{ch}>")
+    } else {
+        format!("{prefix}#{ch}")
+    }
+}
+
+/// Rewrite a single unquoted `in:<#D...>` / `in:<#D...|name>` / `in:#D...` (or `-in:...`) token
+/// to `in:<@peer_user_id>` when the channel resolves to a 1:1 DM with a known peer.
+fn rewrite_remote_in_token(fixtures: &Fixtures, token: &str) -> Option<String> {
+    let (prefix, rest) = if let Some(after_dash) = token.strip_prefix('-')
+        && after_dash.len() >= 3
+        && after_dash.as_bytes()[..3].eq_ignore_ascii_case(b"in:")
+    {
+        ("-in:", &after_dash[3..])
+    } else if token.len() >= 3 && token.as_bytes()[..3].eq_ignore_ascii_case(b"in:") {
+        ("in:", &token[3..])
+    } else {
+        return None;
+    };
+    let channel_id = if let Some(inner) = rest.strip_prefix("<#").and_then(|s| s.strip_suffix('>'))
+    {
+        inner.split_once('|').map_or(inner, |(id, _)| id)
+    } else {
+        rest.strip_prefix('#')?
+    };
+    let peer = dm_peer_user_id(fixtures, channel_id)?;
+    Some(format!("{prefix}<@{peer}>"))
+}
+
+/// Rewrite explicit 1:1 DM `in:` modifiers inside `query` for Slack's remote search API while
+/// preserving whitespace and leaving quoted literal phrases untouched.
+fn rewrite_remote_query(fixtures: &Fixtures, query: &str) -> String {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    let mut rest = trimmed;
+    let mut in_quotes = false;
+    while !rest.is_empty() {
+        if in_quotes {
+            if let Some(pos) = rest.find('"') {
+                out.push_str(&rest[..=pos]);
+                rest = &rest[pos + 1..];
+                in_quotes = false;
+            } else {
+                out.push_str(rest);
+                break;
+            }
+            continue;
+        }
+        let ws_len = rest
+            .char_indices()
+            .find(|&(_, c)| !c.is_whitespace())
+            .map_or(rest.len(), |(i, _)| i);
+        if ws_len > 0 {
+            out.push_str(&rest[..ws_len]);
+            rest = &rest[ws_len..];
+            continue;
+        }
+        if let Some(after_quote) = rest.strip_prefix('"') {
+            out.push('"');
+            rest = after_quote;
+            in_quotes = true;
+            continue;
+        }
+        let tok_len = rest
+            .char_indices()
+            .find(|&(_, c)| c.is_whitespace() || c == '"')
+            .map_or(rest.len(), |(i, _)| i);
+        let token = &rest[..tok_len];
+        if let Some(rewritten) = rewrite_remote_in_token(fixtures, token) {
+            out.push_str(&rewritten);
+        } else {
+            out.push_str(token);
+        }
+        rest = &rest[tok_len..];
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::gpui;
+    use slackless_core::types::UserId;
+
+    #[gpui::test]
+    fn remote_query_string_rewrites_dm_in_modifiers_to_peer_user_id(cx: &mut gpui::TestAppContext) {
+        let mut fx = crate::fixtures::load();
+        fx.channels = vec![
+            Conversation {
+                id: ChannelId::from("C0ENG"),
+                name: Some("engineering".into()),
+                is_channel: true,
+                ..Default::default()
+            },
+            Conversation {
+                id: ChannelId::from("G0PRIV"),
+                name: Some("secret-ops".into()),
+                is_private: true,
+                is_group: true,
+                ..Default::default()
+            },
+        ];
+        fx.dms = vec![
+            Conversation {
+                id: ChannelId::from("D0ALICE"),
+                is_im: true,
+                user: Some(UserId::from("U0ALICE")),
+                ..Default::default()
+            },
+            Conversation {
+                id: ChannelId::from("D0NOPEER"),
+                is_im: true,
+                user: None,
+                ..Default::default()
+            },
+            Conversation {
+                id: ChannelId::from("G0MPIM"),
+                name: Some("mpdm-alice--bob-1".into()),
+                is_mpim: true,
+                is_group: true,
+                ..Default::default()
+            },
+        ];
+        fx.directory.clear();
+        fx.hidden_dms.clear();
+        fx.archived.clear();
+
+        let view = cx.update(|cx| SearchView::new(Arc::new(fx), None, cx));
+
+        view.update(cx, |v, cx| {
+            // Explicit query `in:<#D...>` and `in:<#D...|name>` rewrite to `in:<@U...>`.
+            v.run("in:<#D0ALICE> deploy".into(), cx);
+            assert_eq!(v.remote_query_string(), "in:<@U0ALICE> deploy");
+
+            v.run("in:<#D0ALICE|alice> deploy".into(), cx);
+            assert_eq!(v.remote_query_string(), "in:<@U0ALICE> deploy");
+
+            v.run("-in:<#D0ALICE> deploy".into(), cx);
+            assert_eq!(v.remote_query_string(), "-in:<@U0ALICE> deploy");
+
+            // Quoted literal phrases are never rewritten.
+            v.run(r#""in:<#D0ALICE>" deploy"#.into(), cx);
+            assert_eq!(v.remote_query_string(), r#""in:<#D0ALICE>" deploy"#);
+
+            // Public, private, MPIM, and peerless DM channel IDs stay untouched.
+            v.run(
+                "in:<#C0ENG> in:<#C0ENG|engineering> in:<#G0PRIV> in:<#G0MPIM> in:<#D0NOPEER> deploy"
+                    .into(),
+                cx,
+            );
+            assert_eq!(
+                v.remote_query_string(),
+                "in:<#C0ENG> in:<#C0ENG|engineering> in:<#G0PRIV> in:<#G0MPIM> in:<#D0NOPEER> deploy"
+            );
+
+            // Structured `filters.in_channels` and `filters.exclude_channels` rewrite 1:1 DMs
+            // while keeping regular/MPIM IDs and channel names intact.
+            let filters = SearchFilters {
+                in_channels: vec![
+                    "D0ALICE".into(),
+                    "C0ENG".into(),
+                    "G0MPIM".into(),
+                    "general".into(),
+                ],
+                exclude_channels: vec!["D0ALICE".into(), "C0ENG".into()],
+                ..Default::default()
+            };
+            v.run_with_filters("deploy".into(), filters, cx);
+            assert_eq!(
+                v.remote_query_string(),
+                "deploy in:<@U0ALICE> in:<#C0ENG> in:<#G0MPIM> in:#general -in:<@U0ALICE> -in:<#C0ENG>"
+            );
+
+            // Combined query text + filter chips both resolve cleanly.
+            let combined_filters = SearchFilters {
+                in_channels: vec!["C0ENG".into()],
+                ..Default::default()
+            };
+            v.run_with_filters("in:<#D0ALICE|alice> deploy".into(), combined_filters, cx);
+            assert_eq!(
+                v.remote_query_string(),
+                "in:<@U0ALICE> deploy in:<#C0ENG>"
+            );
+        });
+    }
 }

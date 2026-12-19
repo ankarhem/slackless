@@ -81,8 +81,8 @@ impl App {
         )
     }
 
-    /// Show a notification for workspace `ws_index`; its dock bounce and sound follow that
-    /// workspace's pause and focus mode.
+    /// Show a notification for workspace `ws_index`; its OS banner, dock bounce, and sound follow
+    /// `desktop_notifications`, quiet hours, and that workspace's pause and focus mode.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::app) fn system_notification_with_sound(
         &mut self,
@@ -95,6 +95,23 @@ impl App {
         sound_override: Option<usize>,
         cx: &mut Context<Self>,
     ) -> bool {
+        let (desktop_notifications, bounce, bounce_once, allowed_now) = {
+            let settings = self.preferences.read(cx).settings();
+            (
+                settings.desktop_notifications,
+                settings.bounce_dock,
+                settings.bounce_dock_once,
+                settings.notifications_allowed_now(),
+            )
+        };
+        let quiet = self
+            .self_state(ws_index)
+            .is_some_and(|state| state.paused() || state.focused());
+        let banner_suppressed =
+            !desktop_notifications || (!breakthrough && (quiet || !allowed_now));
+        if banner_suppressed {
+            return false;
+        }
         // Duplicate-notification guard (`F-SHELL-181`): ignore identical notification tags
         // arriving within 60 seconds (e.g. reconnect replay or dual socket/poll delivery).
         let now = Instant::now();
@@ -115,19 +132,7 @@ impl App {
             actions: Vec::new(),
         });
         self.os.notify(title, body);
-        let (bounce, bounce_once, allowed_now) = {
-            let settings = self.preferences.read(cx).settings();
-            (
-                settings.bounce_dock,
-                settings.bounce_dock_once,
-                settings.notifications_allowed_now(),
-            )
-        };
-        let quiet = self
-            .self_state(ws_index)
-            .is_some_and(|state| state.paused() || state.focused());
-        let bounce_suppressed = !breakthrough && (quiet || !allowed_now);
-        if bounce && !bounce_suppressed {
+        if bounce {
             self.os.request_attention(!bounce_once);
         }
         self.play_notification_sound_with_breakthrough(
@@ -307,9 +312,10 @@ impl App {
             let allow_mark =
                 settings.mark_read != 2 && (!settings.no_bg_mark_read || self.window_active);
             let viewing = *channel == self.channel && self.transcript_visible(cx);
+            let at_live_bottom = viewing && self.messages.read(cx).is_at_live_bottom(cx);
             let arrival = if from_self {
                 Arrival::Own
-            } else if viewing && allow_mark {
+            } else if at_live_bottom && allow_mark && !self.ws.explicit_unread.contains(channel) {
                 Arrival::Seen
             } else {
                 let me = &self.fixtures.self_user;
@@ -721,6 +727,382 @@ impl App {
                 });
             }
             Err(e) => tracing::warn!(error = %e, "notification sound not loaded"),
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::sync::Mutex;
+
+    use gpui_kit::base::Root;
+    use slackless_core::auth::Session;
+    use slackless_core::store::Store;
+    use slackless_core::types::TeamId;
+
+    use super::*;
+
+    #[::gpui::test]
+    fn system_notification_respects_desktop_toggle_dnd_focus_quiet_hours_and_breakthrough(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new(
+                Arc::new(fixtures::load()),
+                CoreBridge::offline(),
+                window,
+                cx,
+            );
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted app");
+        vcx.run_until_parked();
+
+        let recorder = helpers::TestRecordingPlatform::default();
+        let notified = recorder.notified.clone();
+
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.os = Rc::new(recorder);
+                app.preferences.update(cx, |prefs, cx| {
+                    let mut s = prefs.settings().clone();
+                    s.desktop_notifications = true;
+                    s.schedule_enabled = false;
+                    s.mute_sounds = true;
+                    prefs.load_settings(s, window, cx);
+                });
+                app.recent_notified_tags.clear();
+
+                // 1. Allowed normally: delivers OS banner and records tag.
+                assert!(app.system_notification_with_sound(
+                    0, "t:ok", "Normal", "Allowed", false, false, None, cx
+                ));
+                assert_eq!(
+                    notified
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .len(),
+                    1
+                );
+
+                // 2. desktop_notifications == false suppresses both normal and breakthrough.
+                app.preferences.update(cx, |prefs, cx| {
+                    let mut s = prefs.settings().clone();
+                    s.desktop_notifications = false;
+                    prefs.load_settings(s, window, cx);
+                });
+                assert!(!app.system_notification_with_sound(
+                    0, "t:off1", "Off", "Normal", false, false, None, cx
+                ));
+                assert!(!app.system_notification_with_sound(
+                    0, "t:off2", "Off", "Break", false, true, None, cx
+                ));
+                assert_eq!(
+                    notified
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .len(),
+                    1,
+                    "desktop_notifications = false must suppress OS banners"
+                );
+
+                // 3. DND / Snooze suppresses normal banners (including Daily Catch-Up), allows breakthrough.
+                app.preferences.update(cx, |prefs, cx| {
+                    let mut s = prefs.settings().clone();
+                    s.desktop_notifications = true;
+                    s.catchup_reminder_enabled = true;
+                    s.catchup_reminder_time = "09:00".to_owned();
+                    s.catchup_reminder_last_fired_day = None;
+                    prefs.load_settings(s, window, cx);
+                });
+                app.ws.self_state.paused_until = Some(i64::MAX);
+                assert!(!app.system_notification_with_sound(
+                    0,
+                    "t:dnd1",
+                    "DND",
+                    "Suppressed",
+                    false,
+                    false,
+                    None,
+                    cx
+                ));
+                // 2026-11-26 09:05 UTC
+                let catchup_secs = 1_795_683_900;
+                app.check_daily_catchup_reminder_at(catchup_secs, 0, window, cx);
+                assert_eq!(
+                    app.preferences
+                        .read(cx)
+                        .settings()
+                        .catchup_reminder_last_fired_day
+                        .as_deref(),
+                    Some("2026-11-26"),
+                    "Daily Catch-Up reminder must have been due and evaluated"
+                );
+                assert_eq!(
+                    notified
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .len(),
+                    1,
+                    "DND must suppress regular and Daily Catch-Up OS banners"
+                );
+                assert!(app.system_notification_with_sound(
+                    0, "t:dnd2", "DND", "Urgent", true, true, None, cx
+                ));
+                assert_eq!(
+                    notified
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .len(),
+                    2,
+                    "breakthrough must bypass DND"
+                );
+                app.ws.self_state.paused_until = None;
+
+                // 4. Focus Mode suppresses normal banners, allows breakthrough.
+                app.ws.self_state.start_focus_with_status(
+                    FOCUS_UNTIL_OFF,
+                    false,
+                    crate::messages::now_secs(),
+                );
+                assert!(!app.system_notification_with_sound(
+                    0,
+                    "t:focus1",
+                    "Focus",
+                    "Suppressed",
+                    false,
+                    false,
+                    None,
+                    cx
+                ));
+                assert_eq!(
+                    notified
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .len(),
+                    2,
+                    "Focus Mode must suppress non-breakthrough OS banners"
+                );
+                assert!(app.system_notification_with_sound(
+                    0, "t:focus2", "Focus", "Urgent", true, true, None, cx
+                ));
+                assert_eq!(
+                    notified
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .len(),
+                    3,
+                    "breakthrough must bypass Focus Mode"
+                );
+                app.ws.self_state.end_focus();
+
+                // 5. Quiet hours suppress normal banners, allow breakthrough.
+                app.preferences.update(cx, |prefs, cx| {
+                    let mut s = prefs.settings().clone();
+                    s.schedule_enabled = true;
+                    s.schedule_days = 2; // Custom days
+                    s.schedule_custom_days = [false; 7];
+                    prefs.load_settings(s, window, cx);
+                });
+                assert!(!app.system_notification_with_sound(
+                    0,
+                    "t:quiet1",
+                    "Quiet",
+                    "Suppressed",
+                    false,
+                    false,
+                    None,
+                    cx
+                ));
+                assert_eq!(
+                    notified
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .len(),
+                    3,
+                    "quiet hours must suppress non-breakthrough OS banners"
+                );
+                assert!(app.system_notification_with_sound(
+                    0, "t:quiet2", "Quiet", "Urgent", true, true, None, cx
+                ));
+                assert_eq!(
+                    notified
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .len(),
+                    4,
+                    "breakthrough must bypass quiet hours"
+                );
+            });
+        });
+    }
+
+    #[::gpui::test]
+    fn message_posted_only_marks_seen_at_live_bottom_and_not_when_explicit_unread(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+
+        let mut store = Store::open_in_memory().expect("in-memory store");
+        let team_id = TeamId::from("T0READ");
+        let ch = ChannelId::from("C0READ");
+        store
+            .upsert_team(
+                &team_id,
+                &Team {
+                    id: team_id.clone(),
+                    name: "ReadGuard".into(),
+                    domain: "readguard".into(),
+                    ..Default::default()
+                },
+            )
+            .expect("upsert team");
+        store
+            .upsert_conversation(
+                &team_id,
+                &Conversation {
+                    id: ch.clone(),
+                    name: Some("general".into()),
+                    is_channel: true,
+                    is_member: true,
+                    ..Default::default()
+                },
+            )
+            .expect("upsert channel");
+        let shared: SharedStore = Arc::new(Mutex::new(store));
+        let session = Session {
+            team_id,
+            user_id: UserId::from("U0ME"),
+            workspace_url: "https://readguard.slack.com".into(),
+            xoxc_token: "xoxc-test".into(),
+            d_cookie: "xoxd-test".into(),
+        };
+        let (bridge, _handle) = cx.update(|cx| CoreBridge::test_harness(session, shared, cx));
+        let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new(Arc::new(fx), bridge, window, cx);
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted app");
+        vcx.run_until_parked();
+
+        let history: Vec<Message> = (0..40)
+            .map(|ix| Message {
+                ts: Ts::from(format!("1700001{:03}.000100", ix)),
+                user: Some(UserId::from("U0PEER")),
+                text: format!("history message {ix}"),
+                ..Default::default()
+            })
+            .collect();
+
+        let incoming = |ts: &str| Message {
+            ts: Ts::from(ts),
+            user: Some(UserId::from("U0PEER")),
+            text: format!("incoming {ts}"),
+            ..Default::default()
+        };
+
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.window_active = true;
+                a.preferences.update(cx, |prefs, cx| {
+                    let mut s = prefs.settings().clone();
+                    s.mark_read = 1;
+                    s.no_bg_mark_read = false;
+                    s.desktop_notifications = false;
+                    prefs.load_settings(s, window, cx);
+                });
+                a.select(ch.clone(), cx);
+                a.messages
+                    .update(cx, |list, cx| list.set_history(ch.clone(), history, cx));
+            });
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+
+            app.update(cx, |a, cx| {
+                assert!(
+                    a.messages.read(cx).is_at_live_bottom(cx),
+                    "fresh transcript at tail must be at live bottom"
+                );
+                // 1. At live bottom -> Arrival::Seen (stays read).
+                a.ws.counts.remove(&ch);
+                a.message_posted(&ch, &incoming("1700002000.000100"), window, cx);
+                assert!(
+                    !a.ws.counts.get(&ch).is_some_and(|c| c.has_unreads),
+                    "message at live bottom must fold as Seen"
+                );
+
+                // 2. Scrolled up -> Arrival::Unread.
+                a.messages
+                    .update(cx, |list, cx| list.scroll_to_item_for_test(0, cx));
+            });
+            let _ = window.draw(cx);
+
+            app.update(cx, |a, cx| {
+                assert!(
+                    !a.messages.read(cx).is_at_live_bottom(cx),
+                    "scrolled-up transcript must not report live bottom"
+                );
+                a.ws.counts.remove(&ch);
+                a.message_posted(&ch, &incoming("1700002001.000100"), window, cx);
+                assert!(
+                    a.ws.counts.get(&ch).is_some_and(|c| c.has_unreads),
+                    "message while scrolled up must fold as Unread"
+                );
+
+                // 3. Detached far-back window -> Arrival::Unread.
+                a.messages.update(cx, |list, cx| {
+                    list.show_latest(cx);
+                    list.set_detached_history(
+                        ch.clone(),
+                        vec![incoming("1600000000.000100")],
+                        crate::messages::DetachedSource::Local,
+                        cx,
+                    );
+                });
+                assert!(
+                    !a.messages.read(cx).is_at_live_bottom(cx),
+                    "detached transcript must not report live bottom"
+                );
+                a.ws.counts.remove(&ch);
+                a.message_posted(&ch, &incoming("1700002002.000100"), window, cx);
+                assert!(
+                    a.ws.counts.get(&ch).is_some_and(|c| c.has_unreads),
+                    "message while detached must fold as Unread"
+                );
+
+                // 4. Reattached at live bottom, but explicitly marked unread -> Arrival::Unread.
+                a.messages.update(cx, |list, cx| list.show_latest(cx));
+            });
+            let _ = window.draw(cx);
+
+            app.update(cx, |a, cx| {
+                assert!(a.messages.read(cx).is_at_live_bottom(cx));
+                a.ws.counts.remove(&ch);
+                a.ws.explicit_unread.insert(ch.clone());
+                a.message_posted(&ch, &incoming("1700002003.000100"), window, cx);
+                assert!(
+                    a.ws.counts.get(&ch).is_some_and(|c| c.has_unreads),
+                    "message while channel is in explicit_unread must fold as Unread"
+                );
+            });
         });
     }
 }

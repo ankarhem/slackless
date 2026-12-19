@@ -4,14 +4,14 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Enter, Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    AnyElement, AppContext as _, BoxShadow, Context, Entity, EventEmitter, Focusable as _,
-    FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    ScrollStrategy, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
-    UniformListScrollHandle, Window, div, point, px, uniform_list,
+    AnyElement, App, AppContext as _, BoxShadow, Context, Entity, EntityInputHandler as _,
+    EventEmitter, Focusable as _, FontWeight, Hsla, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, ScrollStrategy, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, UniformListScrollHandle, Window, div, point, px, uniform_list,
 };
 use slackless_core::api::GifItem;
 
@@ -118,11 +118,7 @@ pub struct EmojiPicker {
 impl EventEmitter<EmojiPickerEvent> for EmojiPicker {}
 
 impl EmojiPicker {
-    pub fn new(
-        fixtures: Arc<Fixtures>,
-        window: &mut Window,
-        cx: &mut gpui_kit::gpui::App,
-    ) -> Entity<EmojiPicker> {
+    pub fn new(fixtures: Arc<Fixtures>, window: &mut Window, cx: &mut App) -> Entity<EmojiPicker> {
         let gif_cache =
             crate::media::BoundedImageCache::new(crate::media::TRANSIENT_IMAGE_CACHE_BYTES, cx);
         cx.new(|cx| {
@@ -151,37 +147,43 @@ impl EmojiPicker {
                             }
                         }
                     }
-                    InputEvent::PressEnter { .. } => match this.tab {
-                        PickerTab::Emoji => {
-                            if let Some(first) = this.first_cell().cloned() {
-                                this.pick(first, cx);
-                            }
+                    InputEvent::PressEnter { .. } => {
+                        if search.read(cx).is_composing() {
+                            return;
                         }
-                        PickerTab::Gifs => {
-                            if !this.fixtures.sample {
-                                if this.gif_loading {
-                                    if this.gif_debounce.is_some() {
-                                        this.request_gifs(false, cx);
+                        match this.tab {
+                            PickerTab::Emoji => {
+                                if let Some(first) = this.first_cell().cloned() {
+                                    this.pick(first, cx);
+                                }
+                            }
+                            PickerTab::Gifs => {
+                                if !this.fixtures.sample {
+                                    if this.gif_loading {
+                                        if this.gif_debounce.is_some() {
+                                            this.request_gifs(false, cx);
+                                        }
+                                        return;
                                     }
-                                    return;
-                                }
-                                if this.gif_loaded_query.as_deref() == Some(this.gif_query.trim())
-                                    && let Some(first) = this.gif_results.first().cloned()
-                                {
+                                    if this.gif_loaded_query.as_deref()
+                                        == Some(this.gif_query.trim())
+                                        && let Some(first) = this.gif_results.first().cloned()
+                                    {
+                                        cx.emit(EmojiPickerEvent::PickGif(first));
+                                    }
+                                } else if let Some(first) = this.gif_results.first().cloned() {
                                     cx.emit(EmojiPickerEvent::PickGif(first));
-                                }
-                            } else if let Some(first) = this.gif_results.first().cloned() {
-                                cx.emit(EmojiPickerEvent::PickGif(first));
-                            } else {
-                                let query = this.gif_query.trim().to_owned();
-                                if !query.is_empty() {
-                                    cx.emit(EmojiPickerEvent::RunGiphy(query));
-                                } else if let Some((preset, _, _)) = GIF_PRESETS.first() {
-                                    cx.emit(EmojiPickerEvent::RunGiphy((*preset).to_owned()));
+                                } else {
+                                    let query = this.gif_query.trim().to_owned();
+                                    if !query.is_empty() {
+                                        cx.emit(EmojiPickerEvent::RunGiphy(query));
+                                    } else if let Some((preset, _, _)) = GIF_PRESETS.first() {
+                                        cx.emit(EmojiPickerEvent::RunGiphy((*preset).to_owned()));
+                                    }
                                 }
                             }
                         }
-                    },
+                    }
                     _ => {}
                 },
             )];
@@ -329,6 +331,22 @@ impl EmojiPicker {
 
     pub fn frequent(&self) -> &[String] {
         &self.frequent
+    }
+
+    /// Whether the picker's search field currently has an active IME composition (marked text).
+    pub fn is_composing(&self, cx: &App) -> bool {
+        self.search.read(cx).is_composing()
+    }
+
+    /// Clear any active IME marked text in the picker's search field.
+    pub fn unmark_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search
+            .update(cx, |state, cx| state.unmark_text(window, cx));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn search_input(&self) -> Entity<InputState> {
+        self.search.clone()
     }
 
     #[cfg(test)]
@@ -678,12 +696,20 @@ impl Render for EmojiPicker {
             })
             .bg(background)
             .child(
-                div().flex_1().min_w_0().child(
-                    Input::new(&self.search)
-                        .with_size(m.input_size)
-                        .appearance(false)
-                        .bordered(false),
-                ),
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .capture_action::<Enter>(cx.listener(|this, _, _, cx| {
+                        if this.is_composing(cx) {
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .child(
+                        Input::new(&self.search)
+                            .with_size(m.input_size)
+                            .appearance(false)
+                            .bordered(false),
+                    ),
             );
 
         if self.tab == PickerTab::Gifs {
@@ -906,5 +932,78 @@ impl Render for EmojiPicker {
             .children(external_notice)
             .child(grid)
             .child(footer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    use gpui::EntityInputHandler as _;
+
+    use super::{EmojiPicker, EmojiPickerEvent, PickerTab};
+
+    #[gpui::test]
+    fn ime_composition_blocks_press_enter_until_unmarked(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let fx = Arc::new(crate::fixtures::load());
+        let picked: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let picked_sub = picked.clone();
+        let slot: Rc<RefCell<Option<gpui::Entity<EmojiPicker>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let picker = EmojiPicker::new(fx, window, cx);
+            cx.subscribe(&picker, move |_, _, ev: &EmojiPickerEvent, _| {
+                if let EmojiPickerEvent::Pick(choice) = ev {
+                    picked_sub.borrow_mut().push(choice.name.clone());
+                }
+            })
+            .detach();
+            *slot_in.borrow_mut() = Some(picker.clone());
+            gpui_kit::base::Root::new(picker, window, cx)
+        });
+        let picker = slot.borrow_mut().take().expect("mounted EmojiPicker");
+
+        vcx.update(|window, cx| {
+            picker.update(cx, |p, cx| {
+                p.open_tab(PickerTab::Emoji, true, window, cx);
+                p.search.update(cx, |state, cx| {
+                    state.replace_and_mark_text_in_range(None, "smile", Some(5..5), window, cx);
+                });
+            });
+            assert!(picker.read(cx).is_composing(cx));
+            let _ = window.draw(cx);
+        });
+
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        assert!(
+            picked.borrow().is_empty(),
+            "PressEnter during IME composition must not pick an emoji, got {:?}",
+            picked.borrow()
+        );
+
+        vcx.update(|window, cx| {
+            picker.update(cx, |p, cx| p.unmark_search(window, cx));
+            assert!(
+                !picker.read(cx).is_composing(cx),
+                "unmark_search must clear active IME composition"
+            );
+        });
+
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        assert_eq!(
+            picked.borrow().len(),
+            1,
+            "PressEnter after IME unmark must pick the first emoji"
+        );
     }
 }

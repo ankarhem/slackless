@@ -692,6 +692,11 @@ pub(super) fn render_live_list(
             })
             .collect();
         state.board_lanes.retain_lanes(&active_lane_keys);
+        if let Some(rec_id) = state.pending_reveal_record.borrow_mut().take()
+            && let Some((lane_key, card_ix)) = board_row_lanes.get(&rec_id)
+        {
+            state.board_lanes.reveal(lane_key, *card_ix);
+        }
         h_flex()
             .id(SharedString::from(format!("list-board-scroll-{list_key}")))
             .debug_selector(|| "list-board-view".to_owned())
@@ -743,6 +748,11 @@ pub(super) fn render_live_list(
         state
             .table_list
             .sync(&visible_row_ids, query, sort, state.show_archived);
+        if let Some(rec_id) = state.pending_reveal_record.borrow_mut().take()
+            && let Some(ix) = state.table_list.index_of(&rec_id)
+        {
+            reveal_list_item(&state.table_list.list_state, ix);
+        }
         let table_list_state = state.table_list.list_state.clone();
         let row_render = Rc::new(TableRowRenderData {
             data: Rc::clone(&effective_rc),
@@ -1673,5 +1683,113 @@ mod tests {
         // Changing sort or query resets scroll back to top.
         cache.sync(&prepended, "", Some((0, true)), false);
         assert_eq!(cache.list_state.logical_scroll_top().item_ix, 0);
+    }
+
+    #[gpui::test]
+    fn select_list_record_reveals_target_row_on_first_render_of_unopened_list(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+            clear_ui_store(cx);
+        });
+
+        let data = make_large_list_data("F0JUMP", 250);
+        // Pre-select row 180 BEFORE the list has ever been opened or rendered.
+        cx.update(|cx| {
+            select_list_record("F0JUMP", "R180", &data, cx);
+            let st = panel_state("F0JUMP", cx);
+            assert_eq!(st.selected_record_id.as_deref(), Some("R180"));
+            assert_eq!(st.focused_row_id.as_deref(), Some("R180"));
+            assert_eq!(
+                st.pending_reveal_record.borrow().as_deref(),
+                Some("R180"),
+                "unopened list must defer reveal until first table_list.sync"
+            );
+        });
+
+        let data_for_view = data.clone();
+        let updates: Rc<RefCell<Vec<(String, ListCellInput)>>> = Rc::new(RefCell::new(Vec::new()));
+        let loaded_comments: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let win = cx.open_window(
+            gpui::size(gpui::px(900.), gpui::px(500.)),
+            move |window, cx| {
+                let host = cx.new(|_| LiveNavHost {
+                    data: data_for_view,
+                    fixtures: crate::fixtures::load(),
+                    updates,
+                    loaded_comments,
+                });
+                gpui_kit::base::Root::new(host, window, cx)
+            },
+        );
+        let mut vcx = VisualTestContext::from_window(win.into(), cx);
+
+        // First render syncs all 250 rows and immediately reveals R180.
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        vcx.read(|cx| {
+            let st = panel_state("F0JUMP", cx);
+            assert!(
+                st.pending_reveal_record.borrow().is_none(),
+                "pending_reveal_record must be consumed on first render"
+            );
+            assert_eq!(st.table_list.list_state.item_count(), 250);
+            assert!(
+                st.table_list.list_state.logical_scroll_top().item_ix >= 150,
+                "first render must scroll near row 180; got {:?}",
+                st.table_list.list_state.logical_scroll_top()
+            );
+        });
+        let row180 = vcx
+            .debug_bounds("list-live-row-180")
+            .expect("row 180 must be revealed and rendered on first render");
+        let vp = vcx.read(|cx| {
+            panel_state("F0JUMP", cx)
+                .table_list
+                .list_state
+                .viewport_bounds()
+        });
+        assert!(
+            row180.top() >= vp.top() - gpui::px(1.)
+                && row180.bottom() <= vp.bottom() + gpui::px(1.),
+            "row 180 ({row180:?}) must sit inside viewport ({vp:?}) on first render"
+        );
+        assert!(
+            vcx.debug_bounds("list-live-row-0").is_none(),
+            "off-screen row 0 must be virtualized out when row 180 is revealed"
+        );
+        assert!(
+            vcx.debug_bounds("list-live-detail").is_some(),
+            "detail drawer for pre-selected R180 must render"
+        );
+
+        // Selecting another row once the list is already synced reveals immediately without pending state.
+        vcx.update(|window, cx| {
+            select_list_record("F0JUMP", "R20", &data, cx);
+            assert!(
+                panel_state("F0JUMP", cx)
+                    .pending_reveal_record
+                    .borrow()
+                    .is_none(),
+                "already-synced list must reveal immediately without setting pending_reveal_record"
+            );
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("list-live-row-20").is_some(),
+            "row 20 must be revealed after jumping on an already-opened list"
+        );
+        assert!(
+            vcx.debug_bounds("list-live-row-180").is_none(),
+            "previous row 180 must be virtualized out after jumping to row 20"
+        );
+
+        vcx.update(|_, cx| clear_ui_store(cx));
     }
 }

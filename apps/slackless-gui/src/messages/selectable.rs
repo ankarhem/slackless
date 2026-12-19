@@ -1547,17 +1547,19 @@ impl Element for SelectableParagraph {
             self.paint_app_icon(layout, ix, mask, window, cx);
         }
         // Selectable text takes the text cursor, as in Slack; links switch it to a hand.
-        // Guard `index_for_position` behind `!self.links.is_empty()` and a fast `bounds.contains`
-        // check, and compute the hovered link index once for both cursor style and `paint_links`.
-        let mouse_pos = window.mouse_position();
-        let hovered_link = if !self.links.is_empty()
-            && bounds.contains(&mouse_pos)
-            && prep.hitbox.is_hovered(window)
-        {
-            layout
-                .index_for_position(mouse_pos)
-                .ok()
-                .and_then(|ix| self.links.iter().position(|(range, _)| range.contains(&ix)))
+        // Guard `mouse_position` and `index_for_position` behind `!self.links.is_empty()` and a
+        // fast `bounds.contains` check, computing the hovered link index once for both cursor
+        // style and `paint_links`.
+        let hovered_link = if !self.links.is_empty() {
+            let mouse_pos = window.mouse_position();
+            if bounds.contains(&mouse_pos) && prep.hitbox.is_hovered(window) {
+                layout
+                    .index_for_position(mouse_pos)
+                    .ok()
+                    .and_then(|ix| self.links.iter().position(|(range, _)| range.contains(&ix)))
+            } else {
+                None
+            }
         } else {
             None
         };
