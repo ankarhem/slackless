@@ -63,7 +63,7 @@ pub(super) enum LoopExit {
     Fatal(HuddleError),
 }
 
-const MAX_RECONNECTS: u32 = 3;
+pub(super) const MAX_RECONNECTS: u32 = 3;
 
 /// Classify a signaling/handshake failure: on reconnect attempts (`attempt > 0`), treat transient
 /// network/signaling/WebRTC errors as retryable `Reconnect` so retries #2 and #3 actually run.

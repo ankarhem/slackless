@@ -51,12 +51,17 @@ pub(super) struct HandshakeResult<S, R, M> {
 /// handshake fails or is cancelled before ownership is transferred to `HandshakeResult`.
 struct AudioStartGuard<M: MediaDevices + Send + 'static> {
     handle: Option<tokio::task::JoinHandle<Result<M>>>,
+    cleanup_tx: Option<mpsc::UnboundedSender<tokio::task::JoinHandle<()>>>,
 }
 
 impl<M: MediaDevices + Send + 'static> AudioStartGuard<M> {
-    fn new(handle: tokio::task::JoinHandle<Result<M>>) -> Self {
+    fn new(
+        handle: tokio::task::JoinHandle<Result<M>>,
+        cleanup_tx: Option<mpsc::UnboundedSender<tokio::task::JoinHandle<()>>>,
+    ) -> Self {
         Self {
             handle: Some(handle),
+            cleanup_tx,
         }
     }
 
@@ -75,6 +80,7 @@ impl<M: MediaDevices + Send + 'static> AudioStartGuard<M> {
             ))));
         };
         self.handle = None;
+        self.cleanup_tx = None;
         match res {
             Ok(Ok(media)) => Ok(media),
             Ok(Err(e)) => Err(LoopExit::Fatal(e)),
@@ -95,6 +101,7 @@ impl<M: MediaDevices + Send + 'static> AudioStartGuard<M> {
             return;
         };
         self.handle = None;
+        self.cleanup_tx = None;
         if let Ok(Ok(mut media)) = res {
             media.stop_audio().await;
         }
@@ -108,11 +115,14 @@ impl<M: MediaDevices + Send + 'static> Drop for AudioStartGuard<M> {
         if let Some(handle) = self.handle.take()
             && let Ok(rt) = tokio::runtime::Handle::try_current()
         {
-            rt.spawn(async move {
+            let cleanup_handle = rt.spawn(async move {
                 if let Ok(Ok(mut media)) = handle.await {
                     media.stop_audio().await;
                 }
             });
+            if let Some(tx) = self.cleanup_tx.take() {
+                let _ = tx.send(cleanup_handle);
+            }
         }
     }
 }
@@ -333,12 +343,15 @@ pub(super) async fn perform_handshake_with_cleanup<F: SessionFactory>(
     // in parallel with WebRTC ICE gathering & Chime SUBSCRIBE/SUBSCRIBE_ACK so the ~1.5s audio
     // unit startup overlaps completely with network signaling!
     let shared = AudioSharedState::from_config(config);
-    let audio_guard = AudioStartGuard::new(factory.spawn_audio_start(
-        config.clone(),
-        shared.clone(),
-        outbound_opus_tx,
-        inbound_opus_rx,
-    ));
+    let audio_guard = AudioStartGuard::new(
+        factory.spawn_audio_start(
+            config.clone(),
+            shared.clone(),
+            outbound_opus_tx,
+            inbound_opus_rx,
+        ),
+        cleanup_tx.clone(),
+    );
 
     let (cam_fb_tx, cam_fb_rx) = mpsc::unbounded_channel::<VideoSenderFeedback>();
     let backend = platform_backend();

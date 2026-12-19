@@ -90,6 +90,7 @@ impl<B: Backend> Core<B> {
                         let ctx = self.ctx();
                         let stealth_mode = Arc::clone(&self.stealth_mode);
                         let offline_flush_lock = Arc::clone(&self.offline_flush_lock);
+                        let sections_order = Arc::clone(&self.sections_order);
                         let emitted_zero = !in_mem.is_empty();
                         self.tasks.spawn(async move {
                             let _guard = offline_flush_lock.lock().await;
@@ -126,6 +127,7 @@ impl<B: Backend> Core<B> {
                                 Self::run_queued_mutations_batch(
                                     ctx,
                                     stealth_mode,
+                                    sections_order,
                                     combined,
                                     false,
                                 )
@@ -619,32 +621,8 @@ impl<B: Backend> Core<B> {
             let snapshot_changed = with_store(&ctx.store, move |s| {
                 let before = s.conversation(&ws2, &fresh.id)?;
                 if let Some(ref stored) = before {
-                    let current_read_state = (
-                        stored.last_read.clone(),
-                        stored.unread_count,
-                        stored.unread_count_display,
-                    );
-                    let read_state_changed_in_flight = current_read_state != pre_fetch_read_state;
-                    let stored_last_read_is_newer = stored
-                        .last_read
-                        .as_ref()
-                        .zip(fresh.last_read.as_ref())
-                        .is_some_and(|(stored_lr, fresh_lr)| stored_lr > fresh_lr);
-                    let stored_latest_is_newer = stored
-                        .latest
-                        .as_ref()
-                        .zip(fresh.latest.as_ref())
-                        .is_some_and(|(stored_latest, fresh_latest)| {
-                            stored_latest.ts() > fresh_latest.ts()
-                        });
-                    if read_state_changed_in_flight || stored_last_read_is_newer {
-                        fresh.last_read = None;
-                        fresh.unread_count = None;
-                        fresh.unread_count_display = None;
-                    } else if stored_latest_is_newer {
-                        fresh.unread_count = None;
-                        fresh.unread_count_display = None;
-                    }
+                    let read_state_changed_in_flight = read_state(stored) != pre_fetch_read_state;
+                    preserve_newer_read_state(stored, &mut fresh, read_state_changed_in_flight);
                 }
                 s.merge_conversation(&ws2, &fresh)?;
                 let after = s.conversation(&ws2, &fresh.id)?;
@@ -915,6 +893,7 @@ pub(super) fn posted_message(event: &SlackEvent) -> Option<(ChannelId, Box<Messa
                 | MessageSubtype::MeMessage
                 | MessageSubtype::FileShare
                 | MessageSubtype::ThreadBroadcast
+                | MessageSubtype::ReplyBroadcast
         ),
     };
     posted.then(|| Some((message.channel.clone()?, message.clone())))?
@@ -1237,8 +1216,9 @@ mod tests {
     async fn reconnect_offline_flush_preserves_fifo_when_newer_mutation_queued_while_waiting() {
         let backend = RegressionBackend::default();
         let ws = TeamId::from("T1");
-        let ch = ChannelId::from("C1");
-        let ch_sentinel = ChannelId::from("C2");
+        let ch1 = ChannelId::from("C1");
+        let ch2 = ChannelId::from("C2");
+        let ch_sentinel = ChannelId::from("C3");
         let ts1 = Ts::from("1700000100.000100");
         let ts2 = Ts::from("1700000200.000100");
         let ts3 = Ts::from("1700000300.000100");
@@ -1251,7 +1231,7 @@ mod tests {
 
         // Queue older mutation (#1) in SQLite `offline_queue`.
         core.handle(Command::Messaging(MessagingCommand::MarkRead {
-            channel: ch.clone(),
+            channel: ch1.clone(),
             ts: ts1.clone(),
         }))
         .await;
@@ -1271,7 +1251,7 @@ mod tests {
         }))
         .await;
         core.handle(Command::Messaging(MessagingCommand::MarkRead {
-            channel: ch.clone(),
+            channel: ch2.clone(),
             ts: ts2.clone(),
         }))
         .await;
@@ -1333,7 +1313,7 @@ mod tests {
             .clone();
         assert_eq!(
             marks,
-            vec![(ch.clone(), ts1), (ch, ts2), (ch_sentinel, ts3)],
+            vec![(ch1, ts1), (ch2, ts2), (ch_sentinel, ts3)],
             "reconnect flush must preserve strict ascending SQLite FIFO order without duplicates"
         );
         core.shutdown().await;

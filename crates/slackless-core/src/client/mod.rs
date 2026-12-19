@@ -874,6 +874,46 @@ impl<B: Backend> Core<B> {
     }
 }
 
+pub(super) type ReadState = (Option<Ts>, Option<u32>, Option<u32>);
+
+pub(super) fn read_state(conv: &crate::types::Conversation) -> ReadState {
+    (
+        conv.last_read.clone(),
+        conv.unread_count,
+        conv.unread_count_display,
+    )
+}
+
+/// Strip stale read-cursor and unread-count fields from an incoming conversation snapshot
+/// (`conversations.info`, `client.userBoot`, `client.dms`) before merging into `stored`, so a
+/// delayed snapshot never rewinds a strictly newer local/RTM `last_read`, clobbers an in-flight
+/// read-state change (including explicit Mark Unread), or overwrites unread counts after a newer
+/// message arrived.
+pub(super) fn preserve_newer_read_state(
+    stored: &crate::types::Conversation,
+    fresh: &mut crate::types::Conversation,
+    read_state_changed_in_flight: bool,
+) {
+    let stored_last_read_is_newer = stored
+        .last_read
+        .as_ref()
+        .zip(fresh.last_read.as_ref())
+        .is_some_and(|(stored_lr, fresh_lr)| stored_lr > fresh_lr);
+    let stored_latest_is_newer = stored
+        .latest
+        .as_ref()
+        .zip(fresh.latest.as_ref())
+        .is_some_and(|(stored_latest, fresh_latest)| stored_latest.ts() > fresh_latest.ts());
+    if read_state_changed_in_flight || stored_last_read_is_newer {
+        fresh.last_read = None;
+        fresh.unread_count = None;
+        fresh.unread_count_display = None;
+    } else if stored_latest_is_newer {
+        fresh.unread_count = None;
+        fresh.unread_count_display = None;
+    }
+}
+
 pub(super) fn spawn_tracked<F>(
     tasks: &TaskTracker,
     events: &Emitter,
@@ -966,14 +1006,18 @@ pub(in crate::client) mod regression_test_support {
 
     #[derive(Default)]
     pub(crate) struct RegressionState {
+        pub user_boot: Option<UserBoot>,
+        pub dm_list: Option<Vec<Conversation>>,
         pub cloud_drafts: Vec<CloudDraft>,
         pub mark_calls: Vec<(ChannelId, Ts)>,
+        pub fail_next_mark_read: Option<ApiError>,
         pub mark_all_read_calls: usize,
         pub counts: ClientCounts,
         pub save_file_calls: Vec<(String, Option<u64>)>,
         pub save_file_error: Option<String>,
         pub saved_update_calls: Vec<SavedUpdateCall>,
         pub posted_messages: Vec<(ChannelId, String)>,
+        pub on_post_message: Option<Arc<dyn Fn() + Send + Sync>>,
         pub reaction_events: Vec<(&'static str, ChannelId, Ts, String)>,
         pub reaction_gate: Option<Arc<tokio::sync::Notify>>,
         pub fail_next_add_reaction_transient: bool,
@@ -992,6 +1036,9 @@ pub(in crate::client) mod regression_test_support {
 
     impl WorkspaceBackend for RegressionBackend {
         async fn user_boot(&self) -> api::Result<UserBoot> {
+            if let Some(boot) = self.state.lock().unwrap().user_boot.clone() {
+                return Ok(boot);
+            }
             self.inner.user_boot().await
         }
         async fn counts(&self) -> api::Result<ClientCounts> {
@@ -1007,6 +1054,9 @@ pub(in crate::client) mod regression_test_support {
             self.inner.custom_emoji().await
         }
         async fn dm_list(&self) -> api::Result<Vec<Conversation>> {
+            if let Some(dms) = self.state.lock().unwrap().dm_list.clone() {
+                return Ok(dms);
+            }
             self.inner.dm_list().await
         }
         async fn channel_memberships(&self) -> api::Result<Vec<Conversation>> {
@@ -1058,10 +1108,16 @@ pub(in crate::client) mod regression_test_support {
             _broadcast: bool,
             client_msg_id: Option<String>,
         ) -> api::Result<PostedMessage> {
-            let mut st = self.state.lock().unwrap();
-            let seq = st.posted_messages.len() + 1;
-            st.posted_messages
-                .push((channel.clone(), content.text.clone()));
+            let (seq, hook) = {
+                let mut st = self.state.lock().unwrap();
+                let seq = st.posted_messages.len() + 1;
+                st.posted_messages
+                    .push((channel.clone(), content.text.clone()));
+                (seq, st.on_post_message.take())
+            };
+            if let Some(hook) = hook {
+                hook();
+            }
             let ts = Ts::from(format!("1700000{seq:03}.000100").as_str());
             Ok(PostedMessage {
                 channel,
@@ -1134,7 +1190,11 @@ pub(in crate::client) mod regression_test_support {
             self.inner.activity_archive(entries).await
         }
         async fn mark_read(&self, channel: ChannelId, ts: Ts) -> api::Result<()> {
-            self.state.lock().unwrap().mark_calls.push((channel, ts));
+            let mut st = self.state.lock().unwrap();
+            st.mark_calls.push((channel, ts));
+            if let Some(err) = st.fail_next_mark_read.take() {
+                return Err(err);
+            }
             Ok(())
         }
         async fn mark_thread_read(

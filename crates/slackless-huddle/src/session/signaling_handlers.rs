@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use slackless_types::UserId;
 
@@ -36,6 +36,7 @@ pub(super) async fn handle_signal_frame<R: RtcController, S: SignalSink, M: Medi
     peer: &R,
     signal: &mut S,
     state: &mut SessionRuntime<'_, M>,
+    ever_connected: bool,
 ) -> Option<LoopExit> {
     // Check server error BEFORE `Type::Leave` / `frame.leave` because Chime often pairs an
     // `SdkErrorFrame` (4xx fatal or 5xx transient) with `Type::Leave`.
@@ -50,7 +51,7 @@ pub(super) async fn handle_signal_frame<R: RtcController, S: SignalSink, M: Medi
         } else {
             LoopExit::Reconnect {
                 err: protocol_err,
-                was_connected: true,
+                was_connected: ever_connected,
             }
         });
     }
@@ -122,15 +123,22 @@ pub(super) async fn handle_signal_frame<R: RtcController, S: SignalSink, M: Medi
                     },
                 );
                 if let Err(err) = apply_res {
-                    tracing::error!(%err, "renegotiation set_remote_answer failed");
-                } else {
-                    // Only advance XOR-diff baseline once the peer actually applied the answer
-                    // (keep the raw Chime SDP string so future XOR diffs match byte-for-byte).
-                    state.last_sdp_answer = Some(answer);
+                    tracing::error!(%err, "renegotiation set_remote_answer failed; reconnecting");
+                    return Some(LoopExit::Reconnect {
+                        err,
+                        was_connected: ever_connected,
+                    });
                 }
+                // Only advance XOR-diff baseline once the peer actually applied the answer
+                // (keep the raw Chime SDP string so future XOR diffs match byte-for-byte).
+                state.last_sdp_answer = Some(answer);
             }
             Err(err) => {
-                tracing::error!(%err, "renegotiation decode_sdp_answer failed");
+                tracing::error!(%err, "renegotiation decode_sdp_answer failed; reconnecting");
+                return Some(LoopExit::Reconnect {
+                    err,
+                    was_connected: ever_connected,
+                });
             }
         }
         if state.pending_resubscribe || state.pending_camera_resubscribe {
@@ -356,10 +364,7 @@ pub(super) async fn apply_index_frame<R: RtcController, S: SignalSink, M: MediaD
         // `REMOTE_VIDEO_UPDATE` while a SUBSCRIBE is in flight) so an incoming `SUBSCRIBE_ACK`
         // always has `state.remote_sources` intact when building `mid_to_ssrc` for SDP
         // normalization.
-        if state
-            .subscribe_in_flight
-            .is_some_and(|t| t.elapsed() < SUBSCRIBE_IN_FLIGHT_TIMEOUT)
-        {
+        if state.subscribe_in_flight.is_some() {
             state.pending_resubscribe = true;
             state.active_remote_tiles = next_tiles;
             return;
@@ -424,7 +429,7 @@ pub(super) async fn apply_index_frame<R: RtcController, S: SignalSink, M: MediaD
                             if let Err(err) = signal.send_frame(&sub_f).await {
                                 tracing::error!(%err, "failed to send renegotiation SUBSCRIBE");
                             } else {
-                                state.subscribe_in_flight = Some(Instant::now());
+                                state.subscribe_in_flight = Some(tokio::time::Instant::now());
                                 state.remote_sources = paired.clone();
                                 if let Ok(mut rt) = state.vdec_routing.lock() {
                                     rt.remote_sources = paired;
@@ -841,6 +846,7 @@ mod tests {
                 &rtc,
                 &mut sig,
                 &mut rt,
+                true,
             )
             .await;
             assert!(exit.is_none());
@@ -912,6 +918,7 @@ mod tests {
                 &rtc,
                 &mut sig,
                 &mut rt,
+                true,
             )
             .await;
             assert!(exit.is_none());
@@ -977,6 +984,7 @@ mod tests {
                 &rtc,
                 &mut sig,
                 &mut rt,
+                true,
             )
             .await;
             assert!(exit.is_none());

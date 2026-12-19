@@ -188,23 +188,34 @@ impl<B: Backend> OutboxFlush<B> {
                         if already_delivered {
                             let id = item.id;
                             let ws = self.ctx.workspace.clone();
-                            if let Ok(all) = with_store(&self.ctx.store, move |s| {
+                            match with_store(&self.ctx.store, move |s| {
                                 s.delete_outbox_item(id)?;
                                 s.list_outbox(&ws)
                             })
                             .await
                             {
-                                self.delivered_ids
-                                    .lock()
-                                    .unwrap_or_else(PoisonError::into_inner)
-                                    .remove(&id);
-                                self.ctx.events.emit(Event::OutboxUpdated(all));
+                                Ok(all) => {
+                                    self.delivered_ids
+                                        .lock()
+                                        .unwrap_or_else(PoisonError::into_inner)
+                                        .remove(&id);
+                                    self.ctx.events.emit(Event::OutboxUpdated(all));
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        id,
+                                        %err,
+                                        "failed to delete previously delivered outbox item; will retry cleanup"
+                                    );
+                                    outcome = Flush::RetryLater;
+                                }
                             }
                             continue;
                         }
-                        outcome =
+                        let item_outcome =
                             deliver_claimed_outbox_item(&self.ctx, &self.delivered_ids, item).await;
-                        if outcome != Flush::Proceed {
+                        if item_outcome != Flush::Proceed {
+                            outcome = item_outcome;
                             break;
                         }
                     }
@@ -238,19 +249,29 @@ impl<B: Backend> OutboxFlush<B> {
             if already_delivered {
                 let id = item.id;
                 let ws = self.ctx.workspace.clone();
-                if let Ok(all) = with_store(&self.ctx.store, move |s| {
+                match with_store(&self.ctx.store, move |s| {
                     s.delete_outbox_item(id)?;
                     s.list_outbox(&ws)
                 })
                 .await
                 {
-                    self.delivered_ids
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .remove(&id);
-                    self.ctx.events.emit(Event::OutboxUpdated(all));
+                    Ok(all) => {
+                        self.delivered_ids
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .remove(&id);
+                        self.ctx.events.emit(Event::OutboxUpdated(all));
+                        Flush::Proceed
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            id,
+                            %err,
+                            "failed to delete previously delivered outbox item; will retry cleanup"
+                        );
+                        Flush::RetryLater
+                    }
                 }
-                Flush::Proceed
             } else {
                 deliver_claimed_outbox_item(&self.ctx, &self.delivered_ids, item).await
             }
@@ -339,6 +360,10 @@ impl QueuedMutation {
                 channel: channel.clone(),
                 ts: ts.clone(),
             }),
+            MessagingCommand::MarkUnread { channel, ts } => Some(Self::MarkUnread {
+                channel: channel.clone(),
+                ts: ts.clone(),
+            }),
             _ => None,
         }
     }
@@ -414,18 +439,22 @@ pub(in crate::client) fn migrate_legacy_offline_sends(
             continue;
         };
         let payload_json = payload.encode();
-        store.enqueue_outbox(
-            workspace,
-            &NewOutboxItem {
-                channel_id: &channel,
-                thread_ts: thread_ts.as_ref(),
-                kind: payload.kind(),
-                payload_json: &payload_json,
-                last_error: None,
-            },
-        )?;
-        store.delete_offline(workspace, id)?;
-        moved += 1;
+        if store
+            .migrate_offline_to_outbox(
+                workspace,
+                id,
+                &NewOutboxItem {
+                    channel_id: &channel,
+                    thread_ts: thread_ts.as_ref(),
+                    kind: payload.kind(),
+                    payload_json: &payload_json,
+                    last_error: None,
+                },
+            )?
+            .is_some()
+        {
+            moved += 1;
+        }
     }
     Ok(moved)
 }
@@ -658,22 +687,14 @@ async fn deliver_claimed_outbox_item<B: Backend>(
                 }
             }
             if !deleted {
-                // Never leave a confirmed-delivered item in `'sending'`, because the next
-                // `OutboxFlush::run` resets `'sending'` back to `'pending'` and would replay it
-                // as a duplicate.
-                let ws = ctx.workspace.clone();
-                if let Ok(all) = with_store(&ctx.store, move |s| {
-                    s.mark_outbox_failed(id, "delivered; failed to delete outbox row")?;
-                    s.list_outbox(&ws)
-                })
-                .await
-                {
-                    ctx.events.emit(Event::OutboxUpdated(all));
-                }
+                // Delivery succeeded on Slack, so NEVER mark the row `'failed'` (which would
+                // invite a duplicate Retry). Record `id` in `delivered_ids` and schedule a
+                // backoff re-flush so the next pass deletes the row without re-sending.
                 delivered_ids
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .insert(id);
+                return Flush::RetryLater;
             }
             Flush::Proceed
         }
@@ -768,7 +789,7 @@ impl<B: Backend> Core<B> {
             }
             return true;
         }
-        if let Some(mut mutation) = QueuedMutation::from_command(command) {
+        if let Some(mutation) = QueuedMutation::from_command(command) {
             // Defense-in-depth: never persist read receipts while Stealth Mode is enabled.
             if self.stealth_mode.load(Ordering::Relaxed)
                 && matches!(
@@ -778,46 +799,31 @@ impl<B: Backend> Core<B> {
             {
                 return true;
             }
-            if let QueuedMutation::MarkRead {
-                ref channel,
-                ref ts,
-            } = mutation
+            let channel = match &mutation {
+                QueuedMutation::MarkRead { channel, .. }
+                | QueuedMutation::MarkUnread { channel, .. } => channel.clone(),
+            };
+            // Bump per-channel read-cursor sequence before writing to SQLite so any
+            // already-in-flight online `conversations.mark` sees `is_superseded` and does not
+            // overwrite or prune this newer offline read marker.
+            let seq = self.mark_read_seq.fetch_add(1, Ordering::AcqRel) + 1;
             {
-                // Detect explicit "Mark Unread" rewinds at enqueue time by comparing against the
-                // latest queued cursor for this channel (or the stored conversation's `last_read`)
-                // so reconnect flush does not discard the rewind as stale.
-                let queued_cursor = self.offline_queue.iter().rev().find_map(|(_, m)| match m {
-                    QueuedMutation::MarkRead { channel: ch, ts }
-                    | QueuedMutation::MarkUnread { channel: ch, ts }
-                        if ch == channel =>
-                    {
-                        Some(ts.clone())
-                    }
-                    _ => None,
-                });
-                let effective_cursor = match queued_cursor {
-                    Some(cur) => Some(cur),
-                    None => {
-                        let (ws_chk, ch_chk) = (self.workspace.clone(), channel.clone());
-                        with_store(&self.store, move |s| {
-                            Ok(s.conversation(&ws_chk, &ch_chk)?
-                                .and_then(|conv| conv.last_read))
-                        })
-                        .await
-                        .ok()
-                        .flatten()
-                    }
-                };
-                if effective_cursor.as_ref().is_some_and(|cur| ts < cur) {
-                    mutation = QueuedMutation::MarkUnread {
-                        channel: channel.clone(),
-                        ts: ts.clone(),
-                    };
-                }
+                self.mark_read_latest
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(channel.clone(), seq);
             }
+            self.offline_queue.retain(|(_, existing)| match existing {
+                QueuedMutation::MarkRead { channel: ch, .. }
+                | QueuedMutation::MarkUnread { channel: ch, .. } => ch != &channel,
+            });
             let payload = serde_json::to_string(&mutation).unwrap_or_default();
             let ws = self.workspace.clone();
-            let id = match with_store(&self.store, move |s| s.enqueue_offline(&ws, &payload)).await
+            let ch_db = channel.clone();
+            let id = match with_store(&self.store, move |s| {
+                s.replace_offline_read_marker_for_channel(&ws, &ch_db, &payload)
+            })
+            .await
             {
                 Ok(id) => id,
                 Err(err) => {
@@ -860,6 +866,27 @@ impl<B: Backend> Core<B> {
     /// attempts delivery immediately under the serialized flush lock (preserving FIFO order if an
     /// earlier active item exists for the same `(channel, thread_ts)`).
     pub(super) async fn retry_outbox_item(&mut self, id: i64) {
+        let already_delivered = self
+            .outbox_delivered_ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&id);
+        if already_delivered {
+            let ws = self.workspace.clone();
+            if let Ok(all) = with_store(&self.store, move |s| {
+                s.delete_outbox_item(id)?;
+                s.list_outbox(&ws)
+            })
+            .await
+            {
+                self.outbox_delivered_ids
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&id);
+                self.events.emit(Event::OutboxUpdated(all));
+            }
+            return;
+        }
         let ws = self.workspace.clone();
         let item = match with_store(&self.store, move |s| s.get_outbox_item(id)).await {
             Ok(Some(item)) if item.workspace_id == ws => item,
@@ -946,6 +973,10 @@ impl<B: Backend> Core<B> {
         .await
         {
             Ok(Some(all)) => {
+                self.outbox_delivered_ids
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&id);
                 self.events.emit(Event::OutboxUpdated(all));
             }
             Ok(None) => {}
@@ -1009,6 +1040,7 @@ impl<B: Backend> Core<B> {
         let ctx = self.ctx();
         let stealth_mode = Arc::clone(&self.stealth_mode);
         let offline_flush_lock = Arc::clone(&self.offline_flush_lock);
+        let sections_order = Arc::clone(&self.sections_order);
         self.tasks.spawn(async move {
             let _guard = offline_flush_lock.lock().await;
             let ws = ctx.workspace.clone();
@@ -1024,20 +1056,80 @@ impl<B: Backend> Core<B> {
             if still_pending.is_empty() {
                 return;
             }
-            Self::run_queued_mutations_batch(ctx, stealth_mode, still_pending, emit_zero_on_empty)
-                .await;
+            Self::run_queued_mutations_batch(
+                ctx,
+                stealth_mode,
+                sections_order,
+                still_pending,
+                emit_zero_on_empty,
+            )
+            .await;
         });
     }
 
     pub(in crate::client) async fn run_queued_mutations_batch(
         ctx: TaskCtx<B>,
         stealth_mode: Arc<AtomicBool>,
+        sections_order: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
         queued: Vec<(i64, QueuedMutation)>,
         emit_zero_on_empty: bool,
     ) {
         let mut stopped_or_failed = false;
         for (id, mutation) in queued {
             let summary = mutation.summary();
+            // Serialize replayed read markers through `sections_order` so an offline flush cannot
+            // race with an online `MarkRead` / `MarkUnread` / `MarkAllRead`. Lock ordering stays
+            // strictly acyclic (`offline_flush_lock` -> `sections_order` -> `store`).
+            let _sections_done = if matches!(
+                mutation,
+                QueuedMutation::MarkRead { .. } | QueuedMutation::MarkUnread { .. }
+            ) {
+                let (done, finished) = tokio::sync::oneshot::channel::<()>();
+                let previous = {
+                    sections_order
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .replace(finished)
+                };
+                if let Some(previous) = previous {
+                    let _ = previous.await;
+                }
+                Some(done)
+            } else {
+                None
+            };
+            if id > 0 {
+                let ws = ctx.workspace.clone();
+                match with_store(&ctx.store, move |s| s.offline_exists(&ws, id)).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        tracing::debug!(
+                            id,
+                            "skipping offline mutation already deleted or superseded in SQLite"
+                        );
+                        continue;
+                    }
+                    Err(CoreError::Cancelled) => {
+                        stopped_or_failed = true;
+                        break;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            id,
+                            %err,
+                            "failed to verify offline mutation existence before replay"
+                        );
+                        stopped_or_failed = true;
+                        ctx.events
+                            .emit(Event::OfflineMutationFailed(FailedMutation {
+                                id,
+                                summary,
+                                error: err.to_string(),
+                            }));
+                        continue;
+                    }
+                }
+            }
             let outcome = Self::execute_queued_mutation(&ctx, &stealth_mode, mutation).await;
             match outcome {
                 Ok(()) => {
@@ -1173,7 +1265,7 @@ mod tests {
         .await;
 
         // 1. Mark Unread on C1 (rewind T100 -> T49) while offline.
-        core.handle(Command::Messaging(MessagingCommand::MarkRead {
+        core.handle(Command::Messaging(MessagingCommand::MarkUnread {
             channel: c1.clone(),
             ts: Ts::from("1700000049.000100"),
         }))
@@ -1299,6 +1391,323 @@ mod tests {
             .map(|(_, text)| text.clone())
             .collect();
         assert_eq!(posted, vec!["first".to_owned(), "second".to_owned()]);
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn failed_offline_mark_unread_superseded_by_online_mark_read_is_not_replayed_on_reconnect()
+     {
+        let backend = RegressionBackend::default();
+        let ws = TeamId::from("T1");
+        let c1 = ChannelId::from("C1");
+        let c2 = ChannelId::from("C2");
+        let t100 = Ts::from("1700000100.000100");
+        let t150 = Ts::from("1700000150.000100");
+        let t200 = Ts::from("1700000200.000100");
+        let t300 = Ts::from("1700000300.000100");
+        let (mut core, store, _rx) = new_core(backend.clone()).await;
+
+        store
+            .lock()
+            .unwrap()
+            .upsert_conversation(
+                &ws,
+                &Conversation {
+                    id: c1.clone(),
+                    last_read: Some(t150),
+                    latest: Some(Latest::Ts(t200.clone())),
+                    unread_count_display: Some(1),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // 1. Go offline and queue MarkUnread(C1, T100).
+        core.on_rtm(RtmEvent::State(ConnectionState::Disconnected {
+            reason: "offline".into(),
+        }))
+        .await;
+        core.handle(Command::Messaging(MessagingCommand::MarkUnread {
+            channel: c1.clone(),
+            ts: t100.clone(),
+        }))
+        .await;
+        assert_eq!(store.lock().unwrap().list_offline(&ws).unwrap().len(), 1);
+
+        // 2. Reconnect #1 fails transiently: MarkUnread stays persisted in SQLite offline_queue.
+        backend.state.lock().unwrap().fail_next_mark_read = Some(ApiError::Status {
+            status: 503,
+            body: "unavailable".into(),
+        });
+        core.on_rtm(RtmEvent::State(ConnectionState::Connected {
+            fast_reconnect: false,
+        }))
+        .await;
+        wait_until("failed reconnect #1 attempted MarkUnread", || {
+            backend.state.lock().unwrap().mark_calls.len() == 1
+        })
+        .await;
+        assert_eq!(
+            store.lock().unwrap().list_offline(&ws).unwrap().len(),
+            1,
+            "failed MarkUnread remains in SQLite after reconnect #1"
+        );
+
+        // 3. Online MarkRead(C1, T200) succeeds and must prune the superseded offline MarkUnread.
+        core.handle(Command::Messaging(MessagingCommand::MarkRead {
+            channel: c1.clone(),
+            ts: t200.clone(),
+        }))
+        .await;
+        wait_until(
+            "online MarkRead persisted and cleared offline MarkUnread",
+            || {
+                store
+                    .lock()
+                    .unwrap()
+                    .conversation(&ws, &c1)
+                    .unwrap()
+                    .and_then(|c| c.last_read)
+                    == Some(t200.clone())
+                    && store.lock().unwrap().list_offline(&ws).unwrap().is_empty()
+            },
+        )
+        .await;
+
+        // 4. Flap offline, queue sentinel MarkRead(C2, T300), and reconnect #2:
+        //    the old MarkUnread(C1, T100) must NOT replay and C1 must remain at T200.
+        core.on_rtm(RtmEvent::State(ConnectionState::Disconnected {
+            reason: "flap".into(),
+        }))
+        .await;
+        core.handle(Command::Messaging(MessagingCommand::MarkRead {
+            channel: c2.clone(),
+            ts: t300.clone(),
+        }))
+        .await;
+        core.on_rtm(RtmEvent::State(ConnectionState::Connected {
+            fast_reconnect: false,
+        }))
+        .await;
+        wait_until("reconnect #2 flushed sentinel", || {
+            store.lock().unwrap().list_offline(&ws).unwrap().is_empty()
+                && backend.state.lock().unwrap().mark_calls.len() == 3
+        })
+        .await;
+
+        let calls = backend.state.lock().unwrap().mark_calls.clone();
+        assert_eq!(
+            calls,
+            vec![(c1.clone(), t100), (c1.clone(), t200.clone()), (c2, t300),],
+            "failed offline MarkUnread superseded by online MarkRead must not replay on reconnect #2"
+        );
+        let stored_c1 = store
+            .lock()
+            .unwrap()
+            .conversation(&ws, &c1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored_c1.last_read, Some(t200));
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn outbox_delivery_with_local_store_or_delete_failure_never_marks_failed_or_resends() {
+        use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+        let dir = std::env::temp_dir().join(format!(
+            "slackless-outbox-cleanup-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("outbox.sqlite");
+
+        let ws = TeamId::from("T1");
+        let c1 = ChannelId::from("C1");
+        let store: SharedStore = Arc::new(Mutex::new(Store::open(&db_path).expect("open store")));
+        let item_id = {
+            let mut s = store.lock().unwrap();
+            let payload = OutboxPayload::Message {
+                content: MessageContent::plain("send once only"),
+                client_msg_id: Some("cid-once".into()),
+            };
+            s.enqueue_outbox(
+                &ws,
+                &NewOutboxItem {
+                    channel_id: &c1,
+                    thread_ts: None,
+                    kind: payload.kind(),
+                    payload_json: &payload.encode(),
+                    last_error: None,
+                },
+            )
+            .expect("enqueue outbox")
+            .id
+        };
+
+        let backend = RegressionBackend::default();
+        // Flip the shared store to read-only right after Slack accepts `post_message`, forcing
+        // both `upsert_message` AND all 3 `delete_outbox_item` attempts to fail.
+        let store_for_hook = Arc::clone(&store);
+        let path_for_hook = db_path.clone();
+        backend.state.lock().unwrap().on_post_message = Some(Arc::new(move || {
+            let ro = Store::open_read_only(&path_for_hook).expect("open read-only");
+            *store_for_hook.lock().unwrap() = ro;
+        }));
+
+        let (event_tx, _rx) = futures::channel::mpsc::unbounded();
+        let (media_tx, _media_rx) = futures::channel::mpsc::channel(HUDDLE_MEDIA_CHANNEL_CAPACITY);
+        let mut core = Core::new(
+            backend.clone(),
+            Arc::clone(&store),
+            ws.clone(),
+            Emitter(event_tx),
+            media_tx,
+        )
+        .await;
+
+        core.flush_outbox();
+        wait_until(
+            "post_message succeeded and recorded in delivered_ids",
+            || {
+                backend.state.lock().unwrap().posted_messages.len() == 1
+                    && core.outbox_delivered_ids.lock().unwrap().contains(&item_id)
+            },
+        )
+        .await;
+
+        // Restore write access to the database: row must NOT have been marked Failed.
+        *store.lock().unwrap() = Store::open(&db_path).expect("reopen writable");
+        let row = store
+            .lock()
+            .unwrap()
+            .get_outbox_item(item_id)
+            .expect("read outbox item")
+            .expect("row still present before cleanup flush");
+        assert_ne!(
+            row.status,
+            crate::store::OutboxStatus::Failed,
+            "already-posted outbox item must never be marked Failed when local store/delete fails"
+        );
+
+        // Next flush (or retry) must delete the row cleanly WITHOUT re-sending to Slack.
+        core.flush_outbox();
+        wait_until(
+            "cleanup flush deleted already-delivered outbox item",
+            || store.lock().unwrap().list_outbox(&ws).unwrap().is_empty(),
+        )
+        .await;
+        assert_eq!(
+            backend.state.lock().unwrap().posted_messages.len(),
+            1,
+            "already-posted outbox item must never be re-sent on cleanup flush"
+        );
+        assert!(
+            !core.outbox_delivered_ids.lock().unwrap().contains(&item_id),
+            "delivered_ids must be cleared once the outbox row is deleted"
+        );
+
+        core.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn run_queued_mutations_batch_skips_mark_unread_deleted_by_prior_online_mark_read() {
+        let backend = RegressionBackend::default();
+        let ws = TeamId::from("T1");
+        let c1 = ChannelId::from("C1");
+        let t50 = Ts::from("1700000050.000100");
+        let t200 = Ts::from("1700000200.000100");
+        let (mut core, store, _rx) = new_core(backend.clone()).await;
+
+        let offline_id = {
+            let mut s = store.lock().expect("store lock");
+            s.upsert_conversation(
+                &ws,
+                &Conversation {
+                    id: c1.clone(),
+                    last_read: Some(Ts::from("1700000100.000100")),
+                    latest: Some(Latest::Ts(t200.clone())),
+                    unread_count_display: Some(1),
+                    ..Default::default()
+                },
+            )
+            .expect("seed conv");
+            let payload = serde_json::to_string(&QueuedMutation::MarkUnread {
+                channel: c1.clone(),
+                ts: t50.clone(),
+            })
+            .expect("encode offline mark unread");
+            s.enqueue_offline(&ws, &payload)
+                .expect("enqueue offline mark unread")
+        };
+
+        // Hold `sections_order` so an online `MarkRead(C1, T200)` runs strictly ahead of the
+        // offline batch item when released.
+        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+        {
+            *core.sections_order.lock().expect("sections_order lock") = Some(gate_rx);
+        }
+
+        // Queue online `MarkRead(C1, T200)` on `sections_order`.
+        core.handle(Command::Messaging(MessagingCommand::MarkRead {
+            channel: c1.clone(),
+            ts: t200.clone(),
+        }))
+        .await;
+
+        // Start a batch that ALREADY snapshotted `offline_id` before `MarkRead(C1, T200)` ran.
+        let ctx = core.ctx();
+        let stealth = Arc::clone(&core.stealth_mode);
+        let sections_order = Arc::clone(&core.sections_order);
+        let batch_handle = tokio::spawn(Core::run_queued_mutations_batch(
+            ctx,
+            stealth,
+            sections_order,
+            vec![(
+                offline_id,
+                QueuedMutation::MarkUnread {
+                    channel: c1.clone(),
+                    ts: t50,
+                },
+            )],
+            true,
+        ));
+
+        // Release the gate: online `MarkRead(C1, T200)` runs first, deletes `offline_id`, and
+        // `run_queued_mutations_batch` must wait on `sections_order`, re-check `offline_exists`,
+        // and skip replaying the deleted `MarkUnread`.
+        let _ = gate_tx.send(());
+        batch_handle.await.expect("batch task finished");
+        wait_until("online MarkRead finished", || {
+            core.tasks.active_count() == 0
+        })
+        .await;
+
+        {
+            let calls = backend
+                .state
+                .lock()
+                .expect("backend lock")
+                .mark_calls
+                .clone();
+            assert_eq!(
+                calls,
+                vec![(c1.clone(), t200.clone())],
+                "superseded offline MarkUnread must be skipped once deleted by online MarkRead"
+            );
+        }
+        {
+            let s = store.lock().expect("store lock");
+            let conv = s
+                .conversation(&ws, &c1)
+                .expect("read conv")
+                .expect("conv exists");
+            assert_eq!(conv.last_read, Some(t200));
+            assert!(s.list_offline(&ws).expect("list offline").is_empty());
+        }
         core.shutdown().await;
     }
 }

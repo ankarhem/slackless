@@ -576,9 +576,13 @@ pub async fn walk_thread<S: HistorySink>(thread_ts: &Ts, sink: &mut S) -> Result
         let page = sink
             .fetch_replies(thread_ts.clone(), cursor.clone())
             .await?;
-        let next = page
-            .next_cursor
-            .filter(|next| seen_cursors.insert(next.clone()));
+        let next = match page.next_cursor {
+            // Paging on would loop, and stopping must not pass for the end of the thread.
+            Some(c) if !seen_cursors.insert(c.clone()) => {
+                return Err(ApiError::Slack("repeated_cursor".to_owned()).into());
+            }
+            next => next,
+        };
         stored += page.items.iter().filter(|m| &m.ts != thread_ts).count() as u64;
         sink.store_replies(page.items, fetched_at).await?;
         match next {
@@ -1339,7 +1343,11 @@ pub fn read_synced_spans(
 /// Slack refuses a thread for good (gone since, or out of reach): a retry would only fail
 /// again. A transient answer is not: whoever got it fails, unrecorded, so a later run retries.
 fn refused_for_good(err: &CoreError) -> bool {
-    matches!(err, CoreError::Api(api @ ApiError::Slack(_)) if !is_transient_send_error(api))
+    matches!(
+        err,
+        CoreError::Api(api @ ApiError::Slack(code))
+            if code != "repeated_cursor" && !is_transient_send_error(api)
+    )
 }
 
 /// Takes `other` into `map`, losing nothing either holds.
@@ -2154,9 +2162,17 @@ mod tests {
                 .any(|e| matches!(e, Event::Error(msg) if msg.contains("repeated_cursor")))
         );
 
-        bf.fetch_thread(ChannelId::from("C1"), Ts::from("6.0"))
+        let thread_err = bf
+            .fetch_thread(ChannelId::from("C1"), Ts::from("6.0"))
             .await
-            .unwrap();
+            .expect_err("repeated cursor in walk_thread must return an error");
+        assert!(
+            matches!(
+                thread_err,
+                CoreError::Api(ApiError::Slack(ref code)) if code == "repeated_cursor"
+            ),
+            "expected repeated_cursor error from walk_thread, got {thread_err:?}"
+        );
         assert_eq!(fake.reply_calls().len(), 2);
     }
 

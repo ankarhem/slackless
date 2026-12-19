@@ -333,6 +333,66 @@ impl Store {
         Ok(changed)
     }
 
+    /// Atomically move one legacy `offline_queue` row (`offline_id`) for `workspace` into `outbox`
+    /// inside a single `IMMEDIATE` transaction. Returns `Ok(None)` without inserting into `outbox`
+    /// if `offline_id` was already removed (e.g. by another process), and rolls back both operations
+    /// if either fails so a crash can never duplicate a send with a fresh `client_msg_id`.
+    pub fn migrate_offline_to_outbox(
+        &mut self,
+        workspace: &TeamId,
+        offline_id: i64,
+        item: &NewOutboxItem<'_>,
+    ) -> Result<Option<OutboxItem>> {
+        self.ensure_writable()?;
+        let now = now_epoch_secs();
+        let thread_ts = item.thread_ts.filter(|ts| !ts.as_str().is_empty());
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let deleted = {
+            let mut del =
+                tx.prepare_cached("DELETE FROM offline_queue WHERE workspace_id = ?1 AND id = ?2")?;
+            del.execute(params![workspace.as_str(), offline_id])?
+        };
+        if deleted == 0 {
+            tx.commit()?;
+            return Ok(None);
+        }
+        let id = {
+            let mut ins = tx.prepare_cached(
+                "INSERT INTO outbox
+                     (workspace_id, channel_id, thread_ts, kind, payload_json, status, attempts,
+                      last_error, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'pending', 0, ?6, ?7, ?7)",
+            )?;
+            ins.execute(params![
+                workspace.as_str(),
+                item.channel_id.as_str(),
+                thread_ts.map(Ts::as_str),
+                item.kind.as_str(),
+                item.payload_json,
+                item.last_error,
+                now,
+            ])?;
+            tx.last_insert_rowid()
+        };
+        tx.commit()?;
+        self.bump_message_revision();
+        Ok(Some(OutboxItem {
+            id,
+            workspace_id: workspace.clone(),
+            channel_id: item.channel_id.clone(),
+            thread_ts: thread_ts.cloned(),
+            kind: item.kind,
+            payload_json: item.payload_json.to_owned(),
+            status: OutboxStatus::Pending,
+            attempts: 0,
+            last_error: item.last_error.map(str::to_owned),
+            created_at: now,
+            updated_at: now,
+        }))
+    }
+
     /// Delete one outbox row after successful delivery or explicit user discard.
     pub fn delete_outbox_item(&mut self, id: i64) -> Result<bool> {
         self.ensure_writable()?;
@@ -375,5 +435,98 @@ impl Store {
         let (pending, failed): (i64, i64) =
             stmt.query_row(params![workspace.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok((pending.max(0) as usize, failed.max(0) as usize))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrate_offline_to_outbox_is_atomic_and_idempotent() {
+        let mut store = Store::open_in_memory().expect("open store");
+        let ws = TeamId::from("T1");
+        let ch = ChannelId::from("C1");
+
+        let legacy_id = store
+            .enqueue_offline(&ws, r#"{"SendMessage":{"channel":"C1"}}"#)
+            .expect("seed legacy row");
+        let item = NewOutboxItem {
+            channel_id: &ch,
+            thread_ts: None,
+            kind: OutboxKind::Message,
+            payload_json: r#"{"Message":{"content":{"text":"hi","blocks":[]},"client_msg_id":"cid-1"}}"#,
+            last_error: None,
+        };
+
+        // 1. If the outbox insert fails, the legacy offline_queue row must roll back intact.
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER fail_outbox_insert BEFORE INSERT ON outbox
+                 BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;",
+            )
+            .expect("install trigger");
+        assert!(
+            store
+                .migrate_offline_to_outbox(&ws, legacy_id, &item)
+                .is_err(),
+            "insert failure must error"
+        );
+        assert_eq!(
+            store.list_offline(&ws).expect("list offline").len(),
+            1,
+            "failed transaction must roll back offline_queue deletion"
+        );
+        assert!(store.list_outbox(&ws).expect("list outbox").is_empty());
+        store
+            .conn
+            .execute_batch("DROP TRIGGER fail_outbox_insert;")
+            .expect("drop trigger");
+
+        // 2. Normal atomic migration moves the row once.
+        let moved = store
+            .migrate_offline_to_outbox(&ws, legacy_id, &item)
+            .expect("migrate")
+            .expect("row moved");
+        assert_eq!(moved.channel_id, ch);
+        assert!(store.list_offline(&ws).expect("list offline").is_empty());
+        assert_eq!(store.list_outbox(&ws).expect("list outbox").len(), 1);
+
+        // 3. Re-running with the same offline_id is a no-op and never inserts a duplicate.
+        let duplicate = store
+            .migrate_offline_to_outbox(&ws, legacy_id, &item)
+            .expect("idempotent re-run");
+        assert!(duplicate.is_none());
+        assert_eq!(store.list_outbox(&ws).expect("list outbox").len(), 1);
+
+        // 4. Non-empty thread_ts is preserved while empty thread_ts is normalized to None.
+        let id_reply = store
+            .enqueue_offline(&ws, r#"{"ReplyThread":{}}"#)
+            .expect("enqueue reply");
+        let root_ts = Ts::from("1700000001.000100");
+        let reply_item = NewOutboxItem {
+            thread_ts: Some(&root_ts),
+            ..item
+        };
+        let moved_reply = store
+            .migrate_offline_to_outbox(&ws, id_reply, &reply_item)
+            .expect("migrate reply")
+            .expect("reply moved");
+        assert_eq!(moved_reply.thread_ts, Some(root_ts));
+
+        let id_empty = store
+            .enqueue_offline(&ws, r#"{"SendMessage":{}}"#)
+            .expect("enqueue empty thread_ts");
+        let empty_ts = Ts::from("");
+        let empty_item = NewOutboxItem {
+            thread_ts: Some(&empty_ts),
+            ..item
+        };
+        let moved_empty = store
+            .migrate_offline_to_outbox(&ws, id_empty, &empty_item)
+            .expect("migrate empty")
+            .expect("empty moved");
+        assert_eq!(moved_empty.thread_ts, None);
     }
 }

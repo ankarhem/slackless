@@ -331,6 +331,14 @@ impl<B: Backend> Core<B> {
     }
 
     pub(super) fn mark_read(&self, channel: ChannelId, ts: Ts) {
+        self.mark_conversation_cursor(channel, ts, false);
+    }
+
+    pub(super) fn mark_unread(&self, channel: ChannelId, ts: Ts) {
+        self.mark_conversation_cursor(channel, ts, true);
+    }
+
+    fn mark_conversation_cursor(&self, channel: ChannelId, ts: Ts, allow_rewind: bool) {
         if self.stealth_mode.load(Ordering::Relaxed) {
             return;
         }
@@ -359,23 +367,53 @@ impl<B: Backend> Core<B> {
             if is_superseded(&mark_read_latest, &channel, my_seq) {
                 return Ok(());
             }
-            let (ws_chk, ch_chk) = (ctx.workspace.clone(), channel.clone());
-            let allow_rewind = with_store(&ctx.store, move |s| {
-                Ok(s.conversation(&ws_chk, &ch_chk)?
-                    .and_then(|conv| conv.last_read))
-            })
-            .await
-            .ok()
-            .flatten()
-            .is_some_and(|cur| ts < cur);
+            let offline_max_id = if !allow_rewind {
+                let (ws_chk, ch_chk, ts_chk) = (ctx.workspace.clone(), channel.clone(), ts.clone());
+                let latest_chk = Arc::clone(&mark_read_latest);
+                let pre_check = with_store(&ctx.store, move |s| {
+                    let max_id = s.max_offline_id(&ws_chk)?;
+                    let already = s
+                        .conversation(&ws_chk, &ch_chk)?
+                        .and_then(|conv| conv.last_read)
+                        .is_some_and(|cur| cur >= ts_chk);
+                    let cleared_remaining =
+                        if already && !is_superseded(&latest_chk, &ch_chk, my_seq) {
+                            clear_offline_read_markers_for_channel_in_store(
+                                s,
+                                &ws_chk,
+                                &ch_chk,
+                                Some(max_id),
+                            )?
+                        } else {
+                            None
+                        };
+                    Ok((already, cleared_remaining, max_id))
+                })
+                .await
+                .ok();
+                if let Some((true, cleared_remaining, _)) = pre_check {
+                    if let Some(remaining) = cleared_remaining {
+                        ctx.events.emit(Event::OfflineQueueChanged(remaining));
+                    }
+                    return Ok(());
+                }
+                pre_check.map(|(_, _, max_id)| max_id)
+            } else {
+                let ws_max = ctx.workspace.clone();
+                with_store(&ctx.store, move |s| s.max_offline_id(&ws_max))
+                    .await
+                    .ok()
+            };
             if is_superseded(&mark_read_latest, &channel, my_seq) {
                 return Ok(());
             }
             ctx.backend.mark_read(channel.clone(), ts.clone()).await?;
-            if is_superseded(&mark_read_latest, &channel, my_seq) {
+            let superseded = is_superseded(&mark_read_latest, &channel, my_seq);
+            if superseded && !allow_rewind {
                 return Ok(());
             }
-            persist_mark_read(&ctx, channel, ts, allow_rewind).await;
+            let clear_offline_max_id = if superseded { None } else { offline_max_id };
+            persist_mark_read(&ctx, channel, ts, allow_rewind, clear_offline_max_id).await;
             Ok(())
         });
     }
@@ -410,7 +448,11 @@ impl<B: Backend> Core<B> {
             return;
         }
         let ctx = self.ctx();
-        self.spawn("users.markAllRead", async move {
+        self.spawn_ordered(&self.sections_order, "users.markAllRead", async move {
+            let ws_max = ctx.workspace.clone();
+            let offline_max_id = with_store(&ctx.store, move |s| s.max_offline_id(&ws_max))
+                .await
+                .ok();
             ctx.backend.mark_all_read().await?;
             let counts = ctx.backend.counts().await?;
             let updates: HashMap<ChannelId, (Option<Ts>, Option<Ts>, u32, bool)> = counts
@@ -431,7 +473,7 @@ impl<B: Backend> Core<B> {
                 })
                 .collect();
             let ws = ctx.workspace.clone();
-            if let Err(err) = with_store(&ctx.store, move |s| {
+            match with_store(&ctx.store, move |s| {
                 for mut conv in s.conversations(&ws)? {
                     let mut changed = false;
                     if let Some((last_read, latest, mentions, is_unread)) = updates.get(&conv.id) {
@@ -452,7 +494,11 @@ impl<B: Backend> Core<B> {
                             conv.last_read = Some(lr);
                             changed = true;
                         }
-                        let target_unread = Some(*mentions);
+                        let target_unread = if *is_unread && *mentions == 0 {
+                            None
+                        } else {
+                            Some(*mentions)
+                        };
                         if conv.unread_count_display != target_unread {
                             conv.unread_count_display = target_unread;
                             changed = true;
@@ -473,11 +519,27 @@ impl<B: Backend> Core<B> {
                         s.upsert_conversation(&ws, &conv)?;
                     }
                 }
-                Ok(())
+                let cleared = if let Some(max_id) = offline_max_id {
+                    s.delete_offline_read_markers_for_workspace(&ws, Some(max_id))?
+                } else {
+                    0
+                };
+                if cleared > 0 {
+                    let remaining = count_valid_offline_mutations(s, &ws)?;
+                    Ok(Some(remaining))
+                } else {
+                    Ok(None)
+                }
             })
             .await
             {
-                tracing::warn!(%err, "failed to persist conversations after users.markAllRead");
+                Ok(Some(remaining)) => {
+                    ctx.events.emit(Event::OfflineQueueChanged(remaining));
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(%err, "failed to persist conversations after users.markAllRead");
+                }
             }
             ctx.events.emit(Event::Counts(Box::new(counts)));
             Ok(())
@@ -1025,11 +1087,24 @@ pub(super) async fn post_message_and_store<B: Backend>(
         ctx.unfurls.resolve(std::slice::from_ref(&message));
         let target = channel.clone();
         let ws = ctx.workspace.clone();
-        with_store(&ctx.store, move |s| {
+        match with_store(&ctx.store, move |s| {
             s.upsert_message(&ws, &target, &message)
         })
-        .await?;
-        ctx.events.emit(Event::StoreChanged { channel });
+        .await
+        {
+            Ok(()) => {
+                ctx.events.emit(Event::StoreChanged { channel });
+            }
+            Err(err) => {
+                // Slack has already accepted the message: never fail delivery or trigger a
+                // duplicate retry when local caching fails (RTM/history will mirror it).
+                tracing::warn!(
+                    %channel,
+                    %err,
+                    "message posted to Slack but local store upsert failed"
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -1043,8 +1118,30 @@ pub(super) async fn mark_read_and_store<B: Backend>(
     allow_rewind: bool,
 ) -> Result<(), CoreError> {
     ctx.backend.mark_read(channel.clone(), ts.clone()).await?;
-    persist_mark_read(ctx, channel, ts, allow_rewind).await;
+    persist_mark_read(ctx, channel, ts, allow_rewind, None).await;
     Ok(())
+}
+
+fn count_valid_offline_mutations(store: &Store, ws: &TeamId) -> crate::store::Result<usize> {
+    Ok(store
+        .list_offline(ws)?
+        .into_iter()
+        .filter(|(_, payload)| serde_json::from_str::<QueuedMutation>(payload).is_ok())
+        .count())
+}
+
+fn clear_offline_read_markers_for_channel_in_store(
+    store: &mut Store,
+    ws: &TeamId,
+    channel: &ChannelId,
+    max_id: Option<i64>,
+) -> crate::store::Result<Option<usize>> {
+    let cleared = store.delete_offline_read_markers_for_channel(ws, channel, max_id)?;
+    if cleared > 0 {
+        Ok(Some(count_valid_offline_mutations(store, ws)?))
+    } else {
+        Ok(None)
+    }
 }
 
 async fn persist_mark_read<B: Backend>(
@@ -1052,18 +1149,30 @@ async fn persist_mark_read<B: Backend>(
     channel: ChannelId,
     ts: Ts,
     allow_rewind: bool,
+    clear_offline_max_id: Option<i64>,
 ) {
     let ws = ctx.workspace.clone();
-    if let Err(err) = with_store(&ctx.store, move |s| {
+    match with_store(&ctx.store, move |s| {
         if allow_rewind {
-            update_conversation_last_read(s, &ws, &channel, ts, None)
+            update_conversation_last_read(s, &ws, &channel, ts, None)?;
         } else {
-            update_conversation_last_read_monotonic(s, &ws, &channel, ts)
+            update_conversation_last_read_monotonic(s, &ws, &channel, ts)?;
+        }
+        if let Some(max_id) = clear_offline_max_id {
+            clear_offline_read_markers_for_channel_in_store(s, &ws, &channel, Some(max_id))
+        } else {
+            Ok(None)
         }
     })
     .await
     {
-        tracing::warn!(%err, "failed to persist last_read after conversations.mark");
+        Ok(Some(remaining)) => {
+            ctx.events.emit(Event::OfflineQueueChanged(remaining));
+        }
+        Ok(None) => {}
+        Err(err) => {
+            tracing::warn!(%err, "failed to persist last_read after conversations.mark");
+        }
     }
 }
 
@@ -1225,7 +1334,7 @@ mod tests {
             )
             .unwrap();
 
-        core.handle(Command::Messaging(MessagingCommand::MarkRead {
+        core.handle(Command::Messaging(MessagingCommand::MarkUnread {
             channel: c1.clone(),
             ts: Ts::from("1700000049.000100"),
         }))
@@ -1429,6 +1538,679 @@ mod tests {
         assert_eq!(stored_d1.last_read, Some(Ts::from("1700000600.000100")));
         assert_eq!(stored_d1.unread_count_display, Some(0));
         assert_eq!(backend.state.lock().unwrap().mark_all_read_calls, 1);
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn forward_mark_read_queued_behind_sections_order_does_not_rewind_newer_rtm_mark() {
+        let backend = RegressionBackend::default();
+        let ws = TeamId::from("T1");
+        let c1 = ChannelId::from("C1");
+        let t100 = Ts::from("1700000100.000100");
+        let t200 = Ts::from("1700000200.000100");
+        let t250 = Ts::from("1700000250.000100");
+        let (mut core, store, _rx) = new_core(backend.clone()).await;
+
+        store
+            .lock()
+            .unwrap()
+            .upsert_conversation(
+                &ws,
+                &Conversation {
+                    id: c1.clone(),
+                    last_read: Some(t100),
+                    latest: Some(Latest::Ts(t250.clone())),
+                    unread_count_display: Some(2),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // Hold `sections_order` so the forward `MarkRead(C1, T200)` queues behind an earlier write.
+        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+        *core.sections_order.lock().unwrap() = Some(gate_rx);
+
+        core.handle(Command::Messaging(MessagingCommand::MarkRead {
+            channel: c1.clone(),
+            ts: t200,
+        }))
+        .await;
+
+        // While `MarkRead(C1, T200)` is queued, RTM `channel_marked(C1, T250)` advances SQLite.
+        let rtm_marked: SlackEvent = serde_json::from_str(
+            r#"{"type":"channel_marked","channel":"C1","ts":"1700000250.000100","unread_count_display":0}"#,
+        )
+        .unwrap();
+        core.on_rtm(RtmEvent::Event(rtm_marked)).await;
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .conversation(&ws, &c1)
+                .unwrap()
+                .unwrap()
+                .last_read,
+            Some(t250.clone())
+        );
+
+        // Release `sections_order`: forward `MarkRead(C1, T200)` must NOT rewind Slack or SQLite.
+        let _ = gate_tx.send(());
+        wait_until("queued MarkRead finished", || {
+            core.tasks.active_count() == 0
+        })
+        .await;
+
+        assert!(
+            backend.state.lock().unwrap().mark_calls.is_empty(),
+            "stale forward MarkRead behind sections_order must not call Slack"
+        );
+        let conv = store
+            .lock()
+            .unwrap()
+            .conversation(&ws, &c1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(conv.last_read, Some(t250));
+        assert_eq!(conv.unread_count_display, Some(0));
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn mark_all_read_keeps_unread_display_none_for_zero_mention_still_unread_channel() {
+        let backend = RegressionBackend::default();
+        let ws = TeamId::from("T1");
+        let c_unread = ChannelId::from("C_UNREAD");
+        let c_mentions = ChannelId::from("C_MENTIONS");
+        let c_read = ChannelId::from("C_READ");
+        backend.state.lock().unwrap().counts = ClientCounts {
+            channels: vec![
+                ConversationCounts {
+                    id: c_unread.clone(),
+                    last_read: Some(Ts::from("1700000100.000100")),
+                    latest: Some(Ts::from("1700000200.000100")),
+                    mention_count: 0,
+                    dm_count: 0,
+                    has_unreads: true,
+                    ..Default::default()
+                },
+                ConversationCounts {
+                    id: c_mentions.clone(),
+                    last_read: Some(Ts::from("1700000100.000100")),
+                    latest: Some(Ts::from("1700000200.000100")),
+                    mention_count: 3,
+                    dm_count: 0,
+                    has_unreads: true,
+                    ..Default::default()
+                },
+                ConversationCounts {
+                    id: c_read.clone(),
+                    last_read: Some(Ts::from("1700000200.000100")),
+                    latest: Some(Ts::from("1700000200.000100")),
+                    mention_count: 0,
+                    dm_count: 0,
+                    has_unreads: false,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let (mut core, store, mut rx) = new_core(backend.clone()).await;
+
+        {
+            let mut s = store.lock().unwrap();
+            for ch in [&c_unread, &c_mentions, &c_read] {
+                s.upsert_conversation(
+                    &ws,
+                    &Conversation {
+                        id: ch.clone(),
+                        last_read: Some(Ts::from("1700000050.000100")),
+                        latest: Some(Latest::Ts(Ts::from("1700000200.000100"))),
+                        unread_count_display: Some(5),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            }
+        }
+
+        core.handle(Command::Messaging(MessagingCommand::MarkAllRead))
+            .await;
+        assert!(matches!(next_event(&mut rx).await, Event::Counts(_)));
+
+        {
+            let s = store.lock().unwrap();
+            let stored_unread = s.conversation(&ws, &c_unread).unwrap().unwrap();
+            assert_eq!(
+                stored_unread.unread_count_display, None,
+                "still-unread channel with 0 mentions must store unread_count_display = None"
+            );
+            let stored_mentions = s.conversation(&ws, &c_mentions).unwrap().unwrap();
+            assert_eq!(stored_mentions.unread_count_display, Some(3));
+            let stored_read = s.conversation(&ws, &c_read).unwrap().unwrap();
+            assert_eq!(stored_read.unread_count_display, Some(0));
+        }
+        core.shutdown().await;
+    }
+
+    #[derive(Clone, Default)]
+    struct GatedMarkBackend {
+        inner: crate::client::tests::FakeBackend,
+        mark_calls: Arc<Mutex<Vec<(ChannelId, Ts)>>>,
+        first_mark_entered: Arc<tokio::sync::Notify>,
+        first_mark_release: Arc<tokio::sync::Notify>,
+        gate_first_mark: Arc<AtomicBool>,
+        mark_all_entered: Arc<tokio::sync::Notify>,
+        mark_all_release: Arc<tokio::sync::Notify>,
+        gate_mark_all: Arc<AtomicBool>,
+    }
+
+    impl crate::backend::WorkspaceBackend for GatedMarkBackend {
+        async fn user_boot(&self) -> crate::api::Result<crate::api::UserBoot> {
+            self.inner.user_boot().await
+        }
+        async fn counts(&self) -> crate::api::Result<ClientCounts> {
+            Ok(ClientCounts::default())
+        }
+        async fn users(&self) -> crate::api::Result<Vec<crate::types::User>> {
+            self.inner.users().await
+        }
+        async fn channel_sections(&self) -> crate::api::Result<Vec<crate::types::ChannelSection>> {
+            self.inner.channel_sections().await
+        }
+        async fn custom_emoji(&self) -> crate::api::Result<HashMap<String, String>> {
+            self.inner.custom_emoji().await
+        }
+        async fn dm_list(&self) -> crate::api::Result<Vec<Conversation>> {
+            self.inner.dm_list().await
+        }
+        async fn channel_memberships(&self) -> crate::api::Result<Vec<Conversation>> {
+            self.inner.channel_memberships().await
+        }
+        async fn team_info(&self, team: TeamId) -> crate::api::Result<crate::types::Team> {
+            self.inner.team_info(team).await
+        }
+    }
+
+    impl crate::backend::MessagingBackend for GatedMarkBackend {
+        async fn history_page(
+            &self,
+            channel: ChannelId,
+            latest: Option<Ts>,
+            cursor: Option<String>,
+        ) -> crate::api::Result<crate::api::Page<Message>> {
+            self.inner.history_page(channel, latest, cursor).await
+        }
+        async fn replies_page(
+            &self,
+            channel: ChannelId,
+            thread_ts: Ts,
+            cursor: Option<String>,
+        ) -> crate::api::Result<crate::api::Page<Message>> {
+            self.inner.replies_page(channel, thread_ts, cursor).await
+        }
+        async fn messages_list(
+            &self,
+            ids: Vec<(ChannelId, Vec<Ts>)>,
+        ) -> crate::api::Result<HashMap<ChannelId, Vec<Message>>> {
+            self.inner.messages_list(ids).await
+        }
+        async fn latest_message(&self, channel: ChannelId) -> crate::api::Result<Option<Message>> {
+            self.inner.latest_message(channel).await
+        }
+        async fn recent_history(
+            &self,
+            channel: ChannelId,
+            limit: u32,
+        ) -> crate::api::Result<Vec<Message>> {
+            self.inner.recent_history(channel, limit).await
+        }
+        async fn post_message(
+            &self,
+            channel: ChannelId,
+            content: MessageContent,
+            thread_ts: Option<Ts>,
+            broadcast: bool,
+            client_msg_id: Option<String>,
+        ) -> crate::api::Result<crate::api::PostedMessage> {
+            self.inner
+                .post_message(channel, content, thread_ts, broadcast, client_msg_id)
+                .await
+        }
+        async fn add_reaction(
+            &self,
+            channel: ChannelId,
+            ts: Ts,
+            name: String,
+        ) -> crate::api::Result<()> {
+            self.inner.add_reaction(channel, ts, name).await
+        }
+        async fn remove_reaction(
+            &self,
+            channel: ChannelId,
+            ts: Ts,
+            name: String,
+        ) -> crate::api::Result<()> {
+            self.inner.remove_reaction(channel, ts, name).await
+        }
+        async fn threads_view(&self) -> crate::api::Result<crate::api::ThreadsView> {
+            self.inner.threads_view().await
+        }
+        async fn activity_feed(
+            &self,
+            cursor: Option<String>,
+            filter: crate::api::ActivityFeedFilter,
+        ) -> crate::api::Result<crate::api::ActivityFeed> {
+            self.inner.activity_feed(cursor, filter).await
+        }
+        async fn activity_mark_read(&self, entries: Vec<ActivityEntry>) -> crate::api::Result<()> {
+            self.inner.activity_mark_read(entries).await
+        }
+        async fn activity_mark_unread(
+            &self,
+            entries: Vec<ActivityEntry>,
+        ) -> crate::api::Result<()> {
+            self.inner.activity_mark_unread(entries).await
+        }
+        async fn activity_archive(&self, entries: Vec<ActivityEntry>) -> crate::api::Result<()> {
+            self.inner.activity_archive(entries).await
+        }
+        async fn mark_read(&self, channel: ChannelId, ts: Ts) -> crate::api::Result<()> {
+            {
+                self.mark_calls
+                    .lock()
+                    .expect("mark_calls lock")
+                    .push((channel, ts));
+            }
+            if self.gate_first_mark.swap(false, Ordering::AcqRel) {
+                self.first_mark_entered.notify_one();
+                self.first_mark_release.notified().await;
+            }
+            Ok(())
+        }
+        async fn mark_thread_read(
+            &self,
+            channel: ChannelId,
+            thread_ts: Ts,
+            ts: Ts,
+        ) -> crate::api::Result<()> {
+            self.inner.mark_thread_read(channel, thread_ts, ts).await
+        }
+        async fn mark_all_read(&self) -> crate::api::Result<()> {
+            if self.gate_mark_all.swap(false, Ordering::AcqRel) {
+                self.mark_all_entered.notify_one();
+                self.mark_all_release.notified().await;
+            }
+            Ok(())
+        }
+        async fn set_thread_subscribed(
+            &self,
+            channel: ChannelId,
+            thread_ts: Ts,
+            last_read: Ts,
+            subscribed: bool,
+        ) -> crate::api::Result<()> {
+            self.inner
+                .set_thread_subscribed(channel, thread_ts, last_read, subscribed)
+                .await
+        }
+        async fn pins(
+            &self,
+            channel: ChannelId,
+        ) -> crate::api::Result<Vec<crate::api::PinnedItem>> {
+            self.inner.pins(channel).await
+        }
+        async fn set_pinned(
+            &self,
+            channel: ChannelId,
+            ts: Ts,
+            pinned: bool,
+        ) -> crate::api::Result<()> {
+            self.inner.set_pinned(channel, ts, pinned).await
+        }
+        async fn bookmarks(
+            &self,
+            channel: ChannelId,
+        ) -> crate::api::Result<Vec<crate::api::ChannelBookmark>> {
+            self.inner.bookmarks(channel).await
+        }
+        async fn add_bookmark(
+            &self,
+            channel: ChannelId,
+            title: String,
+            url: String,
+        ) -> crate::api::Result<()> {
+            self.inner.add_bookmark(channel, title, url).await
+        }
+        async fn schedule_message(
+            &self,
+            channel: ChannelId,
+            post_at: u64,
+            content: MessageContent,
+            thread_ts: Option<Ts>,
+        ) -> crate::api::Result<crate::api::ScheduledMessageCreated> {
+            self.inner
+                .schedule_message(channel, post_at, content, thread_ts)
+                .await
+        }
+        async fn scheduled_messages(
+            &self,
+        ) -> crate::api::Result<Vec<crate::api::ScheduledMessage>> {
+            self.inner.scheduled_messages().await
+        }
+        async fn delete_scheduled_message(
+            &self,
+            channel: ChannelId,
+            scheduled_message_id: String,
+        ) -> crate::api::Result<()> {
+            self.inner
+                .delete_scheduled_message(channel, scheduled_message_id)
+                .await
+        }
+        async fn drafts_list(&self) -> crate::api::Result<Vec<CloudDraft>> {
+            self.inner.drafts_list().await
+        }
+        async fn saved_list(
+            &self,
+            filter: &'static str,
+        ) -> crate::api::Result<Vec<crate::api::SavedItem>> {
+            self.inner.saved_list(filter).await
+        }
+    }
+
+    impl crate::backend::ChannelsBackend for GatedMarkBackend {
+        async fn conversation_info(&self, channel: ChannelId) -> crate::api::Result<Conversation> {
+            self.inner.conversation_info(channel).await
+        }
+        async fn conversation_members(
+            &self,
+            channel: ChannelId,
+        ) -> crate::api::Result<Vec<UserId>> {
+            self.inner.conversation_members(channel).await
+        }
+        async fn leave_conversation(&self, channel: ChannelId) -> crate::api::Result<()> {
+            self.inner.leave_conversation(channel).await
+        }
+        async fn move_channel(
+            &self,
+            insert: Option<(String, ChannelId)>,
+            remove: Option<(String, ChannelId)>,
+        ) -> crate::api::Result<()> {
+            self.inner.move_channel(insert, remove).await
+        }
+        async fn join_conversation(&self, channel: ChannelId) -> crate::api::Result<Conversation> {
+            self.inner.join_conversation(channel).await
+        }
+        async fn set_topic(
+            &self,
+            channel: ChannelId,
+            topic: String,
+        ) -> crate::api::Result<Conversation> {
+            self.inner.set_topic(channel, topic).await
+        }
+        async fn set_purpose(
+            &self,
+            channel: ChannelId,
+            purpose: String,
+        ) -> crate::api::Result<Conversation> {
+            self.inner.set_purpose(channel, purpose).await
+        }
+        async fn channel_managers(&self, channel: ChannelId) -> crate::api::Result<Vec<UserId>> {
+            self.inner.channel_managers(channel).await
+        }
+        async fn open_dm(&self, users: Vec<UserId>) -> crate::api::Result<Conversation> {
+            self.inner.open_dm(users).await
+        }
+        async fn create_section(
+            &self,
+            name: String,
+        ) -> crate::api::Result<crate::api::SectionCreated> {
+            self.inner.create_section(name).await
+        }
+        async fn rename_section(
+            &self,
+            section: String,
+            name: String,
+            emoji: String,
+        ) -> crate::api::Result<()> {
+            self.inner.rename_section(section, name, emoji).await
+        }
+        async fn delete_section(&self, section: String) -> crate::api::Result<()> {
+            self.inner.delete_section(section).await
+        }
+        async fn set_starred(&self, channel: ChannelId, starred: bool) -> crate::api::Result<()> {
+            self.inner.set_starred(channel, starred).await
+        }
+        async fn create_channel(
+            &self,
+            name: String,
+            is_private: bool,
+        ) -> crate::api::Result<Conversation> {
+            self.inner.create_channel(name, is_private).await
+        }
+    }
+
+    impl crate::backend::UsersBackend for GatedMarkBackend {
+        async fn user_info(&self, user: UserId) -> crate::api::Result<crate::types::User> {
+            self.inner.user_info(user).await
+        }
+        async fn user_presence(
+            &self,
+            user: UserId,
+        ) -> crate::api::Result<crate::types::UserPresence> {
+            self.inner.user_presence(user).await
+        }
+        async fn set_notification_pref(
+            &self,
+            channel: ChannelId,
+            name: &'static str,
+            value: &'static str,
+        ) -> crate::api::Result<()> {
+            self.inner.set_notification_pref(channel, name, value).await
+        }
+        async fn dnd_info(&self, user: UserId) -> crate::api::Result<crate::types::DndStatus> {
+            self.inner.dnd_info(user).await
+        }
+        async fn self_dnd_info(&self) -> crate::api::Result<crate::types::DndStatus> {
+            self.inner.self_dnd_info().await
+        }
+        async fn set_dnd_snooze(
+            &self,
+            minutes: u32,
+        ) -> crate::api::Result<crate::types::DndStatus> {
+            self.inner.set_dnd_snooze(minutes).await
+        }
+        async fn end_dnd_snooze(&self) -> crate::api::Result<crate::types::DndStatus> {
+            self.inner.end_dnd_snooze().await
+        }
+    }
+
+    impl crate::backend::FilesBackend for GatedMarkBackend {
+        async fn files(
+            &self,
+            filter: crate::api::FilesFilter,
+        ) -> crate::api::Result<Vec<crate::types::File>> {
+            self.inner.files(filter).await
+        }
+        async fn upload_files(
+            &self,
+            channel: ChannelId,
+            thread_ts: Option<Ts>,
+            content: Option<MessageContent>,
+            files: Vec<crate::api::UploadFile>,
+        ) -> crate::api::Result<Vec<crate::types::File>> {
+            self.inner
+                .upload_files(channel, thread_ts, content, files)
+                .await
+        }
+    }
+
+    impl crate::backend::CollabBackend for GatedMarkBackend {
+        async fn create_canvas(&self, channel: ChannelId) -> crate::api::Result<String> {
+            self.inner.create_canvas(channel).await
+        }
+    }
+
+    impl crate::backend::HuddleBackend for GatedMarkBackend {}
+
+    #[tokio::test]
+    async fn superseded_in_flight_mark_unread_persists_rewind_so_queued_mark_read_still_runs() {
+        let backend = GatedMarkBackend::default();
+        backend.gate_first_mark.store(true, Ordering::Release);
+        let ws = TeamId::from("T1");
+        let c1 = ChannelId::from("C1");
+        let t50 = Ts::from("1700000050.000100");
+        let t200 = Ts::from("1700000200.000100");
+        let (store, events, _rx) = crate::client::tests::fake_core_parts();
+        let (media_tx, _media_rx) = futures::channel::mpsc::channel(HUDDLE_MEDIA_CHANNEL_CAPACITY);
+        let mut core = Core::new(
+            backend.clone(),
+            Arc::clone(&store),
+            ws.clone(),
+            events,
+            media_tx,
+        )
+        .await;
+
+        {
+            store
+                .lock()
+                .expect("store lock")
+                .upsert_conversation(
+                    &ws,
+                    &Conversation {
+                        id: c1.clone(),
+                        last_read: Some(t200.clone()),
+                        latest: Some(Latest::Ts(t200.clone())),
+                        unread_count_display: Some(0),
+                        ..Default::default()
+                    },
+                )
+                .expect("seed conversation");
+        }
+
+        // 1. Dispatch MarkUnread(C1, T50) and pause while its HTTP call is in flight.
+        core.handle(Command::Messaging(MessagingCommand::MarkUnread {
+            channel: c1.clone(),
+            ts: t50.clone(),
+        }))
+        .await;
+        backend.first_mark_entered.notified().await;
+
+        // 2. Immediately queue MarkRead(C1, T200) behind it on `sections_order`, superseding it.
+        core.handle(Command::Messaging(MessagingCommand::MarkRead {
+            channel: c1.clone(),
+            ts: t200.clone(),
+        }))
+        .await;
+
+        // 3. Release MarkUnread(C1, T50): even though superseded, Slack already committed T50, so
+        //    local SQLite must record T50 so the queued MarkRead(C1, T200) does NOT short-circuit.
+        backend.first_mark_release.notify_one();
+        wait_until("both MarkUnread and queued MarkRead finished", || {
+            core.tasks.active_count() == 0
+        })
+        .await;
+
+        {
+            let calls = backend.mark_calls.lock().expect("mark_calls lock");
+            assert_eq!(
+                *calls,
+                vec![(c1.clone(), t50), (c1.clone(), t200.clone())],
+                "queued MarkRead(C1, T200) must still be sent to Slack after MarkUnread(C1, T50)"
+            );
+        }
+        {
+            let s = store.lock().expect("store lock");
+            let conv = s
+                .conversation(&ws, &c1)
+                .expect("read conv")
+                .expect("conv exists");
+            assert_eq!(
+                conv.last_read,
+                Some(t200),
+                "conversation must finish read at T200, not stuck rewound at T50"
+            );
+        }
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn in_flight_online_mark_all_read_preserves_newer_offline_mark_unread() {
+        let backend = GatedMarkBackend::default();
+        backend.gate_mark_all.store(true, Ordering::Release);
+        let ws = TeamId::from("T1");
+        let c1 = ChannelId::from("C1");
+        let t50 = Ts::from("1700000050.000100");
+        let t200 = Ts::from("1700000200.000100");
+        let (store, events, mut rx) = crate::client::tests::fake_core_parts();
+        let (media_tx, _media_rx) = futures::channel::mpsc::channel(HUDDLE_MEDIA_CHANNEL_CAPACITY);
+        let mut core = Core::new(
+            backend.clone(),
+            Arc::clone(&store),
+            ws.clone(),
+            events,
+            media_tx,
+        )
+        .await;
+
+        let old_offline_id = {
+            let mut s = store.lock().expect("store lock");
+            s.upsert_conversation(
+                &ws,
+                &Conversation {
+                    id: c1.clone(),
+                    last_read: Some(t200.clone()),
+                    latest: Some(Latest::Ts(t200)),
+                    unread_count_display: Some(0),
+                    ..Default::default()
+                },
+            )
+            .expect("seed conv");
+            s.enqueue_offline(&ws, r#"{"MarkRead":{"channel":"C2","ts":"10.0"}}"#)
+                .expect("seed older offline marker")
+        };
+
+        // 1. Start online MarkAllRead and hold it inside `mark_all_read`.
+        core.handle(Command::Messaging(MessagingCommand::MarkAllRead))
+            .await;
+        backend.mark_all_entered.notified().await;
+
+        // 2. While MarkAllRead is in flight, go offline and queue a NEWER MarkUnread(C1, T50).
+        core.on_rtm(RtmEvent::State(ConnectionState::Disconnected {
+            reason: "offline".into(),
+        }))
+        .await;
+        core.handle(Command::Messaging(MessagingCommand::MarkUnread {
+            channel: c1.clone(),
+            ts: t50,
+        }))
+        .await;
+
+        // 3. Release MarkAllRead: it may delete the older C2 offline row, but MUST NOT delete the
+        //    newer C1 MarkUnread row queued after MarkAllRead started.
+        backend.mark_all_release.notify_one();
+        loop {
+            if matches!(next_event(&mut rx).await, Event::Counts(_)) {
+                break;
+            }
+        }
+
+        {
+            let s = store.lock().expect("store lock");
+            assert!(
+                !s.offline_exists(&ws, old_offline_id)
+                    .expect("check old row deleted"),
+                "older offline row captured before MarkAllRead must be deleted"
+            );
+            let rows = s.list_offline(&ws).expect("list offline");
+            assert_eq!(
+                rows.len(),
+                1,
+                "newer offline MarkUnread queued while MarkAllRead was in flight must survive"
+            );
+            assert!(rows[0].1.contains("MarkUnread"));
+            assert!(rows[0].1.contains("C1"));
+        }
         core.shutdown().await;
     }
 }

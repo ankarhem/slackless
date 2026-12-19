@@ -19,7 +19,8 @@ use super::media::{
     PendingScreenShareOp,
 };
 use super::signaling_handlers::{
-    apply_audio_stream_info, apply_index_frame, content_share_source_type, handle_signal_frame,
+    SUBSCRIBE_IN_FLIGHT_TIMEOUT, apply_audio_stream_info, apply_index_frame,
+    content_share_source_type, handle_signal_frame,
 };
 use super::supervisor::{LoopExit, classify_handshake_err, classify_signal_close, now_secs};
 use super::video_rx::{VideoDecoderThreadArgs, VideoRoutingTable, spawn_video_decoder_thread};
@@ -79,7 +80,7 @@ pub(super) struct SessionRuntime<'a, M: MediaDevices = LiveMediaDevices> {
     pub(super) ssrc_to_stream_id: HashMap<u32, u32>,
     pub(super) last_sdp_answer: Option<String>,
     /// Timestamp when an unacknowledged renegotiation `SUBSCRIBE` was sent (prevents SDP glare).
-    pub(super) subscribe_in_flight: Option<Instant>,
+    pub(super) subscribe_in_flight: Option<tokio::time::Instant>,
     /// Set when an `INDEX` or remote video change arrives while another `SUBSCRIBE` awaits its ACK.
     pub(super) pending_resubscribe: bool,
     /// Set when a local camera change (toggle or `SetAudioOnly(true)` with active camera) arrives
@@ -232,12 +233,14 @@ pub(super) async fn run_connected_loop_with<F: SessionFactory>(
     };
     let Some(hs) = hs else {
         // `handshake` was just dropped above; wait briefly for any drop-guard teardown tasks
-        // (`signal.send_leave_and_close` + `peer.close`) so cancelling mid-handshake never leaves
-        // a ghost attendee or leaked WebRTC peer.
+        // (`signal.send_leave_and_close`, `peer.close`, `audio.stop_audio`) so cancelling
+        // mid-handshake never leaves a ghost attendee, leaked WebRTC peer, or open audio device.
         let _ = tokio::time::timeout(Duration::from_millis(800), async {
+            let mut handles = Vec::new();
             while let Some(handle) = cleanup_rx.recv().await {
-                let _ = handle.await;
+                handles.push(handle);
             }
+            futures_util::future::join_all(handles).await;
         })
         .await;
         return LoopExit::LeftCleanly;
@@ -441,6 +444,16 @@ pub(super) async fn run_connected_loop_with<F: SessionFactory>(
                 std::future::pending::<()>().await;
             }
         };
+        let subscribe_deadline = state
+            .subscribe_in_flight
+            .map(|started| started + SUBSCRIBE_IN_FLIGHT_TIMEOUT);
+        let subscribe_watchdog = async {
+            if let Some(deadline) = subscribe_deadline {
+                tokio::time::sleep_until(deadline).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
         tokio::select! {
             _ = connect_timeout => {
                 exit_reason = Some(classify_handshake_err(HuddleError::UdpBlocked, is_reconnect));
@@ -449,6 +462,18 @@ pub(super) async fn run_connected_loop_with<F: SessionFactory>(
                 tracing::warn!("RTCPeerConnection remained Disconnected past watchdog; reconnecting");
                 exit_reason = Some(LoopExit::Reconnect {
                     err: HuddleError::Signaling("ICE disconnected timeout".to_owned()),
+                    was_connected: ever_connected,
+                });
+            }
+            _ = subscribe_watchdog => {
+                tracing::warn!(
+                    timeout_secs = SUBSCRIBE_IN_FLIGHT_TIMEOUT.as_secs(),
+                    "renegotiation SUBSCRIBE_ACK timed out; reconnecting"
+                );
+                exit_reason = Some(LoopExit::Reconnect {
+                    err: HuddleError::Signaling(
+                        "renegotiation SUBSCRIBE_ACK timed out".to_owned(),
+                    ),
                     was_connected: ever_connected,
                 });
             }
@@ -514,9 +539,16 @@ pub(super) async fn run_connected_loop_with<F: SessionFactory>(
             frame_res = signal.next_frame() => {
                 match frame_res {
                     Ok(Some(frame)) => {
-                        if let Some(exit) =
-                            handle_signal_frame(frame, config, snap, &peer, &mut signal, &mut state)
-                                .await
+                        if let Some(exit) = handle_signal_frame(
+                            frame,
+                            config,
+                            snap,
+                            &peer,
+                            &mut signal,
+                            &mut state,
+                            ever_connected,
+                        )
+                        .await
                         {
                             exit_reason = Some(exit);
                         }

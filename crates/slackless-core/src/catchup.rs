@@ -444,7 +444,10 @@ fn collect_workspace_into(
         }
         let is_muted = levels.get(&stored.channel) == Some(&NotifyLevel::Muted);
         let is_reply = msg.thread_ts.as_ref().is_some_and(|tts| *tts != msg.ts);
-        let is_broadcast = msg.subtype == Some(MessageSubtype::ThreadBroadcast);
+        let is_broadcast = matches!(
+            msg.subtype,
+            Some(MessageSubtype::ThreadBroadcast | MessageSubtype::ReplyBroadcast)
+        );
         let channel_label = format_channel_label(&stored.channel, conv, &users);
         let author_name = format_author(stored, &users);
         let created_at = msg.ts.secs().unwrap_or(0);
@@ -1867,5 +1870,76 @@ mod tests {
         // T1 (2 mentions) + T2 (2 mentions), NOT 6 (duplicate T1 was deduped).
         assert_eq!(briefing.mentions.len(), 4);
         assert_eq!(briefing.active_threads.len(), 2);
+    }
+
+    #[test]
+    fn catchup_counts_reply_broadcast_as_unread_channel_message_and_active_thread() {
+        let mut store = Store::open_in_memory().expect("open store");
+        let ws = TeamId::from("T1");
+        let ch = ChannelId::from("C_RB");
+        let me = UserId::from("U_ME");
+        let now = 1_700_000_500_i64;
+
+        store
+            .upsert_conversation(
+                &ws,
+                &Conversation {
+                    id: ch.clone(),
+                    name: Some("general".into()),
+                    is_channel: true,
+                    is_member: true,
+                    last_read: Some(Ts::from("1700000100.000100")),
+                    ..Default::default()
+                },
+            )
+            .expect("upsert conv");
+        store
+            .upsert_message(
+                &ws,
+                &ch,
+                &Message {
+                    ts: Ts::from("1700000050.000100"),
+                    user: Some(me.clone()),
+                    text: "root".into(),
+                    thread_ts: Some(Ts::from("1700000050.000100")),
+                    reply_count: Some(1),
+                    ..Default::default()
+                },
+            )
+            .expect("upsert root");
+        store
+            .upsert_message(
+                &ws,
+                &ch,
+                &Message {
+                    ts: Ts::from("1700000200.000100"),
+                    user: Some(UserId::from("U_ALICE")),
+                    text: "legacy broadcast reply".into(),
+                    thread_ts: Some(Ts::from("1700000050.000100")),
+                    subtype: Some(MessageSubtype::ReplyBroadcast),
+                    ..Default::default()
+                },
+            )
+            .expect("upsert reply_broadcast");
+
+        let briefing = build_workspace_catchup(
+            &store,
+            &ws,
+            None,
+            Some(&me),
+            CatchUpWindow::Last24h,
+            now,
+            DEFAULT_CATCHUP_LIMIT,
+        )
+        .expect("build catchup");
+
+        assert_eq!(
+            briefing.unread_channels.len(),
+            1,
+            "ReplyBroadcast reply must be counted as an unread channel message"
+        );
+        assert_eq!(briefing.unread_channels[0].channel, ch);
+        assert_eq!(briefing.unread_channels[0].message_count, 1);
+        assert_eq!(briefing.active_threads.len(), 1);
     }
 }

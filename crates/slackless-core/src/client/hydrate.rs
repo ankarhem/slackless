@@ -90,9 +90,30 @@ async fn run_hydrate<B: Backend>(
     tasks: TaskTracker,
 ) {
     let ws = ctx.workspace.clone();
-    if let Err(e) = with_store(&ctx.store, move |s| s.drop_ephemeral(&ws)).await {
-        ctx.events.report("store", e);
-    }
+    let mut pre_hydrate_read_states: HashMap<ChannelId, ReadState> =
+        match with_store(&ctx.store, move |s| {
+            let drop_res = s.drop_ephemeral(&ws);
+            let states = s
+                .conversations(&ws)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|conv| (conv.id.clone(), read_state(&conv)))
+                .collect::<HashMap<_, _>>();
+            Ok((drop_res, states))
+        })
+        .await
+        {
+            Ok((drop_res, states)) => {
+                if let Err(e) = drop_res {
+                    ctx.events.report("store", e.into());
+                }
+                states
+            }
+            Err(e) => {
+                ctx.events.report("store", e);
+                HashMap::new()
+            }
+        };
     // A counts snapshot can only prove a tail when no websocket connect happened since it was
     // requested (see `TaskCtx::conn_epoch`).
     let counts_epoch = ctx.conn_epoch.load(Ordering::SeqCst);
@@ -124,6 +145,7 @@ async fn run_hydrate<B: Backend>(
             let prefs = boot.prefs.clone();
             let self_subteams = boot.subteams.as_ref().map(|s| s.self_ids.clone());
             let ws = ctx.workspace.clone();
+            let pre_states = pre_hydrate_read_states.clone();
             let stored = with_store(&ctx.store, move |store| {
                 // `client.userBoot` objects omit `is_member`, so a row the membership
                 // sync already marked must keep its flag: the front-end rebuilds its
@@ -147,18 +169,48 @@ async fn run_hydrate<B: Backend>(
                 }
                 let ids: Vec<ChannelId> = convs.iter().map(|c| c.id.clone()).collect();
                 let member = store.member_flags(&ws, &ids)?;
+                let existing: HashMap<ChannelId, crate::types::Conversation> = store
+                    .conversations(&ws)?
+                    .into_iter()
+                    .map(|c| (c.id.clone(), c))
+                    .collect();
+                let mut changed_in_flight_ids = HashSet::new();
                 for conversation in &mut convs {
                     conversation.is_member |= member.contains(&conversation.id);
+                    if let Some(stored_conv) = existing.get(&conversation.id) {
+                        let pre = pre_states
+                            .get(&conversation.id)
+                            .cloned()
+                            .unwrap_or((None, None, None));
+                        let changed_in_flight = read_state(stored_conv) != pre;
+                        if changed_in_flight {
+                            changed_in_flight_ids.insert(conversation.id.clone());
+                        }
+                        preserve_newer_read_state(stored_conv, conversation, changed_in_flight);
+                    }
                 }
                 store.merge_conversations(&ws, &convs)?;
+                let mut post_states = pre_states;
+                for id in &ids {
+                    // Keep the original pre-hydrate baseline for conversations that changed in
+                    // flight so the subsequent `client.dms` merge still sees `changed_in_flight`
+                    // and does not clobber an in-flight Mark Unread.
+                    if changed_in_flight_ids.contains(id) {
+                        continue;
+                    }
+                    if let Some(updated) = store.conversation(&ws, id)? {
+                        post_states.insert(id.clone(), read_state(&updated));
+                    }
+                }
                 if let Some(me) = &boot.self_user {
                     store.upsert_user(&ws, me)?;
                 }
-                Ok((ids, boot.self_user.map(|me| me.id), ext_teams))
+                Ok((ids, boot.self_user.map(|me| me.id), ext_teams, post_states))
             })
             .await;
             match stored {
-                Ok((ids, me, ext_teams)) => {
+                Ok((ids, me, ext_teams, post_states)) => {
+                    pre_hydrate_read_states = post_states;
                     boot_external_teams = ext_teams;
                     ctx.events.emit(Event::Conversations(ids));
                     if let Some(me) = me {
@@ -189,16 +241,25 @@ async fn run_hydrate<B: Backend>(
         Err(e) => ctx.events.report("client.userBoot", e.into()),
     }
     match dms_res {
-        Ok(dms) => {
+        Ok(mut dms) => {
             let ws = ctx.workspace.clone();
+            let pre_states = pre_hydrate_read_states;
             let stored = with_store(&ctx.store, move |store| {
-                let mut ids = Vec::new();
-                for conversation in &dms {
+                let mut ids = Vec::with_capacity(dms.len());
+                for conversation in &mut dms {
+                    if let Some(stored_conv) = store.conversation(&ws, &conversation.id)? {
+                        let pre = pre_states
+                            .get(&conversation.id)
+                            .cloned()
+                            .unwrap_or((None, None, None));
+                        let changed_in_flight = read_state(&stored_conv) != pre;
+                        preserve_newer_read_state(&stored_conv, conversation, changed_in_flight);
+                    }
                     // `client.userBoot` caps its channel list, so newer group DMs only
                     // ever arrive here; merging keeps boot's richer rows intact.
-                    store.merge_conversation(&ws, conversation)?;
                     ids.push(conversation.id.clone());
                 }
+                store.merge_conversations(&ws, &dms)?;
                 Ok(ids)
             })
             .await;
@@ -1846,5 +1907,554 @@ mod tests {
             .await
             .expect_err("auth expiry from files.info must propagate");
         assert!(auth_err.is_auth_expired());
+    }
+
+    #[tokio::test]
+    async fn delayed_hydrate_snapshot_cannot_rewind_newer_local_or_rtm_last_read() {
+        use crate::api::UserBoot;
+        use crate::client::regression_test_support::{RegressionBackend, new_core};
+        use crate::types::Conversation;
+        use crate::types::conversation::{Latest, TopicPurpose};
+
+        let ws = TeamId::from("T1");
+        let c1 = ChannelId::from("C1");
+        let d1 = ChannelId::from("D1");
+        let t100 = Ts::from("1700000100.000100");
+        let t200 = Ts::from("1700000200.000100");
+
+        let backend = RegressionBackend::default();
+        {
+            let mut st = backend.state.lock().unwrap();
+            st.user_boot = Some(UserBoot {
+                channels: vec![Conversation {
+                    id: c1.clone(),
+                    name: Some("general".into()),
+                    is_channel: true,
+                    topic: Some(TopicPurpose {
+                        value: "fresh topic".into(),
+                        ..Default::default()
+                    }),
+                    last_read: Some(t100.clone()),
+                    unread_count: Some(5),
+                    unread_count_display: Some(5),
+                    latest: Some(Latest::Ts(t200.clone())),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            st.dm_list = Some(vec![Conversation {
+                id: d1.clone(),
+                is_im: true,
+                last_read: Some(t100),
+                unread_count: Some(3),
+                unread_count_display: Some(3),
+                latest: Some(Latest::Ts(t200.clone())),
+                ..Default::default()
+            }]);
+        }
+
+        let (mut core, store, _rx) = new_core(backend).await;
+        {
+            let mut s = store.lock().unwrap();
+            s.upsert_conversation(
+                &ws,
+                &Conversation {
+                    id: c1.clone(),
+                    name: Some("general".into()),
+                    is_channel: true,
+                    last_read: Some(t200.clone()),
+                    unread_count: Some(0),
+                    unread_count_display: Some(0),
+                    latest: Some(Latest::Ts(t200.clone())),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            s.upsert_conversation(
+                &ws,
+                &Conversation {
+                    id: d1.clone(),
+                    is_im: true,
+                    last_read: Some(t200.clone()),
+                    unread_count: Some(0),
+                    unread_count_display: Some(0),
+                    latest: Some(Latest::Ts(t200.clone())),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+
+        core.hydrate().await;
+
+        {
+            let s = store.lock().unwrap();
+            let stored_c1 = s.conversation(&ws, &c1).unwrap().unwrap();
+            assert_eq!(
+                stored_c1.last_read,
+                Some(t200.clone()),
+                "delayed userBoot snapshot must not rewind newer SQLite last_read"
+            );
+            assert_eq!(stored_c1.unread_count, Some(0));
+            assert_eq!(stored_c1.unread_count_display, Some(0));
+            assert_eq!(
+                stored_c1.topic.as_ref().map(|t| t.value.as_str()),
+                Some("fresh topic"),
+                "non-read metadata from userBoot must still merge"
+            );
+
+            let stored_d1 = s.conversation(&ws, &d1).unwrap().unwrap();
+            assert_eq!(
+                stored_d1.last_read,
+                Some(t200),
+                "delayed client.dms snapshot must not rewind newer SQLite last_read"
+            );
+            assert_eq!(stored_d1.unread_count, Some(0));
+            assert_eq!(stored_d1.unread_count_display, Some(0));
+        }
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn in_flight_mark_unread_survives_overlapping_boot_ims_and_dm_list() {
+        use crate::api::{
+            self, ActivityEntry, ActivityFeed, ActivityFeedFilter, ChannelBookmark, FilesFilter,
+            MessageContent, Page, PinnedItem, PostedMessage, SavedItem, ScheduledMessage,
+            ScheduledMessageCreated, SectionCreated, ThreadsView, UploadFile, UserBoot,
+        };
+        use crate::backend::{
+            ChannelsBackend, CollabBackend, FilesBackend, HuddleBackend, MessagingBackend,
+            UsersBackend, WorkspaceBackend,
+        };
+        use crate::types::conversation::{Latest, TopicPurpose};
+        use crate::types::{
+            ChannelSection, Conversation, DndStatus, File, Team, User, UserPresence,
+        };
+
+        #[derive(Clone, Default)]
+        struct GatedHydrateBackend {
+            inner: FakeBackend,
+            boot: Arc<Mutex<Option<UserBoot>>>,
+            dms: Arc<Mutex<Option<Vec<Conversation>>>>,
+            boot_entered: Arc<tokio::sync::Notify>,
+            boot_release: Arc<tokio::sync::Notify>,
+        }
+
+        impl WorkspaceBackend for GatedHydrateBackend {
+            async fn user_boot(&self) -> api::Result<UserBoot> {
+                self.boot_entered.notify_one();
+                self.boot_release.notified().await;
+                let boot = { self.boot.lock().expect("boot lock").clone() };
+                if let Some(boot) = boot {
+                    return Ok(boot);
+                }
+                self.inner.user_boot().await
+            }
+            async fn counts(&self) -> api::Result<ClientCounts> {
+                self.inner.counts().await
+            }
+            async fn users(&self) -> api::Result<Vec<User>> {
+                self.inner.users().await
+            }
+            async fn channel_sections(&self) -> api::Result<Vec<ChannelSection>> {
+                self.inner.channel_sections().await
+            }
+            async fn custom_emoji(&self) -> api::Result<HashMap<String, String>> {
+                self.inner.custom_emoji().await
+            }
+            async fn dm_list(&self) -> api::Result<Vec<Conversation>> {
+                let dms = { self.dms.lock().expect("dms lock").clone() };
+                if let Some(dms) = dms {
+                    return Ok(dms);
+                }
+                self.inner.dm_list().await
+            }
+            async fn channel_memberships(&self) -> api::Result<Vec<Conversation>> {
+                self.inner.channel_memberships().await
+            }
+            async fn team_info(&self, team: TeamId) -> api::Result<Team> {
+                self.inner.team_info(team).await
+            }
+        }
+
+        impl MessagingBackend for GatedHydrateBackend {
+            async fn history_page(
+                &self,
+                channel: ChannelId,
+                latest: Option<Ts>,
+                cursor: Option<String>,
+            ) -> api::Result<Page<Message>> {
+                self.inner.history_page(channel, latest, cursor).await
+            }
+            async fn replies_page(
+                &self,
+                channel: ChannelId,
+                thread_ts: Ts,
+                cursor: Option<String>,
+            ) -> api::Result<Page<Message>> {
+                self.inner.replies_page(channel, thread_ts, cursor).await
+            }
+            async fn messages_list(
+                &self,
+                ids: Vec<(ChannelId, Vec<Ts>)>,
+            ) -> api::Result<HashMap<ChannelId, Vec<Message>>> {
+                self.inner.messages_list(ids).await
+            }
+            async fn latest_message(&self, channel: ChannelId) -> api::Result<Option<Message>> {
+                self.inner.latest_message(channel).await
+            }
+            async fn recent_history(
+                &self,
+                channel: ChannelId,
+                limit: u32,
+            ) -> api::Result<Vec<Message>> {
+                self.inner.recent_history(channel, limit).await
+            }
+            async fn post_message(
+                &self,
+                channel: ChannelId,
+                content: MessageContent,
+                thread_ts: Option<Ts>,
+                broadcast: bool,
+                client_msg_id: Option<String>,
+            ) -> api::Result<PostedMessage> {
+                self.inner
+                    .post_message(channel, content, thread_ts, broadcast, client_msg_id)
+                    .await
+            }
+            async fn add_reaction(
+                &self,
+                channel: ChannelId,
+                ts: Ts,
+                name: String,
+            ) -> api::Result<()> {
+                self.inner.add_reaction(channel, ts, name).await
+            }
+            async fn remove_reaction(
+                &self,
+                channel: ChannelId,
+                ts: Ts,
+                name: String,
+            ) -> api::Result<()> {
+                self.inner.remove_reaction(channel, ts, name).await
+            }
+            async fn threads_view(&self) -> api::Result<ThreadsView> {
+                self.inner.threads_view().await
+            }
+            async fn activity_feed(
+                &self,
+                cursor: Option<String>,
+                filter: ActivityFeedFilter,
+            ) -> api::Result<ActivityFeed> {
+                self.inner.activity_feed(cursor, filter).await
+            }
+            async fn activity_mark_read(&self, entries: Vec<ActivityEntry>) -> api::Result<()> {
+                self.inner.activity_mark_read(entries).await
+            }
+            async fn activity_mark_unread(&self, entries: Vec<ActivityEntry>) -> api::Result<()> {
+                self.inner.activity_mark_unread(entries).await
+            }
+            async fn activity_archive(&self, entries: Vec<ActivityEntry>) -> api::Result<()> {
+                self.inner.activity_archive(entries).await
+            }
+            async fn mark_read(&self, channel: ChannelId, ts: Ts) -> api::Result<()> {
+                self.inner.mark_read(channel, ts).await
+            }
+            async fn mark_thread_read(
+                &self,
+                channel: ChannelId,
+                thread_ts: Ts,
+                ts: Ts,
+            ) -> api::Result<()> {
+                self.inner.mark_thread_read(channel, thread_ts, ts).await
+            }
+            async fn mark_all_read(&self) -> api::Result<()> {
+                self.inner.mark_all_read().await
+            }
+            async fn set_thread_subscribed(
+                &self,
+                channel: ChannelId,
+                thread_ts: Ts,
+                last_read: Ts,
+                subscribed: bool,
+            ) -> api::Result<()> {
+                self.inner
+                    .set_thread_subscribed(channel, thread_ts, last_read, subscribed)
+                    .await
+            }
+            async fn pins(&self, channel: ChannelId) -> api::Result<Vec<PinnedItem>> {
+                self.inner.pins(channel).await
+            }
+            async fn set_pinned(
+                &self,
+                channel: ChannelId,
+                ts: Ts,
+                pinned: bool,
+            ) -> api::Result<()> {
+                self.inner.set_pinned(channel, ts, pinned).await
+            }
+            async fn bookmarks(&self, channel: ChannelId) -> api::Result<Vec<ChannelBookmark>> {
+                self.inner.bookmarks(channel).await
+            }
+            async fn add_bookmark(
+                &self,
+                channel: ChannelId,
+                title: String,
+                url: String,
+            ) -> api::Result<()> {
+                self.inner.add_bookmark(channel, title, url).await
+            }
+            async fn schedule_message(
+                &self,
+                channel: ChannelId,
+                post_at: u64,
+                content: MessageContent,
+                thread_ts: Option<Ts>,
+            ) -> api::Result<ScheduledMessageCreated> {
+                self.inner
+                    .schedule_message(channel, post_at, content, thread_ts)
+                    .await
+            }
+            async fn scheduled_messages(&self) -> api::Result<Vec<ScheduledMessage>> {
+                self.inner.scheduled_messages().await
+            }
+            async fn delete_scheduled_message(
+                &self,
+                channel: ChannelId,
+                scheduled_message_id: String,
+            ) -> api::Result<()> {
+                self.inner
+                    .delete_scheduled_message(channel, scheduled_message_id)
+                    .await
+            }
+            async fn drafts_list(&self) -> api::Result<Vec<crate::api::CloudDraft>> {
+                self.inner.drafts_list().await
+            }
+            async fn saved_list(&self, filter: &'static str) -> api::Result<Vec<SavedItem>> {
+                self.inner.saved_list(filter).await
+            }
+        }
+
+        impl ChannelsBackend for GatedHydrateBackend {
+            async fn conversation_info(&self, channel: ChannelId) -> api::Result<Conversation> {
+                self.inner.conversation_info(channel).await
+            }
+            async fn conversation_members(&self, channel: ChannelId) -> api::Result<Vec<UserId>> {
+                self.inner.conversation_members(channel).await
+            }
+            async fn leave_conversation(&self, channel: ChannelId) -> api::Result<()> {
+                self.inner.leave_conversation(channel).await
+            }
+            async fn move_channel(
+                &self,
+                insert: Option<(String, ChannelId)>,
+                remove: Option<(String, ChannelId)>,
+            ) -> api::Result<()> {
+                self.inner.move_channel(insert, remove).await
+            }
+            async fn join_conversation(&self, channel: ChannelId) -> api::Result<Conversation> {
+                self.inner.join_conversation(channel).await
+            }
+            async fn set_topic(
+                &self,
+                channel: ChannelId,
+                topic: String,
+            ) -> api::Result<Conversation> {
+                self.inner.set_topic(channel, topic).await
+            }
+            async fn set_purpose(
+                &self,
+                channel: ChannelId,
+                purpose: String,
+            ) -> api::Result<Conversation> {
+                self.inner.set_purpose(channel, purpose).await
+            }
+            async fn channel_managers(&self, channel: ChannelId) -> api::Result<Vec<UserId>> {
+                self.inner.channel_managers(channel).await
+            }
+            async fn open_dm(&self, users: Vec<UserId>) -> api::Result<Conversation> {
+                self.inner.open_dm(users).await
+            }
+            async fn create_section(&self, name: String) -> api::Result<SectionCreated> {
+                self.inner.create_section(name).await
+            }
+            async fn rename_section(
+                &self,
+                section: String,
+                name: String,
+                emoji: String,
+            ) -> api::Result<()> {
+                self.inner.rename_section(section, name, emoji).await
+            }
+            async fn delete_section(&self, section: String) -> api::Result<()> {
+                self.inner.delete_section(section).await
+            }
+            async fn set_starred(&self, channel: ChannelId, starred: bool) -> api::Result<()> {
+                self.inner.set_starred(channel, starred).await
+            }
+            async fn create_channel(
+                &self,
+                name: String,
+                is_private: bool,
+            ) -> api::Result<Conversation> {
+                self.inner.create_channel(name, is_private).await
+            }
+        }
+
+        impl UsersBackend for GatedHydrateBackend {
+            async fn user_info(&self, user: UserId) -> api::Result<User> {
+                self.inner.user_info(user).await
+            }
+            async fn user_presence(&self, user: UserId) -> api::Result<UserPresence> {
+                self.inner.user_presence(user).await
+            }
+            async fn set_notification_pref(
+                &self,
+                channel: ChannelId,
+                name: &'static str,
+                value: &'static str,
+            ) -> api::Result<()> {
+                self.inner.set_notification_pref(channel, name, value).await
+            }
+            async fn dnd_info(&self, user: UserId) -> api::Result<DndStatus> {
+                self.inner.dnd_info(user).await
+            }
+            async fn self_dnd_info(&self) -> api::Result<DndStatus> {
+                self.inner.self_dnd_info().await
+            }
+            async fn set_dnd_snooze(&self, minutes: u32) -> api::Result<DndStatus> {
+                self.inner.set_dnd_snooze(minutes).await
+            }
+            async fn end_dnd_snooze(&self) -> api::Result<DndStatus> {
+                self.inner.end_dnd_snooze().await
+            }
+        }
+
+        impl FilesBackend for GatedHydrateBackend {
+            async fn files(&self, filter: FilesFilter) -> api::Result<Vec<File>> {
+                self.inner.files(filter).await
+            }
+            async fn upload_files(
+                &self,
+                channel: ChannelId,
+                thread_ts: Option<Ts>,
+                content: Option<MessageContent>,
+                files: Vec<UploadFile>,
+            ) -> api::Result<Vec<File>> {
+                self.inner
+                    .upload_files(channel, thread_ts, content, files)
+                    .await
+            }
+        }
+
+        impl CollabBackend for GatedHydrateBackend {
+            async fn create_canvas(&self, channel: ChannelId) -> api::Result<String> {
+                self.inner.create_canvas(channel).await
+            }
+        }
+
+        impl HuddleBackend for GatedHydrateBackend {}
+
+        let ws = TeamId::from("T1");
+        let d1 = ChannelId::from("D1");
+        let t50 = Ts::from("1700000050.000100");
+        let t200 = Ts::from("1700000200.000100");
+
+        let backend = GatedHydrateBackend::default();
+        {
+            *backend.boot.lock().expect("boot lock") = Some(UserBoot {
+                ims: vec![Conversation {
+                    id: d1.clone(),
+                    is_im: true,
+                    last_read: Some(t200.clone()),
+                    unread_count: Some(0),
+                    unread_count_display: Some(0),
+                    latest: Some(Latest::Ts(t200.clone())),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            *backend.dms.lock().expect("dms lock") = Some(vec![Conversation {
+                id: d1.clone(),
+                is_im: true,
+                topic: Some(TopicPurpose {
+                    value: "fresh dm topic".into(),
+                    ..Default::default()
+                }),
+                last_read: Some(t200.clone()),
+                unread_count: Some(0),
+                unread_count_display: Some(0),
+                latest: Some(Latest::Ts(t200.clone())),
+                ..Default::default()
+            }]);
+        }
+
+        let (store, events, _rx) = fake_core_parts();
+        let (media_tx, _media_rx) = futures::channel::mpsc::channel(HUDDLE_MEDIA_CHANNEL_CAPACITY);
+        let mut core = Core::new(
+            backend.clone(),
+            Arc::clone(&store),
+            ws.clone(),
+            events,
+            media_tx,
+        )
+        .await;
+
+        {
+            store
+                .lock()
+                .expect("store lock")
+                .upsert_conversation(
+                    &ws,
+                    &Conversation {
+                        id: d1.clone(),
+                        is_im: true,
+                        last_read: Some(t200.clone()),
+                        unread_count: Some(0),
+                        unread_count_display: Some(0),
+                        latest: Some(Latest::Ts(t200)),
+                        ..Default::default()
+                    },
+                )
+                .expect("seed DM");
+        }
+
+        // Start hydration and wait until `pre_hydrate_read_states` has been captured and
+        // `user_boot` + `dm_list` are in flight.
+        let hydrated = core.spawn_hydrate();
+        backend.boot_entered.notified().await;
+
+        // While both `boot.ims` and `dm_list` are in flight, apply an in-flight Mark Unread
+        // rewinding D1 to T50 (`stored < fresh`).
+        {
+            let mut s = store.lock().expect("store lock");
+            crate::reducer::update_conversation_last_read(&mut s, &ws, &d1, t50.clone(), None)
+                .expect("apply in-flight mark unread");
+        }
+
+        // Release hydration: neither `boot.ims` nor the subsequent `dm_list` merge may clobber
+        // the in-flight rewind to T50.
+        backend.boot_release.notify_one();
+        hydrated.await;
+
+        {
+            let s = store.lock().expect("store lock");
+            let stored_d1 = s
+                .conversation(&ws, &d1)
+                .expect("read DM")
+                .expect("DM exists");
+            assert_eq!(
+                stored_d1.last_read,
+                Some(t50),
+                "in-flight Mark Unread must survive both boot.ims and overlapping dm_list"
+            );
+            assert_eq!(stored_d1.unread_count_display, None);
+            assert_eq!(
+                stored_d1.topic.as_ref().map(|t| t.value.as_str()),
+                Some("fresh dm topic"),
+                "non-read metadata from dm_list must still merge"
+            );
+        }
+        core.shutdown().await;
     }
 }

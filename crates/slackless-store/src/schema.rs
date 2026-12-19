@@ -716,7 +716,7 @@ fn backfill_v15_channel_history_floor(tx: &Transaction<'_>) -> Result<()> {
         let mut newest_in_ch = tx.prepare(
             "SELECT ts, ts_key FROM message_current
              WHERE workspace_id = ?1 AND channel_id = ?2
-               AND (thread_ts IS NULL OR thread_ts = ts OR subtype = 'thread_broadcast')
+               AND (thread_ts IS NULL OR thread_ts = ts OR subtype IN ('thread_broadcast', 'reply_broadcast'))
              ORDER BY ts_key DESC LIMIT 1",
         )?;
         let mut cursor: Option<(String, String)> = first_ch

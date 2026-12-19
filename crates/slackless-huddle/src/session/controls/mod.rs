@@ -4,12 +4,11 @@
 mod peer_messages;
 
 use std::sync::atomic::Ordering;
-use std::time::Instant;
 
 use super::connected::{SessionRuntime, withdraw_screen_share_capabilities};
 use super::io::{RtcController, SignalSink};
 use super::media::MediaDevices;
-use super::signaling_handlers::{SUBSCRIBE_IN_FLIGHT_TIMEOUT, apply_index_frame};
+use super::signaling_handlers::apply_index_frame;
 use super::supervisor::LoopExit;
 use crate::signaling::{
     build_audio_control_frame, build_remote_video_update_frame, build_subscribe_frame,
@@ -27,10 +26,7 @@ pub(super) async fn send_camera_subscription<R: RtcController, S: SignalSink, M:
     state: &mut SessionRuntime<'_, M>,
     video: bool,
 ) {
-    if state
-        .subscribe_in_flight
-        .is_some_and(|t| t.elapsed() < SUBSCRIBE_IN_FLIGHT_TIMEOUT)
-    {
+    if state.subscribe_in_flight.is_some() {
         state.pending_resubscribe = true;
         state.pending_camera_resubscribe = true;
         return;
@@ -60,7 +56,7 @@ pub(super) async fn send_camera_subscription<R: RtcController, S: SignalSink, M:
     if let Err(err) = signal.send_frame(&frame).await {
         tracing::warn!(%err, video, "failed to send the camera SUBSCRIBE");
     } else {
-        state.subscribe_in_flight = Some(Instant::now());
+        state.subscribe_in_flight = Some(tokio::time::Instant::now());
     }
 }
 
@@ -255,11 +251,7 @@ impl<R: RtcController, S: SignalSink, M: MediaDevices> Control<'_, '_, R, S, M> 
             self.state.bump_camera_gen();
             self.state.stop_camera();
             self.close_local_camera_tile();
-            if self
-                .state
-                .subscribe_in_flight
-                .is_some_and(|t| t.elapsed() < SUBSCRIBE_IN_FLIGHT_TIMEOUT)
-            {
+            if self.state.subscribe_in_flight.is_some() {
                 // Keep `remote_sources` intact while a `SUBSCRIBE_ACK` is in flight so its SDP
                 // normalization (`mid_to_ssrc`) still maps the subscribed mids; flush the
                 // unsubscribe right after `SUBSCRIBE_ACK` finishes.

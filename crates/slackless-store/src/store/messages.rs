@@ -257,7 +257,12 @@ impl Store {
                     } else {
                         cur.tail.clone()
                     };
-                    if next_floor != cur.floor || next_tail != cur.tail || next_prev != cur.prev {
+                    let next_tail_verified = cur.tail_verified && span_newest <= &cur.tail;
+                    if next_floor != cur.floor
+                        || next_tail != cur.tail
+                        || next_prev != cur.prev
+                        || next_tail_verified != cur.tail_verified
+                    {
                         write_history_floor_in_tx(
                             &tx,
                             workspace,
@@ -266,7 +271,7 @@ impl Store {
                                 floor: next_floor,
                                 tail: next_tail,
                                 prev: next_prev,
-                                tail_verified: cur.tail_verified,
+                                tail_verified: next_tail_verified,
                             },
                         )?;
                     }
@@ -283,7 +288,7 @@ impl Store {
                             floor: span_oldest.clone(),
                             tail: span_newest.clone(),
                             prev: None,
-                            tail_verified: true,
+                            tail_verified: false,
                         },
                     )?;
                 }
@@ -545,8 +550,8 @@ impl Store {
             "SELECT channel_id, json, deleted FROM (
                  SELECT channel_id, json, deleted, ts_key FROM message_current
                  WHERE workspace_id = ?1 AND channel_id = ?2 AND ts_key < ?3
-                   AND (thread_ts IS NULL OR thread_ts = ts OR subtype = ?4)
-                 ORDER BY ts_key DESC LIMIT ?5)
+                   AND (thread_ts IS NULL OR thread_ts = ts OR subtype IN (?4, ?5))
+                 ORDER BY ts_key DESC LIMIT ?6)
              ORDER BY ts_key ASC",
         )?;
         let rows = stmt.query_map(
@@ -555,6 +560,7 @@ impl Store {
                 channel.as_str(),
                 before_key,
                 MessageSubtype::ThreadBroadcast.as_str(),
+                MessageSubtype::ReplyBroadcast.as_str(),
                 super::sql_limit(limit),
             ],
             raw_row,
@@ -575,8 +581,8 @@ impl Store {
         let mut stmt = self.conn.prepare_cached(
             "SELECT channel_id, json, deleted FROM message_current
              WHERE workspace_id = ?1 AND channel_id = ?2 AND ts_key > ?3
-               AND (thread_ts IS NULL OR thread_ts = ts OR subtype = ?4)
-             ORDER BY ts_key ASC LIMIT ?5",
+               AND (thread_ts IS NULL OR thread_ts = ts OR subtype IN (?4, ?5))
+             ORDER BY ts_key ASC LIMIT ?6",
         )?;
         let rows = stmt.query_map(
             params![
@@ -584,6 +590,7 @@ impl Store {
                 channel.as_str(),
                 after_key,
                 MessageSubtype::ThreadBroadcast.as_str(),
+                MessageSubtype::ReplyBroadcast.as_str(),
                 super::sql_limit(limit),
             ],
             raw_row,
@@ -601,7 +608,7 @@ impl Store {
         let mut stmt = self.conn.prepare_cached(
             "SELECT ts FROM message_current
              WHERE workspace_id = ?1 AND channel_id = ?2
-               AND (thread_ts IS NULL OR thread_ts = ts OR subtype = ?3)
+               AND (thread_ts IS NULL OR thread_ts = ts OR subtype IN (?3, ?4))
              ORDER BY ts_key ASC LIMIT 1",
         )?;
         let row: Option<String> = stmt
@@ -610,6 +617,7 @@ impl Store {
                     workspace.as_str(),
                     channel.as_str(),
                     MessageSubtype::ThreadBroadcast.as_str(),
+                    MessageSubtype::ReplyBroadcast.as_str(),
                 ],
                 |r| r.get(0),
             )
@@ -627,7 +635,7 @@ impl Store {
         let mut stmt = self.conn.prepare_cached(
             "SELECT ts FROM message_current
              WHERE workspace_id = ?1 AND channel_id = ?2
-               AND (thread_ts IS NULL OR thread_ts = ts OR subtype = ?3)
+               AND (thread_ts IS NULL OR thread_ts = ts OR subtype IN (?3, ?4))
              ORDER BY ts_key DESC LIMIT 1",
         )?;
         let row: Option<String> = stmt
@@ -636,6 +644,7 @@ impl Store {
                     workspace.as_str(),
                     channel.as_str(),
                     MessageSubtype::ThreadBroadcast.as_str(),
+                    MessageSubtype::ReplyBroadcast.as_str(),
                 ],
                 |r| r.get(0),
             )
@@ -747,8 +756,8 @@ impl Store {
                  SELECT channel_id, json, deleted, ts_key FROM message_current
                  WHERE workspace_id = ?1 AND channel_id = ?2
                    AND ts_key >= ?3 AND ts_key < ?4
-                   AND (thread_ts IS NULL OR thread_ts = ts OR subtype = ?5)
-                 ORDER BY ts_key DESC LIMIT ?6)
+                   AND (thread_ts IS NULL OR thread_ts = ts OR subtype IN (?5, ?6))
+                 ORDER BY ts_key DESC LIMIT ?7)
              ORDER BY ts_key ASC",
         )?;
         let rows = stmt.query_map(
@@ -758,6 +767,7 @@ impl Store {
                 floor_key,
                 before_key,
                 MessageSubtype::ThreadBroadcast.as_str(),
+                MessageSubtype::ReplyBroadcast.as_str(),
                 super::sql_limit(limit),
             ],
             raw_row,
@@ -782,8 +792,8 @@ impl Store {
             "SELECT channel_id, json, deleted FROM message_current
              WHERE workspace_id = ?1 AND channel_id = ?2
                AND ts_key >= ?3 AND ts_key > ?4
-               AND (thread_ts IS NULL OR thread_ts = ts OR subtype = ?5)
-             ORDER BY ts_key ASC LIMIT ?6",
+               AND (thread_ts IS NULL OR thread_ts = ts OR subtype IN (?5, ?6))
+             ORDER BY ts_key ASC LIMIT ?7",
         )?;
         let rows = stmt.query_map(
             params![
@@ -792,6 +802,7 @@ impl Store {
                 floor_key,
                 after_key,
                 MessageSubtype::ThreadBroadcast.as_str(),
+                MessageSubtype::ReplyBroadcast.as_str(),
                 super::sql_limit(limit),
             ],
             raw_row,
@@ -822,8 +833,8 @@ impl Store {
                  SELECT 1 FROM message_current
                  WHERE workspace_id = ?1 AND channel_id = ?2
                    AND ts_key >= ?3 AND ts_key < ?4
-                   AND (thread_ts IS NULL OR thread_ts = ts OR subtype = ?5)
-                 LIMIT ?6
+                   AND (thread_ts IS NULL OR thread_ts = ts OR subtype IN (?5, ?6))
+                 LIMIT ?7
              )",
         )?;
         let count: i64 = stmt.query_row(
@@ -833,6 +844,7 @@ impl Store {
                 min_key,
                 before_key,
                 MessageSubtype::ThreadBroadcast.as_str(),
+                MessageSubtype::ReplyBroadcast.as_str(),
                 super::sql_limit(limit),
             ],
             |r| r.get(0),
@@ -867,8 +879,8 @@ impl Store {
                  SELECT 1 FROM message_current
                  WHERE workspace_id = ?1 AND channel_id = ?2
                    AND ts_key >= ?3 AND ts_key < ?4
-                   AND (thread_ts IS NULL OR thread_ts = ts OR subtype = ?5)
-                 LIMIT ?6
+                   AND (thread_ts IS NULL OR thread_ts = ts OR subtype IN (?5, ?6))
+                 LIMIT ?7
              )",
         )?;
         let count: i64 = stmt.query_row(
@@ -878,6 +890,7 @@ impl Store {
                 min_key,
                 before_key,
                 MessageSubtype::ThreadBroadcast.as_str(),
+                MessageSubtype::ReplyBroadcast.as_str(),
                 super::sql_limit(limit),
             ],
             |r| r.get(0),
@@ -950,15 +963,19 @@ impl Store {
                 "SELECT channel_id, json, deleted FROM message_current
                  WHERE workspace_id = ?1 AND channel_id = ?2
                    AND deleted = 0
-                   AND (thread_ts IS NULL OR thread_ts = ts OR subtype = ?3)
+                   AND (thread_ts IS NULL OR thread_ts = ts OR subtype IN (?3, ?4))
                  ORDER BY ts_key DESC LIMIT 1",
             )?;
-            let broadcast = MessageSubtype::ThreadBroadcast.as_str();
+            let thread_broadcast = MessageSubtype::ThreadBroadcast.as_str();
+            let reply_broadcast = MessageSubtype::ReplyBroadcast.as_str();
             let ws = workspace.as_str();
             let mut out = HashMap::with_capacity(channels.len());
             for channel in channels {
                 let row = stmt
-                    .query_row(params![ws, channel.as_str(), broadcast], raw_row)
+                    .query_row(
+                        params![ws, channel.as_str(), thread_broadcast, reply_broadcast],
+                        raw_row,
+                    )
                     .optional()?;
                 if let Some(message) = row.and_then(decode_or_skip) {
                     out.insert(channel.clone(), message);
@@ -1232,7 +1249,7 @@ fn tombstone_absent_from_page(
             "SELECT ts FROM message_current
              WHERE workspace_id = ?1 AND channel_id = ?2 AND deleted = 0
                AND ts_key BETWEEN ?3 AND ?4
-               AND (thread_ts IS NULL OR thread_ts = ts OR subtype = 'thread_broadcast')
+               AND (thread_ts IS NULL OR thread_ts = ts OR subtype IN ('thread_broadcast', 'reply_broadcast'))
                AND updated_at < ?5",
         )?;
         let rows = stmt.query_map(
@@ -1664,7 +1681,10 @@ pub(crate) fn parse_ts_key(ts: &Ts) -> Option<i64> {
 /// broadcast).
 fn is_channel_level(m: &Message) -> bool {
     m.thread_ts.as_ref().is_none_or(|t| t == &m.ts)
-        || m.subtype == Some(MessageSubtype::ThreadBroadcast)
+        || matches!(
+            m.subtype,
+            Some(MessageSubtype::ThreadBroadcast | MessageSubtype::ReplyBroadcast)
+        )
 }
 
 struct HistoryFloorRow {
@@ -1777,7 +1797,7 @@ fn newest_channel_message_in_tx(
     let mut stmt = conn.prepare_cached(
         "SELECT ts FROM message_current
          WHERE workspace_id = ?1 AND channel_id = ?2
-           AND (thread_ts IS NULL OR thread_ts = ts OR subtype = ?3)
+           AND (thread_ts IS NULL OR thread_ts = ts OR subtype IN (?3, ?4))
          ORDER BY ts_key DESC LIMIT 1",
     )?;
     let row: Option<String> = stmt
@@ -1786,6 +1806,7 @@ fn newest_channel_message_in_tx(
                 workspace.as_str(),
                 channel.as_str(),
                 MessageSubtype::ThreadBroadcast.as_str(),
+                MessageSubtype::ReplyBroadcast.as_str(),
             ],
             |r| r.get(0),
         )
@@ -2205,5 +2226,227 @@ mod tests {
             .expect("read floor")
             .expect("floor");
         assert!(verified.tail_verified);
+    }
+
+    #[test]
+    fn reply_broadcast_is_treated_as_channel_level_across_queries_and_reconciliation() {
+        let mut store = Store::open_in_memory().expect("open in-memory store");
+        let ws = TeamId::from("T1");
+        let ch = ChannelId::from("C_REPLY_BC");
+        let t = |i: i64| Ts::from(format!("{}.000100", 1_700_000_000 + i * 10));
+
+        let root = Message {
+            ts: t(10),
+            channel: Some(ch.clone()),
+            thread_ts: Some(t(10)),
+            text: "root".to_owned(),
+            ..Default::default()
+        };
+        let reply = Message {
+            ts: t(15),
+            channel: Some(ch.clone()),
+            thread_ts: Some(t(10)),
+            text: "normal reply".to_owned(),
+            ..Default::default()
+        };
+        let reply_broadcast = Message {
+            ts: t(20),
+            channel: Some(ch.clone()),
+            thread_ts: Some(t(10)),
+            subtype: Some(MessageSubtype::ReplyBroadcast),
+            text: "legacy broadcast reply".to_owned(),
+            ..Default::default()
+        };
+
+        store
+            .upsert_history_page(&ws, &ch, &[reply_broadcast.clone(), root.clone()], 100)
+            .expect("upsert page with reply_broadcast");
+        store
+            .upsert_message(&ws, &ch, &reply)
+            .expect("upsert regular reply");
+
+        let floor = store
+            .history_floor_state(&ws, &ch)
+            .expect("floor state")
+            .expect("floor seeded");
+        assert_eq!(floor.floor, t(10));
+        assert_eq!(floor.tail, t(20));
+
+        let hist = store
+            .channel_history(&ws, &ch, None, 10)
+            .expect("channel_history");
+        assert_eq!(
+            hist.iter()
+                .map(|m| m.message.ts.clone())
+                .collect::<Vec<_>>(),
+            vec![t(10), t(20)]
+        );
+        let hist_after = store
+            .channel_history_after(&ws, &ch, &t(10), 10)
+            .expect("channel_history_after");
+        assert_eq!(
+            hist_after
+                .iter()
+                .map(|m| m.message.ts.clone())
+                .collect::<Vec<_>>(),
+            vec![t(20)]
+        );
+        assert_eq!(
+            store
+                .oldest_channel_message(&ws, &ch)
+                .expect("oldest_channel_message"),
+            Some(t(10))
+        );
+        assert_eq!(
+            store
+                .newest_channel_message(&ws, &ch)
+                .expect("newest_channel_message"),
+            Some(t(20))
+        );
+        assert_eq!(
+            store
+                .contiguous_channel_history(&ws, &ch, None, 10)
+                .expect("contiguous_channel_history")
+                .len(),
+            2
+        );
+        assert_eq!(
+            store
+                .contiguous_channel_history_after(&ws, &ch, &t(10), 10)
+                .expect("contiguous_channel_history_after")
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .count_channel_messages_in_range(&ws, &ch, &t(10), None, 10)
+                .expect("count_channel_messages_in_range"),
+            2
+        );
+        assert_eq!(
+            store
+                .count_contiguous_channel_messages_in_range(&ws, &ch, &t(10), None, 10)
+                .expect("count_contiguous_channel_messages_in_range"),
+            2
+        );
+        let latest = store
+            .latest_messages(&ws, std::slice::from_ref(&ch))
+            .expect("latest_messages");
+        assert_eq!(latest.get(&ch).map(|m| &m.message.ts), Some(&t(20)));
+
+        // Deletion reconciliation must tombstone an omitted ReplyBroadcast inside a newer page span.
+        let newer = Message {
+            ts: t(30),
+            channel: Some(ch.clone()),
+            text: "newer".to_owned(),
+            ..Default::default()
+        };
+        let tombstoned = store
+            .upsert_history_page(&ws, &ch, &[newer, root], i64::MAX)
+            .expect("reconcile page omitting reply_broadcast");
+        assert_eq!(tombstoned, 1);
+        let stored_bc = store
+            .message(&ws, &ch, &t(20))
+            .expect("read reply_broadcast")
+            .expect("reply_broadcast row present");
+        assert!(
+            stored_bc.deleted,
+            "omitted reply_broadcast inside page span must be tombstoned"
+        );
+    }
+
+    #[test]
+    fn extend_history_floor_with_span_maintains_tail_verified_invariants() {
+        let mut store = Store::open_in_memory().expect("open in-memory store");
+        let ws = TeamId::from("T1");
+        let t = |i: i64| Ts::from(format!("{}.000100", 1_700_000_000 + i * 10));
+        let mk = |ch: &ChannelId, i: i64| Message {
+            ts: t(i),
+            channel: Some(ch.clone()),
+            text: format!("msg-{i}"),
+            ..Default::default()
+        };
+
+        // 1. Seeding into None leaves tail_verified = false.
+        let ch_seed = ChannelId::from("C_SPAN_SEED");
+        store
+            .extend_history_floor_with_span(&ws, &ch_seed, &t(10), &t(20))
+            .expect("seed span");
+        let seeded = store
+            .history_floor_state(&ws, &ch_seed)
+            .expect("read floor")
+            .expect("floor seeded");
+        assert_eq!(seeded.floor, t(10));
+        assert_eq!(seeded.tail, t(20));
+        assert!(
+            !seeded.tail_verified,
+            "extend_history_floor_with_span into None must not mark tail verified"
+        );
+
+        // 2. Extending a verified floor downward (span_newest <= cur.tail) preserves tail_verified = true.
+        let ch_down = ChannelId::from("C_SPAN_DOWN");
+        store
+            .upsert_history_page(&ws, &ch_down, &[mk(&ch_down, 30), mk(&ch_down, 20)], 10)
+            .expect("seed verified floor");
+        store
+            .extend_history_floor_with_span(&ws, &ch_down, &t(10), &t(20))
+            .expect("extend downward");
+        let down = store
+            .history_floor_state(&ws, &ch_down)
+            .expect("read floor")
+            .expect("floor");
+        assert_eq!(down.floor, t(10));
+        assert_eq!(down.tail, t(30));
+        assert!(
+            down.tail_verified,
+            "downward extension with span_newest <= cur.tail must preserve tail_verified"
+        );
+
+        // 3. Extending a verified floor upward (span_newest > cur.tail) clears tail_verified = false.
+        store
+            .extend_history_floor_with_span(&ws, &ch_down, &t(20), &t(40))
+            .expect("extend upward");
+        let up = store
+            .history_floor_state(&ws, &ch_down)
+            .expect("read floor")
+            .expect("floor");
+        assert_eq!(up.floor, t(10));
+        assert_eq!(up.tail, t(40));
+        assert!(
+            !up.tail_verified,
+            "upward extension past cur.tail must clear tail_verified"
+        );
+
+        // 4. Plain thread replies are not channel-level, and `extend_history_floor_with_span` into
+        //    `None` refuses to seed a floor below an existing newer channel-level message (verified
+        //    via `newest_channel_message_in_tx`).
+        let mut plain_reply = mk(&ch_down, 50);
+        plain_reply.thread_ts = Some(t(30));
+        assert!(!is_channel_level(&plain_reply));
+        let mut reply_bcast = plain_reply.clone();
+        reply_bcast.subtype = Some(MessageSubtype::ReplyBroadcast);
+        assert!(is_channel_level(&reply_bcast));
+
+        let ch_older_span = ChannelId::from("C_SPAN_BELOW_NEWEST");
+        store
+            .upsert_message(&ws, &ch_older_span, &mk(&ch_older_span, 50))
+            .expect("seed newer channel message");
+        store
+            .conn
+            .execute(
+                "DELETE FROM channel_history_floor WHERE workspace_id = ?1 AND channel_id = ?2",
+                params![ws.as_str(), ch_older_span.as_str()],
+            )
+            .expect("clear floor row");
+        store
+            .extend_history_floor_with_span(&ws, &ch_older_span, &t(10), &t(20))
+            .expect("extend below newest");
+        assert!(
+            store
+                .history_floor_state(&ws, &ch_older_span)
+                .expect("read floor")
+                .is_none(),
+            "span strictly below existing newest channel-level message must not seed floor"
+        );
     }
 }

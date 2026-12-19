@@ -17,13 +17,14 @@ use super::*;
 
 impl<B: Backend> Core<B> {
     pub(super) async fn handle(&mut self, command: Command) {
-        // Stealth mode MUST be enforced before `enqueue_or_run` so offline `MarkRead` commands
-        // are never persisted into the offline queue and flushed on reconnect.
+        // Stealth mode MUST be enforced before `enqueue_or_run` so offline `MarkRead` /
+        // `MarkUnread` commands are never persisted into the offline queue and flushed on reconnect.
         if self.stealth_mode.load(Ordering::Relaxed)
             && matches!(
                 command,
                 Command::Messaging(
                     MessagingCommand::MarkRead { .. }
+                        | MessagingCommand::MarkUnread { .. }
                         | MessagingCommand::MarkThreadRead { .. }
                         | MessagingCommand::MarkAllRead
                         | MessagingCommand::Typing { .. }
@@ -107,6 +108,7 @@ impl<B: Backend> Core<B> {
             MessagingCommand::SyncDraft { channel, text } => self.sync_draft(channel, text),
             MessagingCommand::FetchCloudDrafts => self.fetch_cloud_drafts(),
             MessagingCommand::MarkRead { channel, ts } => self.mark_read(channel, ts),
+            MessagingCommand::MarkUnread { channel, ts } => self.mark_unread(channel, ts),
             MessagingCommand::MarkThreadRead {
                 channel,
                 thread_ts,

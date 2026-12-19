@@ -149,8 +149,13 @@ pub enum MessagingCommand {
     },
     /// Fetch the signed-in user's cloud-synced drafts (`drafts.list`).
     FetchCloudDrafts,
-    /// Move the read cursor of a conversation to `ts`.
+    /// Move the read cursor of a conversation forward to `ts` (monotonic: never rewinds).
     MarkRead {
+        channel: ChannelId,
+        ts: Ts,
+    },
+    /// Explicitly rewind the read cursor of a conversation to `ts` ("Mark unread").
+    MarkUnread {
         channel: ChannelId,
         ts: Ts,
     },

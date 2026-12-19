@@ -38,6 +38,108 @@ impl Store {
         Ok(())
     }
 
+    /// Return the highest persisted `offline_queue` row id for `workspace` (`0` when empty).
+    pub fn max_offline_id(&self, workspace: &TeamId) -> Result<i64> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT COALESCE(MAX(id), 0) FROM offline_queue WHERE workspace_id = ?1",
+        )?;
+        let max_id: i64 = stmt.query_row(params![workspace.as_str()], |r| r.get(0))?;
+        Ok(max_id)
+    }
+
+    /// Return whether a persisted `offline_queue` row with `id` still exists for `workspace`.
+    pub fn offline_exists(&self, workspace: &TeamId, id: i64) -> Result<bool> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT 1 FROM offline_queue WHERE workspace_id = ?1 AND id = ?2 LIMIT 1",
+        )?;
+        let exists = stmt
+            .query_row(params![workspace.as_str(), id], |_| Ok(()))
+            .optional()?
+            .is_some();
+        Ok(exists)
+    }
+
+    /// Remove persisted offline `MarkRead` / `MarkUnread` mutations targeting `channel` in
+    /// `workspace` (e.g. once a newer online read-cursor update supersedes them). When `max_id`
+    /// is `Some(cap)`, only rows with `id <= cap` are deleted so newer offline markers queued
+    /// while an online request was in flight remain intact. Returns how many rows were deleted.
+    pub fn delete_offline_read_markers_for_channel(
+        &mut self,
+        workspace: &TeamId,
+        channel: &ChannelId,
+        max_id: Option<i64>,
+    ) -> Result<usize> {
+        self.ensure_writable()?;
+        let mut stmt = self.conn.prepare_cached(
+            "DELETE FROM offline_queue
+             WHERE workspace_id = ?1
+               AND (?3 IS NULL OR id <= ?3)
+               AND CASE WHEN json_valid(payload) = 1
+                        THEN (json_extract(payload, '$.MarkRead.channel') = ?2
+                           OR json_extract(payload, '$.MarkUnread.channel') = ?2)
+                        ELSE 0 END = 1",
+        )?;
+        let deleted = stmt.execute(params![workspace.as_str(), channel.as_str(), max_id])?;
+        Ok(deleted)
+    }
+
+    /// Remove persisted offline `MarkRead` / `MarkUnread` mutations for `workspace` (e.g. after
+    /// `users.markAllRead` succeeds). When `max_id` is `Some(cap)`, only rows with `id <= cap`
+    /// are deleted so newer offline markers remain intact. Returns how many rows were deleted.
+    pub fn delete_offline_read_markers_for_workspace(
+        &mut self,
+        workspace: &TeamId,
+        max_id: Option<i64>,
+    ) -> Result<usize> {
+        self.ensure_writable()?;
+        let mut stmt = self.conn.prepare_cached(
+            "DELETE FROM offline_queue
+             WHERE workspace_id = ?1
+               AND (?2 IS NULL OR id <= ?2)
+               AND CASE WHEN json_valid(payload) = 1
+                        THEN (json_extract(payload, '$.MarkRead.channel') IS NOT NULL
+                           OR json_extract(payload, '$.MarkUnread.channel') IS NOT NULL)
+                        ELSE 0 END = 1",
+        )?;
+        let deleted = stmt.execute(params![workspace.as_str(), max_id])?;
+        Ok(deleted)
+    }
+
+    /// Atomically replace any older persisted offline `MarkRead` / `MarkUnread` rows for
+    /// `channel` with `payload`, returning the newly inserted row id.
+    pub fn replace_offline_read_marker_for_channel(
+        &mut self,
+        workspace: &TeamId,
+        channel: &ChannelId,
+        payload: &str,
+    ) -> Result<i64> {
+        self.ensure_writable()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        {
+            let mut del = tx.prepare_cached(
+                "DELETE FROM offline_queue
+                 WHERE workspace_id = ?1
+                   AND CASE WHEN json_valid(payload) = 1
+                            THEN (json_extract(payload, '$.MarkRead.channel') = ?2
+                               OR json_extract(payload, '$.MarkUnread.channel') = ?2)
+                            ELSE 0 END = 1",
+            )?;
+            del.execute(params![workspace.as_str(), channel.as_str()])?;
+        }
+        {
+            let mut ins = tx.prepare_cached(
+                "INSERT INTO offline_queue (workspace_id, payload, created_at)
+                 VALUES (?1, ?2, ?3)",
+            )?;
+            ins.execute(params![workspace.as_str(), payload, now_epoch_secs()])?;
+        }
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(id)
+    }
+
     /// Remove all persisted offline mutations for `workspace`.
     #[cfg(test)]
     pub fn clear_offline(&mut self, workspace: &TeamId) -> Result<()> {
@@ -47,5 +149,204 @@ impl Store {
             .prepare_cached("DELETE FROM offline_queue WHERE workspace_id = ?1")?;
         stmt.execute(params![workspace.as_str()])?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delete_and_replace_offline_read_markers_are_channel_and_workspace_scoped() {
+        let mut store = Store::open_in_memory().expect("open store");
+        let ws1 = TeamId::from("T1");
+        let ws2 = TeamId::from("T2");
+        let c1 = ChannelId::from("C1");
+        let c2 = ChannelId::from("C2");
+
+        let mr_c1 = r#"{"MarkRead":{"channel":"C1","ts":"100.0"}}"#;
+        let mu_c1 = r#"{"MarkUnread":{"channel":"C1","ts":"50.0"}}"#;
+        let mu_c2 = r#"{"MarkUnread":{"channel":"C2","ts":"60.0"}}"#;
+        let corrupt = "not-valid-json{{{";
+
+        store.enqueue_offline(&ws1, mr_c1).expect("enqueue mr_c1");
+        store.enqueue_offline(&ws1, mu_c1).expect("enqueue mu_c1");
+        store.enqueue_offline(&ws1, mu_c2).expect("enqueue mu_c2");
+        store
+            .enqueue_offline(&ws1, corrupt)
+            .expect("enqueue corrupt");
+        store
+            .enqueue_offline(&ws2, mu_c1)
+            .expect("enqueue ws2 mu_c1");
+
+        let deleted = store
+            .delete_offline_read_markers_for_channel(&ws1, &c1, None)
+            .expect("delete ws1 c1");
+        assert_eq!(deleted, 2);
+        let ws1_rows: Vec<String> = store
+            .list_offline(&ws1)
+            .expect("list ws1")
+            .into_iter()
+            .map(|(_, p)| p)
+            .collect();
+        assert_eq!(ws1_rows, vec![mu_c2.to_owned(), corrupt.to_owned()]);
+        assert_eq!(
+            store.list_offline(&ws2).expect("list ws2").len(),
+            1,
+            "other workspace rows must be untouched"
+        );
+
+        let mr_c2 = r#"{"MarkRead":{"channel":"C2","ts":"200.0"}}"#;
+        let new_id = store
+            .replace_offline_read_marker_for_channel(&ws1, &c2, mr_c2)
+            .expect("replace c2");
+        let ws1_after_replace = store.list_offline(&ws1).expect("list ws1 after replace");
+        assert_eq!(ws1_after_replace.len(), 2);
+        assert!(
+            ws1_after_replace
+                .iter()
+                .any(|(id, p)| *id == new_id && p == mr_c2)
+        );
+        assert!(ws1_after_replace.iter().any(|(_, p)| p == corrupt));
+
+        let cleared_ws = store
+            .delete_offline_read_markers_for_workspace(&ws1, None)
+            .expect("delete ws1 read markers");
+        assert_eq!(cleared_ws, 1);
+        let remaining: Vec<String> = store
+            .list_offline(&ws1)
+            .expect("list ws1 remaining")
+            .into_iter()
+            .map(|(_, p)| p)
+            .collect();
+        assert_eq!(remaining, vec![corrupt.to_owned()]);
+        assert_eq!(store.list_offline(&ws2).expect("list ws2").len(), 1);
+    }
+
+    #[test]
+    fn delete_offline_read_markers_respects_max_id_and_leaves_newer_rows_intact() {
+        let mut store = Store::open_in_memory().expect("open store");
+        let ws = TeamId::from("T1");
+        let c1 = ChannelId::from("C1");
+
+        assert_eq!(store.max_offline_id(&ws).expect("empty max id"), 0);
+
+        let old_c1 = store
+            .enqueue_offline(&ws, r#"{"MarkUnread":{"channel":"C1","ts":"50.0"}}"#)
+            .expect("enqueue old c1");
+        let old_c2 = store
+            .enqueue_offline(&ws, r#"{"MarkRead":{"channel":"C2","ts":"60.0"}}"#)
+            .expect("enqueue old c2");
+        let cap = store.max_offline_id(&ws).expect("capture cap");
+        assert_eq!(cap, old_c2);
+
+        let new_c1 = store
+            .enqueue_offline(&ws, r#"{"MarkUnread":{"channel":"C1","ts":"70.0"}}"#)
+            .expect("enqueue new c1");
+        let new_c2 = store
+            .enqueue_offline(&ws, r#"{"MarkUnread":{"channel":"C2","ts":"80.0"}}"#)
+            .expect("enqueue new c2");
+        assert!(new_c1 > cap && new_c2 > cap);
+
+        assert_eq!(
+            store
+                .delete_offline_read_markers_for_channel(&ws, &c1, Some(0))
+                .expect("zero cap channel delete"),
+            0
+        );
+        assert_eq!(
+            store
+                .delete_offline_read_markers_for_workspace(&ws, Some(0))
+                .expect("zero cap workspace delete"),
+            0
+        );
+
+        let deleted_c1 = store
+            .delete_offline_read_markers_for_channel(&ws, &c1, Some(cap))
+            .expect("delete old c1");
+        assert_eq!(deleted_c1, 1);
+        assert!(!store.offline_exists(&ws, old_c1).expect("old c1 gone"));
+        assert!(store.offline_exists(&ws, new_c1).expect("new c1 kept"));
+        assert!(store.offline_exists(&ws, old_c2).expect("old c2 kept"));
+
+        let deleted_ws = store
+            .delete_offline_read_markers_for_workspace(&ws, Some(cap))
+            .expect("delete old ws");
+        assert_eq!(deleted_ws, 1);
+        assert!(!store.offline_exists(&ws, old_c2).expect("old c2 gone"));
+        assert!(store.offline_exists(&ws, new_c1).expect("new c1 kept"));
+        assert!(store.offline_exists(&ws, new_c2).expect("new c2 kept"));
+        assert_eq!(
+            store
+                .list_offline(&ws)
+                .expect("list remaining")
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>(),
+            vec![new_c1, new_c2]
+        );
+    }
+
+    #[test]
+    fn corrupt_non_json_rows_never_error_in_read_marker_queries() {
+        let mut store = Store::open_in_memory().expect("open store");
+        let ws = TeamId::from("T1");
+        let c1 = ChannelId::from("C1");
+        let c2 = ChannelId::from("C2");
+
+        let bad1 = "{truncated-json";
+        let bad2 = "plain-text-not-json";
+        let bad3 = "";
+        let bad4 = "[1, 2,";
+
+        store.enqueue_offline(&ws, bad1).expect("enqueue bad1");
+        store.enqueue_offline(&ws, bad2).expect("enqueue bad2");
+        store
+            .enqueue_offline(&ws, r#"{"MarkUnread":{"channel":"C1","ts":"50.0"}}"#)
+            .expect("enqueue c1");
+        store.enqueue_offline(&ws, bad3).expect("enqueue bad3");
+        store
+            .enqueue_offline(&ws, r#"{"MarkRead":{"channel":"C2","ts":"60.0"}}"#)
+            .expect("enqueue c2");
+        store.enqueue_offline(&ws, bad4).expect("enqueue bad4");
+
+        let deleted_ch = store
+            .delete_offline_read_markers_for_channel(&ws, &c1, None)
+            .expect("channel delete must tolerate corrupt non-JSON rows");
+        assert_eq!(deleted_ch, 1);
+
+        let replaced_id = store
+            .replace_offline_read_marker_for_channel(
+                &ws,
+                &c2,
+                r#"{"MarkUnread":{"channel":"C2","ts":"40.0"}}"#,
+            )
+            .expect("replace must tolerate corrupt non-JSON rows");
+        assert!(
+            store
+                .offline_exists(&ws, replaced_id)
+                .expect("replaced row exists")
+        );
+
+        let deleted_ws = store
+            .delete_offline_read_markers_for_workspace(&ws, None)
+            .expect("workspace delete must tolerate corrupt non-JSON rows");
+        assert_eq!(deleted_ws, 1);
+
+        let remaining: Vec<String> = store
+            .list_offline(&ws)
+            .expect("list remaining")
+            .into_iter()
+            .map(|(_, p)| p)
+            .collect();
+        assert_eq!(
+            remaining,
+            vec![
+                bad1.to_owned(),
+                bad2.to_owned(),
+                bad3.to_owned(),
+                bad4.to_owned()
+            ]
+        );
     }
 }

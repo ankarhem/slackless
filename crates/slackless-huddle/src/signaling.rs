@@ -709,6 +709,9 @@ pub fn decode_sdp_answer(sdp_answer: Option<&str>, compressed: Option<&[u8]>) ->
     decode_sdp_answer_with_prev(sdp_answer, compressed, None)
 }
 
+/// Maximum decompressed SDP answer size accepted from signaling (guards against deflate bombs).
+const MAX_SDP_BYTES: usize = 512 * 1024;
+
 /// Decode SDP answer from `SdkSubscribeAckFrame`, handling Chime's renegotiation XOR-diff
 /// compression against `prev_sdp_answer` whenever `compressed_sdp_answer` is used.
 pub fn decode_sdp_answer_with_prev(
@@ -720,10 +723,15 @@ pub fn decode_sdp_answer_with_prev(
         return Ok(plain.to_owned());
     }
     if let Some(raw) = compressed.filter(|b| !b.is_empty()) {
-        let mut dec = DeflateDecoder::new(raw);
+        let mut dec = DeflateDecoder::new(raw).take((MAX_SDP_BYTES + 1) as u64);
         let mut inflated = Vec::new();
         dec.read_to_end(&mut inflated)
             .map_err(|e| HuddleError::Signaling(format!("sdp inflate failed: {e}")))?;
+        if inflated.len() > MAX_SDP_BYTES {
+            return Err(HuddleError::Signaling(format!(
+                "sdp answer exceeded maximum allowed size ({MAX_SDP_BYTES} bytes)"
+            )));
+        }
         if let Some(prev) = prev_sdp_answer
             && inflated.contains(&0)
         {
@@ -814,6 +822,46 @@ mod tests {
         let restored2 =
             decode_sdp_answer_with_prev(None, Some(&xor_compressed), Some(sdp)).unwrap();
         assert_eq!(restored2, sdp2);
+    }
+
+    #[test]
+    fn compressed_sdp_rejects_deflate_bomb_above_max_sdp_bytes() {
+        // 600 KiB of zeros compresses to ~600 bytes; decompression must stop at MAX_SDP_BYTES + 1
+        // and return a signaling error without allocating unbounded memory.
+        let bomb_plain = vec![0u8; 600 * 1024];
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&bomb_plain).unwrap();
+        let bomb = enc.finish().unwrap();
+        assert!(
+            bomb.len() < 4096,
+            "expected high compression ratio for zero payload, got {} bytes",
+            bomb.len()
+        );
+
+        let err = decode_sdp_answer_with_prev(None, Some(&bomb), None)
+            .expect_err("deflate payload exceeding MAX_SDP_BYTES must be rejected");
+        assert!(
+            matches!(&err, HuddleError::Signaling(msg) if msg.contains("exceeded maximum")),
+            "expected signaling size-limit error, got {err:?}"
+        );
+
+        // Exact boundary (`MAX_SDP_BYTES`) succeeds, while `MAX_SDP_BYTES + 1` is rejected.
+        assert_eq!(MAX_SDP_BYTES, 512 * 1024);
+        let at_limit = vec![b'a'; MAX_SDP_BYTES];
+        let mut enc_ok = DeflateEncoder::new(Vec::new(), Compression::default());
+        enc_ok.write_all(&at_limit).unwrap();
+        let compressed_ok = enc_ok.finish().unwrap();
+        let decoded_ok = decode_sdp_answer_with_prev(None, Some(&compressed_ok), None)
+            .expect("payload at exact MAX_SDP_BYTES must succeed");
+        assert_eq!(decoded_ok.len(), MAX_SDP_BYTES);
+
+        let over_limit = vec![b'a'; MAX_SDP_BYTES + 1];
+        let mut enc_over = DeflateEncoder::new(Vec::new(), Compression::default());
+        enc_over.write_all(&over_limit).unwrap();
+        let compressed_over = enc_over.finish().unwrap();
+        let err_over = decode_sdp_answer_with_prev(None, Some(&compressed_over), None)
+            .expect_err("payload at MAX_SDP_BYTES + 1 must be rejected");
+        assert!(matches!(err_over, HuddleError::Signaling(_)));
     }
 
     #[test]

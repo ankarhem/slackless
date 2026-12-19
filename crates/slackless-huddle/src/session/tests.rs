@@ -716,6 +716,7 @@ mod state_machine {
         offer_calls: Mutex<u32>,
         video_receive_requests: Mutex<Vec<usize>>,
         fail_prepare_video: bool,
+        fail_set_remote_answer: bool,
     }
 
     impl RtcController for FakeRtc {
@@ -724,6 +725,11 @@ mod state_machine {
             answer: String,
         ) -> Pin<Box<dyn Future<Output = crate::Result<()>> + Send + 'a>> {
             Box::pin(async move {
+                if self.fail_set_remote_answer {
+                    return Err(HuddleError::WebRtc(
+                        "injected set_remote_answer error".into(),
+                    ));
+                }
                 self.remote_answers.lock().unwrap().push(answer);
                 Ok(())
             })
@@ -1270,9 +1276,17 @@ mod state_machine {
             ..Default::default()
         };
         assert!(
-            handle_signal_frame(join_frame, &mut config, &mut snap, &rtc, &mut sig, &mut rt)
-                .await
-                .is_none()
+            handle_signal_frame(
+                join_frame,
+                &mut config,
+                &mut snap,
+                &rtc,
+                &mut sig,
+                &mut rt,
+                true,
+            )
+            .await
+            .is_none()
         );
         assert_eq!(
             sig.sent.len(),
@@ -1326,7 +1340,16 @@ mod state_machine {
             }),
             ..Default::default()
         };
-        handle_signal_frame(index_frame, &mut config, &mut snap, &rtc, &mut sig, &mut rt).await;
+        handle_signal_frame(
+            index_frame,
+            &mut config,
+            &mut snap,
+            &rtc,
+            &mut sig,
+            &mut rt,
+            true,
+        )
+        .await;
         assert_eq!(rt.remote_sources.len(), 2);
         assert_eq!(
             rt.vdec_routing.lock().unwrap().remote_sources.len(),
@@ -1369,6 +1392,7 @@ mod state_machine {
             &rtc,
             &mut sig,
             &mut rt,
+            true,
         )
         .await;
         assert_eq!(rt.ssrc_to_stream_id.get(&1001), Some(&10));
@@ -1463,7 +1487,7 @@ mod state_machine {
             ..Default::default()
         };
         assert!(
-            handle_signal_frame(frame, &mut config, &mut snap, &rtc, &mut sig, &mut rt)
+            handle_signal_frame(frame, &mut config, &mut snap, &rtc, &mut sig, &mut rt, true,)
                 .await
                 .is_none()
         );
@@ -1508,7 +1532,8 @@ mod state_machine {
                 &mut snap,
                 &rtc,
                 &mut sig,
-                &mut rt
+                &mut rt,
+                true,
             )
             .await
             .is_none()
@@ -1554,7 +1579,16 @@ mod state_machine {
             }),
             ..Default::default()
         };
-        handle_signal_frame(dm_frame, &mut config, &mut snap, &rtc, &mut sig, &mut rt).await;
+        handle_signal_frame(
+            dm_frame,
+            &mut config,
+            &mut snap,
+            &rtc,
+            &mut sig,
+            &mut rt,
+            true,
+        )
+        .await;
         assert!(config.muted && snap.muted && rt.shared.muted.load(Ordering::Relaxed));
         assert_eq!(snap.jukebox_song.as_deref(), Some("lofi"));
         assert_eq!(rt.media.jukebox_history.len(), 1);
@@ -1620,8 +1654,16 @@ mod state_machine {
             }),
             ..Default::default()
         };
-        let err_exit =
-            handle_signal_frame(err_frame, &mut config, &mut snap, &rtc, &mut sig, &mut rt).await;
+        let err_exit = handle_signal_frame(
+            err_frame,
+            &mut config,
+            &mut snap,
+            &rtc,
+            &mut sig,
+            &mut rt,
+            true,
+        )
+        .await;
         assert!(matches!(
             err_exit,
             Some(LoopExit::Fatal(HuddleError::Protocol { status: 403, .. }))
@@ -1964,6 +2006,7 @@ mod state_machine {
             &rtc,
             &mut sig,
             &mut rt,
+            true,
         )
         .await;
         // Complete the in-flight SUBSCRIBE before exercising steady-state bitrate jitter & empty
@@ -1993,6 +2036,7 @@ mod state_machine {
             &rtc,
             &mut sig,
             &mut rt,
+            true,
         )
         .await;
         assert_eq!(
@@ -2009,7 +2053,16 @@ mod state_machine {
             }),
             ..Default::default()
         };
-        handle_signal_frame(empty_idx, &mut config, &mut snap, &rtc, &mut sig, &mut rt).await;
+        handle_signal_frame(
+            empty_idx,
+            &mut config,
+            &mut snap,
+            &rtc,
+            &mut sig,
+            &mut rt,
+            true,
+        )
+        .await;
         assert!(rt.remote_sources.is_empty());
         assert_eq!(
             sig.sent.last().and_then(|f| f.r#type),
@@ -2163,12 +2216,21 @@ mod state_machine {
             }),
             ..Default::default()
         };
-        handle_signal_frame(idx.clone(), &mut config, &mut snap, &rtc, &mut sig, &mut rt).await;
+        handle_signal_frame(
+            idx.clone(),
+            &mut config,
+            &mut snap,
+            &rtc,
+            &mut sig,
+            &mut rt,
+            true,
+        )
+        .await;
         assert!(rt.remote_sources.is_empty());
 
         rtc.fail_prepare_video = false;
         sig.fail_send = true;
-        handle_signal_frame(idx, &mut config, &mut snap, &rtc, &mut sig, &mut rt).await;
+        handle_signal_frame(idx, &mut config, &mut snap, &rtc, &mut sig, &mut rt, true).await;
         assert!(
             rt.remote_sources.is_empty(),
             "failed SUBSCRIBE send must not record remote_sources"
@@ -2182,7 +2244,23 @@ mod state_machine {
             }),
             ..Default::default()
         };
-        handle_signal_frame(bad_suback, &mut config, &mut snap, &rtc, &mut sig, &mut rt).await;
+        let bad_suback_exit = handle_signal_frame(
+            bad_suback,
+            &mut config,
+            &mut snap,
+            &rtc,
+            &mut sig,
+            &mut rt,
+            true,
+        )
+        .await;
+        assert!(matches!(
+            bad_suback_exit,
+            Some(LoopExit::Reconnect {
+                err: HuddleError::Signaling(_),
+                was_connected: true
+            })
+        ));
         assert!(rtc.remote_answers.lock().unwrap().is_empty());
 
         // Audio-only INDEX suppression keeps remote_sources empty.
@@ -2208,6 +2286,7 @@ mod state_machine {
             &rtc,
             &mut sig,
             &mut rt,
+            true,
         )
         .await;
         assert!(rt.remote_sources.is_empty());
@@ -2478,8 +2557,10 @@ mod state_machine {
             }),
             ..Default::default()
         };
-        let exit =
-            handle_signal_frame(ack_frame, &mut cfg, &mut snap, &rtc, &mut sig, &mut rt).await;
+        let exit = handle_signal_frame(
+            ack_frame, &mut cfg, &mut snap, &rtc, &mut sig, &mut rt, true,
+        )
+        .await;
         assert!(exit.is_none());
         assert_eq!(
             sig.sent.len(),
@@ -2871,10 +2952,115 @@ mod state_machine {
             "TX perf must be cleared when screen share ends with camera off"
         );
     }
+
+    #[tokio::test]
+    async fn renegotiation_suback_decode_or_apply_error_triggers_reconnect_preserving_ever_connected()
+     {
+        let creds = test_creds();
+        for ever_connected in [false, true] {
+            // 1. Corrupt compressed SDP in renegotiation SUBSCRIBE_ACK triggers Reconnect.
+            {
+                let (tx, _rx) = mpsc::unbounded_channel();
+                let (mut rt, _bg_rx) = make_runtime(&creds, &tx, FakeMedia::default());
+                rt.last_sdp_answer = Some("v=0\r\ns=baseline\r\n".into());
+                rt.subscribe_in_flight = Some(tokio::time::Instant::now());
+                rt.pending_resubscribe = true;
+                rt.last_index = Some(SdkIndexFrame::default());
+                let mut config = HuddleAudioConfig::default();
+                let mut snap = HuddleSessionSnapshot::default();
+                let rtc = FakeRtc::default();
+                let mut sig = FakeSignal::default();
+
+                let bad_suback = SdkSignalFrame {
+                    suback: Some(SdkSubscribeAckFrame {
+                        compressed_sdp_answer: Some(vec![0xFF, 0x00, 0xAA]),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                let exit = handle_signal_frame(
+                    bad_suback,
+                    &mut config,
+                    &mut snap,
+                    &rtc,
+                    &mut sig,
+                    &mut rt,
+                    ever_connected,
+                )
+                .await;
+                assert!(
+                    matches!(
+                        &exit,
+                        Some(LoopExit::Reconnect {
+                            err: HuddleError::Signaling(_),
+                            was_connected,
+                        }) if *was_connected == ever_connected
+                    ),
+                    "decode error must trigger Reconnect with was_connected={ever_connected}, got {exit:?}"
+                );
+                assert_eq!(rt.last_sdp_answer.as_deref(), Some("v=0\r\ns=baseline\r\n"));
+                assert!(rt.subscribe_in_flight.is_none());
+                assert!(sig.sent.is_empty());
+            }
+
+            // 2. `set_remote_answer` failure during renegotiation SUBSCRIBE_ACK triggers Reconnect.
+            {
+                let (tx, _rx) = mpsc::unbounded_channel();
+                let (mut rt, _bg_rx) = make_runtime(&creds, &tx, FakeMedia::default());
+                rt.last_sdp_answer = Some("v=0\r\ns=baseline\r\n".into());
+                rt.subscribe_in_flight = Some(tokio::time::Instant::now());
+                rt.pending_resubscribe = true;
+                rt.last_index = Some(SdkIndexFrame::default());
+                let mut config = HuddleAudioConfig::default();
+                let mut snap = HuddleSessionSnapshot::default();
+                let rtc = FakeRtc {
+                    fail_set_remote_answer: true,
+                    ..Default::default()
+                };
+                let mut sig = FakeSignal::default();
+
+                let suback = SdkSignalFrame {
+                    suback: Some(SdkSubscribeAckFrame {
+                        sdp_answer: Some("v=0\r\ns=reneg-answer\r\n".into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                let exit = handle_signal_frame(
+                    suback,
+                    &mut config,
+                    &mut snap,
+                    &rtc,
+                    &mut sig,
+                    &mut rt,
+                    ever_connected,
+                )
+                .await;
+                assert!(
+                    matches!(
+                        &exit,
+                        Some(LoopExit::Reconnect {
+                            err: HuddleError::WebRtc(_),
+                            was_connected,
+                        }) if *was_connected == ever_connected
+                    ),
+                    "set_remote_answer error must trigger Reconnect with was_connected={ever_connected}, got {exit:?}"
+                );
+                assert_eq!(rt.last_sdp_answer.as_deref(), Some("v=0\r\ns=baseline\r\n"));
+                assert!(rt.subscribe_in_flight.is_none());
+                assert!(
+                    sig.sent.is_empty(),
+                    "failed renegotiation must not flush pending resubscribe on wedged peer"
+                );
+            }
+        }
+    }
 }
 
 mod handshake_and_connected_loop_tests {
     use std::collections::VecDeque;
+    use std::future::Future;
+    use std::pin::Pin;
     use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -2890,7 +3076,10 @@ mod handshake_and_connected_loop_tests {
         SignalSink, VideoTrackOut,
     };
     use super::super::media::{AudioSwitch, MediaDevices};
-    use super::super::supervisor::LoopExit;
+    use super::super::signaling_handlers::SUBSCRIBE_IN_FLIGHT_TIMEOUT;
+    use super::super::supervisor::{
+        LoopExit, MAX_RECONNECTS, ReconnectRunner, run_reconnect_supervisor,
+    };
     use crate::audio::AudioSharedState;
     use crate::backend::VideoFrameSink;
     use crate::metrics::HuddlePerfCounters;
@@ -2939,6 +3128,7 @@ mod handshake_and_connected_loop_tests {
         send_calls: usize,
         join_ack_result: Option<Result<(Vec<SdkSignalFrame>, SdkJoinAckFrame)>>,
         sub_ack_result: Option<Result<(Vec<SdkSignalFrame>, SdkSubscribeAckFrame)>>,
+        sub_ack_block: Option<Arc<tokio::sync::Notify>>,
         inbound_rx: mpsc::UnboundedReceiver<Result<Option<SdkSignalFrame>>>,
     }
 
@@ -3001,6 +3191,10 @@ mod handshake_and_connected_loop_tests {
             on_other: &'a mut (dyn FnMut(&mut SdkSignalFrame) + Send),
         ) -> BoxFuture<'a, Result<SdkSubscribeAckFrame>> {
             Box::pin(async move {
+                if let Some(notify) = self.sub_ack_block.take() {
+                    notify.notify_one();
+                    return std::future::pending().await;
+                }
                 match self.sub_ack_result.take() {
                     Some(Ok((mut buffered, ack))) => {
                         for frame in &mut buffered {
@@ -3195,6 +3389,7 @@ mod handshake_and_connected_loop_tests {
         running_audio: bool,
         camera_active: bool,
         restart_gate: Option<RestartGate>,
+        stop_audio_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
         outbound_h264_tx_slot: Arc<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>>,
         cam_preview_slot: Arc<Mutex<Option<VideoFrameSink>>>,
         screen_preview_slot: Arc<Mutex<Option<VideoFrameSink>>>,
@@ -3207,11 +3402,19 @@ mod handshake_and_connected_loop_tests {
         type ScreenShare = Arc<MockLog>;
 
         fn stop_audio(&mut self) -> crate::session::io::BoxFuture<'static, ()> {
-            if self.running_audio {
-                self.running_audio = false;
-                self.log.audio_stop_count.fetch_add(1, Ordering::SeqCst);
-            }
-            Box::pin(async {})
+            let was_running = self.running_audio;
+            self.running_audio = false;
+            let log = Arc::clone(&self.log);
+            let gate = self.stop_audio_gate.take();
+            Box::pin(async move {
+                if was_running {
+                    if let Some((entered, release)) = gate {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                    log.audio_stop_count.fetch_add(1, Ordering::SeqCst);
+                }
+            })
         }
 
         fn switch_audio(
@@ -3379,11 +3582,14 @@ mod handshake_and_connected_loop_tests {
         fail_send_on_call: Option<usize>,
         join_ack: Option<Result<(Vec<SdkSignalFrame>, SdkJoinAckFrame)>>,
         sub_ack: Option<Result<(Vec<SdkSignalFrame>, SdkSubscribeAckFrame)>>,
+        sub_ack_block: Option<Arc<tokio::sync::Notify>>,
         create_rtc_err: Option<HuddleError>,
         rtc_initial_state: RTCPeerConnectionState,
         fail_offer: bool,
         fail_set_remote_answer: bool,
         audio_script: AudioStartScript,
+        audio_started: Option<Arc<tokio::sync::Notify>>,
+        stop_audio_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
         /// When set, the first audio / camera / screen-share restart blocks on it.
         restart_gate: Option<RestartGate>,
         inbound_signal_rx: Option<mpsc::UnboundedReceiver<Result<Option<SdkSignalFrame>>>>,
@@ -3432,11 +3638,14 @@ mod handshake_and_connected_loop_tests {
                 fail_send_on_call: None,
                 join_ack: Some(Ok((Vec::new(), join_ack))),
                 sub_ack: Some(Ok((Vec::new(), sub_ack))),
+                sub_ack_block: None,
                 create_rtc_err: None,
                 rtc_initial_state: RTCPeerConnectionState::Connecting,
                 fail_offer: false,
                 fail_set_remote_answer: false,
                 audio_script: AudioStartScript::Ok,
+                audio_started: None,
+                stop_audio_gate: None,
                 restart_gate: None,
                 inbound_signal_rx: Some(sig_rx),
                 pc_state_tx: Arc::new(Mutex::new(None)),
@@ -3472,6 +3681,7 @@ mod handshake_and_connected_loop_tests {
                     send_calls: 0,
                     join_ack_result: self.join_ack.take(),
                     sub_ack_result: self.sub_ack.take(),
+                    sub_ack_block: self.sub_ack_block.take(),
                     inbound_rx: self.inbound_signal_rx.take().unwrap_or(fallback_rx),
                 })
             })
@@ -3492,15 +3702,23 @@ mod handshake_and_connected_loop_tests {
             let scr_slot = Arc::clone(&self.screen_preview);
             let script = std::mem::replace(&mut self.audio_script, AudioStartScript::Ok);
             let gate = self.restart_gate.take();
+            let audio_started = self.audio_started.take();
+            let stop_audio_gate = self.stop_audio_gate.take();
             tokio::spawn(async move {
-                let media = |log| MockMedia {
-                    log,
-                    running_audio: true,
-                    camera_active: false,
-                    restart_gate: gate,
-                    outbound_h264_tx_slot: h264_slot,
-                    cam_preview_slot: cam_slot,
-                    screen_preview_slot: scr_slot,
+                let media = |log| {
+                    if let Some(started) = audio_started {
+                        started.notify_one();
+                    }
+                    MockMedia {
+                        log,
+                        running_audio: true,
+                        camera_active: false,
+                        restart_gate: gate,
+                        stop_audio_gate,
+                        outbound_h264_tx_slot: h264_slot,
+                        cam_preview_slot: cam_slot,
+                        screen_preview_slot: scr_slot,
+                    }
                 };
                 match script {
                     AudioStartScript::Ok => Ok(media(log)),
@@ -4789,5 +5007,214 @@ mod handshake_and_connected_loop_tests {
             .expect("loop exited cleanly")
             .unwrap();
         assert!(matches!(exit, LoopExit::LeftCleanly));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn five_xx_error_before_ice_connect_terminates_after_max_reconnects_with_backoff() {
+        struct FiveXxBeforeConnectRunner {
+            creds: HuddleCredentials,
+            config: HuddleAudioConfig,
+            updates: mpsc::UnboundedSender<HuddleUpdate>,
+            start: tokio::time::Instant,
+            observed: Vec<(u32, Duration)>,
+        }
+
+        impl ReconnectRunner for FiveXxBeforeConnectRunner {
+            fn run_attempt<'a>(
+                &'a mut self,
+                attempt: u32,
+                snap: &'a mut HuddleSessionSnapshot,
+                ctrl_rx: &'a mut mpsc::UnboundedReceiver<HuddleControl>,
+                pending_controls: &'a mut VecDeque<HuddleControl>,
+            ) -> Pin<Box<dyn Future<Output = LoopExit> + Send + 'a>> {
+                let elapsed = self.start.elapsed();
+                self.observed.push((attempt, elapsed));
+                assert!(
+                    self.observed.len() <= (MAX_RECONNECTS + 2) as usize,
+                    "5xx before ICE connect must not loop infinitely: observed={:?}",
+                    self.observed
+                );
+                Box::pin(async move {
+                    let (mut factory, sig_tx, _log) = MockFactory::ok_default();
+                    // ICE never reaches Connected (`ever_connected == false`).
+                    factory.rtc_initial_state = RTCPeerConnectionState::Connecting;
+                    sig_tx
+                        .send(Ok(Some(SdkSignalFrame {
+                            r#type: Some(sdk_signal_frame::Type::Leave as i32),
+                            error: Some(crate::proto::SdkErrorFrame {
+                                status: Some(503),
+                                description: Some("sfu unavailable".into()),
+                            }),
+                            ..Default::default()
+                        })))
+                        .unwrap();
+                    run_connected_loop_with(
+                        &mut factory,
+                        &self.creds,
+                        &mut self.config,
+                        snap,
+                        ctrl_rx,
+                        pending_controls,
+                        &self.updates,
+                        attempt > 0,
+                    )
+                    .await
+                })
+            }
+        }
+
+        let (_ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
+        let (upd_tx, _upd_rx) = mpsc::unbounded_channel();
+        let mut runner = FiveXxBeforeConnectRunner {
+            creds: creds(),
+            config: HuddleAudioConfig::default(),
+            updates: upd_tx.clone(),
+            start: tokio::time::Instant::now(),
+            observed: Vec::new(),
+        };
+        let mut snap = HuddleSessionSnapshot::default();
+
+        run_reconnect_supervisor(&mut runner, &mut snap, &mut ctrl_rx, &upd_tx).await;
+
+        assert_eq!(runner.observed.len(), (MAX_RECONNECTS + 1) as usize);
+        let attempts: Vec<u32> = runner.observed.iter().map(|(a, _)| *a).collect();
+        let times: Vec<Duration> = runner.observed.iter().map(|(_, d)| *d).collect();
+        assert_eq!(attempts, vec![0, 1, 2, 3]);
+        // Exponential backoff: initial attempt at 0s, then +1s (1s), +2s (3s), +4s (7s).
+        assert_eq!(
+            times,
+            vec![
+                Duration::from_secs(0),
+                Duration::from_secs(1),
+                Duration::from_secs(3),
+                Duration::from_secs(7),
+            ]
+        );
+        assert_eq!(snap.phase, HuddlePhase::Failed);
+        assert!(
+            snap.error.as_deref().is_some_and(|e| e.contains("503")),
+            "expected final error to report status 503, got {:?}",
+            snap.error
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mid_handshake_leave_awaits_audio_start_guard_stop_audio_before_returning() {
+        let audio_started = Arc::new(tokio::sync::Notify::new());
+        let sub_ack_entered = Arc::new(tokio::sync::Notify::new());
+        let stop_entered = Arc::new(tokio::sync::Notify::new());
+        let stop_release = Arc::new(tokio::sync::Notify::new());
+
+        let (mut factory, _sig_tx, log) = MockFactory::ok_default();
+        factory.audio_started = Some(Arc::clone(&audio_started));
+        factory.sub_ack_block = Some(Arc::clone(&sub_ack_entered));
+        factory.stop_audio_gate = Some((Arc::clone(&stop_entered), Arc::clone(&stop_release)));
+
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
+        let (upd_tx, _upd_rx) = mpsc::unbounded_channel();
+        let c = creds();
+        let loop_task = tokio::spawn(async move {
+            let mut cfg = HuddleAudioConfig::default();
+            let mut snap = HuddleSessionSnapshot::default();
+            let mut pending = VecDeque::new();
+            run_connected_loop_with(
+                &mut factory,
+                &c,
+                &mut cfg,
+                &mut snap,
+                &mut ctrl_rx,
+                &mut pending,
+                &upd_tx,
+                false,
+            )
+            .await
+        });
+
+        // Wait until audio startup has opened and the handshake is parked awaiting SUBSCRIBE_ACK.
+        sub_ack_entered.notified().await;
+        audio_started.notified().await;
+
+        ctrl_tx.send(HuddleControl::Leave).unwrap();
+
+        // AudioStartGuard::drop must kick off `stop_audio`.
+        stop_entered.notified().await;
+
+        // While `stop_audio` is still running (< 800 ms cleanup timeout), `run_connected_loop_with`
+        // must wait instead of returning `LeftCleanly` with open audio hardware.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !loop_task.is_finished(),
+            "mid-handshake Leave must await AudioStartGuard stop_audio before returning LeftCleanly"
+        );
+        assert_eq!(log.audio_stop_count.load(Ordering::SeqCst), 0);
+
+        stop_release.notify_one();
+        let exit = loop_task.await.unwrap();
+        assert!(matches!(exit, LoopExit::LeftCleanly));
+        assert_eq!(
+            log.audio_stop_count.load(Ordering::SeqCst),
+            1,
+            "stop_audio must complete before run_connected_loop_with returns LeftCleanly"
+        );
+        assert_eq!(log.leave_and_close_count.load(Ordering::SeqCst), 1);
+        assert_eq!(log.peer_close_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn subscribe_in_flight_timeout_triggers_reconnect_preserving_ever_connected() {
+        for (rtc_state, expected_was_connected) in [
+            (RTCPeerConnectionState::Connected, true),
+            (RTCPeerConnectionState::Connecting, false),
+        ] {
+            let (mut factory, sig_tx, log) = MockFactory::ok_default();
+            factory.rtc_initial_state = rtc_state;
+
+            // Send an INDEX advertising a remote peer video source to trigger a renegotiation
+            // SUBSCRIBE, and never reply with SUBSCRIBE_ACK so the peer stays in HaveLocalOffer.
+            let (_, index_frame) = buffered_frames();
+            sig_tx.send(Ok(Some(index_frame))).unwrap();
+
+            let (_ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
+            let (upd_tx, _upd_rx) = mpsc::unbounded_channel();
+            let mut cfg = HuddleAudioConfig::default();
+            let mut snap = HuddleSessionSnapshot::default();
+            let mut pending = VecDeque::new();
+
+            let started = tokio::time::Instant::now();
+            let exit = run_connected_loop_with(
+                &mut factory,
+                &creds(),
+                &mut cfg,
+                &mut snap,
+                &mut ctrl_rx,
+                &mut pending,
+                &upd_tx,
+                false,
+            )
+            .await;
+
+            assert_eq!(
+                started.elapsed(),
+                SUBSCRIBE_IN_FLIGHT_TIMEOUT,
+                "renegotiation SUBSCRIBE watchdog must fire at SUBSCRIBE_IN_FLIGHT_TIMEOUT"
+            );
+            assert!(
+                matches!(
+                    &exit,
+                    LoopExit::Reconnect {
+                        err: HuddleError::Signaling(msg),
+                        was_connected,
+                    } if msg.contains("SUBSCRIBE_ACK timed out")
+                        && *was_connected == expected_was_connected
+                ),
+                "expected Reconnect with was_connected={expected_was_connected}, got {exit:?}"
+            );
+            assert_eq!(
+                log.peer_close_count.load(Ordering::SeqCst),
+                1,
+                "wedged HaveLocalOffer peer must be closed on reconnect"
+            );
+            drop(sig_tx);
+        }
     }
 }
