@@ -100,7 +100,25 @@ fn apply(store: &mut Store, ws: &TeamId, event: SlackEvent) -> store::Result<Opt
                 None
             }
         }
-        SlackEvent::ChannelLeft(e) => {
+        SlackEvent::ChannelArchive(e) | SlackEvent::GroupArchive(e) => {
+            if let Some(mut conv) = store.conversation(ws, &e.channel)? {
+                conv.is_archived = true;
+                store.upsert_conversation(ws, &conv)?;
+                Some(Event::Conversations(vec![e.channel]))
+            } else {
+                None
+            }
+        }
+        SlackEvent::ChannelUnarchive(e) | SlackEvent::GroupUnarchive(e) => {
+            if let Some(mut conv) = store.conversation(ws, &e.channel)? {
+                conv.is_archived = false;
+                store.upsert_conversation(ws, &conv)?;
+                Some(Event::Conversations(vec![e.channel]))
+            } else {
+                None
+            }
+        }
+        SlackEvent::ChannelLeft(e) | SlackEvent::GroupLeft(e) => {
             if let Some(mut conv) = store.conversation(ws, &e.channel)? {
                 conv.is_member = false;
                 store.upsert_conversation(ws, &conv)?;
@@ -109,7 +127,7 @@ fn apply(store: &mut Store, ws: &TeamId, event: SlackEvent) -> store::Result<Opt
                 None
             }
         }
-        SlackEvent::ChannelDeleted(e) => {
+        SlackEvent::ChannelDeleted(e) | SlackEvent::GroupDeleted(e) => {
             if let Some(mut conv) = store.conversation(ws, &e.channel)? {
                 conv.is_archived = true;
                 conv.is_member = false;
@@ -2047,5 +2065,103 @@ mod tests {
         assert_eq!(after.reply_count, Some(2));
         assert_eq!(after.reply_users, vec![UserId::from("U1")]);
         assert_eq!(after.latest_reply, Some(latest_ts));
+    }
+
+    #[test]
+    fn group_lifecycle_events_update_membership_and_archive_state() {
+        let mut store = Store::open_in_memory().expect("store");
+        let ch = ChannelId::from("G1");
+        store
+            .upsert_conversation(
+                &ws(),
+                &crate::types::Conversation {
+                    id: ch.clone(),
+                    name: Some("secret-ops".into()),
+                    is_group: true,
+                    is_private: true,
+                    is_member: true,
+                    is_archived: false,
+                    ..Default::default()
+                },
+            )
+            .expect("seed private channel");
+
+        let archived = apply_event(
+            &mut store,
+            &ws(),
+            event(r#"{"type":"group_archive","channel":"G1","user":"U1"}"#),
+        );
+        assert_eq!(archived, Some(Event::Conversations(vec![ch.clone()])));
+        assert!(
+            store
+                .conversation(&ws(), &ch)
+                .expect("query")
+                .expect("stored")
+                .is_archived
+        );
+
+        let unarchived = apply_event(
+            &mut store,
+            &ws(),
+            event(r#"{"type":"group_unarchive","channel":"G1","user":"U1"}"#),
+        );
+        assert_eq!(unarchived, Some(Event::Conversations(vec![ch.clone()])));
+        assert!(
+            !store
+                .conversation(&ws(), &ch)
+                .expect("query")
+                .expect("stored")
+                .is_archived
+        );
+
+        let left = apply_event(
+            &mut store,
+            &ws(),
+            event(r#"{"type":"group_left","channel":"G1"}"#),
+        );
+        assert_eq!(left, Some(Event::Conversations(vec![ch.clone()])));
+        let after_left = store
+            .conversation(&ws(), &ch)
+            .expect("query")
+            .expect("stored");
+        assert!(!after_left.is_member);
+        assert!(!after_left.is_archived);
+
+        // Re-join then delete: sets both is_archived=true and is_member=false.
+        let mut rejoined = after_left;
+        rejoined.is_member = true;
+        store
+            .upsert_conversation(&ws(), &rejoined)
+            .expect("re-seed member");
+        let deleted = apply_event(
+            &mut store,
+            &ws(),
+            event(r#"{"type":"group_deleted","channel":"G1"}"#),
+        );
+        assert_eq!(deleted, Some(Event::Conversations(vec![ch.clone()])));
+        let after_deleted = store
+            .conversation(&ws(), &ch)
+            .expect("query")
+            .expect("stored");
+        assert!(after_deleted.is_archived);
+        assert!(!after_deleted.is_member);
+
+        // Unknown channel returns None for all 4 variants.
+        for ty in [
+            "group_archive",
+            "group_unarchive",
+            "group_left",
+            "group_deleted",
+        ] {
+            assert_eq!(
+                apply_event(
+                    &mut store,
+                    &ws(),
+                    event(&format!(r#"{{"type":"{ty}","channel":"G_MISSING"}}"#))
+                ),
+                None,
+                "{ty} on unknown channel must return None"
+            );
+        }
     }
 }

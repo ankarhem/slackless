@@ -6,7 +6,7 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::ptr::NonNull;
 use std::sync::{Arc, LazyLock, Mutex, Once, PoisonError};
 
@@ -633,6 +633,20 @@ fn macos_browser_app_name(browser: BrowserApp) -> &'static str {
     }
 }
 
+fn browser_bundle_id(browser: BrowserApp) -> &'static str {
+    match browser {
+        BrowserApp::Safari => "com.apple.Safari",
+        BrowserApp::Firefox => "org.mozilla.firefox",
+    }
+}
+
+fn is_bundle_installed(bundle_id: &str) -> bool {
+    let id = NSString::from_str(bundle_id);
+    NSWorkspace::sharedWorkspace()
+        .URLForApplicationWithBundleIdentifier(&id)
+        .is_some()
+}
+
 fn xml_escape(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
@@ -735,7 +749,7 @@ impl ShellOpener for MacPlatform {
     }
 
     fn open_url_in_browser(&self, url: &str, browser: BrowserApp) -> bool {
-        if crate::TEST_BUILD {
+        if crate::TEST_BUILD || !is_bundle_installed(browser_bundle_id(browser)) {
             return false;
         }
         let mut cmd = Command::new("open");
@@ -777,6 +791,32 @@ impl LaunchAtLogin for MacPlatform {
     }
 }
 
+static ACTIVE_SPEECH: Mutex<Option<Child>> = Mutex::new(None);
+
+fn stop_and_reap(child: &mut Child) {
+    match child.try_wait() {
+        Ok(Some(_)) => {}
+        Ok(None) | Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn replace_active_speech(
+    slot: &Mutex<Option<Child>>,
+    spawn: impl FnOnce() -> std::io::Result<Child>,
+) {
+    let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(mut prev) = guard.take() {
+        stop_and_reap(&mut prev);
+    }
+    match spawn() {
+        Ok(child) => *guard = Some(child),
+        Err(error) => tracing::warn!(%error, "could not spawn /usr/bin/say"),
+    }
+}
+
 fn truncate_announcement(text: &str, max_chars: usize) -> String {
     text.trim().chars().take(max_chars).collect()
 }
@@ -791,9 +831,14 @@ impl SpeechAnnouncer for MacPlatform {
         if crate::TEST_BUILD || spoken.is_empty() {
             return;
         }
-        let mut cmd = Command::new("/usr/bin/say");
-        cmd.args(["-r", "210", "--", &spoken]);
-        let _ = spawn_detached(cmd);
+        replace_active_speech(&ACTIVE_SPEECH, || {
+            Command::new("/usr/bin/say")
+                .args(["-r", "210", "--", &spoken])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+        });
     }
 }
 
@@ -989,5 +1034,77 @@ mod tests {
         let stamped = u64::from_str_radix(fields[1], 16).unwrap();
         assert!((start..=end).contains(&stamped), "download time in {value}");
         assert_eq!(fields[2], "Slackless", "{value}");
+    }
+
+    #[test]
+    fn browser_bundle_id_maps_all_variants_and_rejects_missing_bundle() {
+        assert_eq!(browser_bundle_id(BrowserApp::Safari), "com.apple.Safari");
+        assert_eq!(
+            browser_bundle_id(BrowserApp::Firefox),
+            "org.mozilla.firefox"
+        );
+        assert!(
+            !is_bundle_installed("dev.slackless.nonexistent.browser.bundle.id"),
+            "unknown bundle identifier must report not installed"
+        );
+    }
+
+    #[test]
+    fn replace_active_speech_kills_and_reaps_previous_child() {
+        let slot: Mutex<Option<Child>> = Mutex::new(None);
+        replace_active_speech(&slot, || {
+            Command::new("/bin/sleep")
+                .arg("60")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+        });
+        let first_pid = slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .expect("first child tracked")
+            .id();
+
+        replace_active_speech(&slot, || {
+            Command::new("/usr/bin/true")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+        });
+        let second_pid = slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .expect("second child tracked")
+            .id();
+        assert_ne!(first_pid, second_pid);
+
+        // First child was killed and reaped: signal 0 must report ESRCH (no such process).
+        // SAFETY: `kill(pid, 0)` only probes process existence without sending a signal.
+        let alive = unsafe { libc::kill(first_pid as libc::pid_t, 0) };
+        assert_eq!(
+            alive, -1,
+            "previous speech child must be terminated and reaped before spawning next"
+        );
+
+        // Clean up the second child so no process outlives the test.
+        if let Some(mut child) = slot.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            stop_and_reap(&mut child);
+        }
+    }
+
+    #[test]
+    fn is_bundle_installed_distinguishes_present_and_absent_apps() {
+        assert!(
+            is_bundle_installed("com.apple.Safari"),
+            "Safari bundle must be reported installed on macOS"
+        );
+        assert!(
+            !is_bundle_installed("dev.slackless.nonexistent.browser.bundle"),
+            "non-existent bundle id must not be reported installed"
+        );
     }
 }

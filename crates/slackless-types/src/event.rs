@@ -54,6 +54,10 @@ tagged_enum! {
         "channel_unarchive" => ChannelUnarchive(ChannelRefEvent),
         "channel_left" => ChannelLeft(ChannelRefEvent),
         "channel_deleted" => ChannelDeleted(ChannelRefEvent),
+        "group_archive" => GroupArchive(ChannelRefEvent),
+        "group_unarchive" => GroupUnarchive(ChannelRefEvent),
+        "group_left" => GroupLeft(ChannelRefEvent),
+        "group_deleted" => GroupDeleted(ChannelRefEvent),
         "im_created" => ImCreated(ChannelMaybeObjectEvent),
         "im_open" => ImOpen(ChannelMaybeObjectEvent),
         "im_close" => ImClose(ChannelRefEvent),
@@ -1127,5 +1131,45 @@ mod tests {
             1,
             "duplicate subtype key in {raw}"
         );
+    }
+
+    #[test]
+    fn group_lifecycle_events_parse_and_round_trip() {
+        let cases = [
+            (
+                r#"{"type":"group_archive","channel":"G1","user":"U1","event_ts":"1700000001.000100"}"#,
+                "group_archive",
+            ),
+            (
+                r#"{"type":"group_unarchive","channel":"G1","user":"U1","event_ts":"1700000002.000100"}"#,
+                "group_unarchive",
+            ),
+            (
+                r#"{"type":"group_left","channel":"G1","event_ts":"1700000003.000100"}"#,
+                "group_left",
+            ),
+            (
+                r#"{"type":"group_deleted","channel":"G1","event_ts":"1700000004.000100"}"#,
+                "group_deleted",
+            ),
+        ];
+        for (raw, expected_type) in cases {
+            let ev = parse(raw);
+            assert_eq!(ev.type_str(), expected_type);
+            match (expected_type, &ev) {
+                ("group_archive", SlackEvent::GroupArchive(e))
+                | ("group_unarchive", SlackEvent::GroupUnarchive(e))
+                | ("group_left", SlackEvent::GroupLeft(e))
+                | ("group_deleted", SlackEvent::GroupDeleted(e)) => {
+                    assert_eq!(e.channel.as_str(), "G1");
+                }
+                (_, other) => panic!("expected {expected_type}, got {other:?}"),
+            }
+            let encoded = serde_json::to_value(&ev).expect("serialize group event");
+            assert_eq!(encoded["type"], expected_type);
+            let decoded: SlackEvent =
+                serde_json::from_value(encoded).expect("round-trip group event");
+            assert_eq!(decoded, ev);
+        }
     }
 }

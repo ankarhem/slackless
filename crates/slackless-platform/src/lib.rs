@@ -481,7 +481,8 @@ pub trait CalendarProvider {
 
 /// Speak short accessibility / incoming-message announcements aloud using OS text-to-speech.
 ///
-/// macOS: detached `/usr/bin/say`.
+/// macOS: `/usr/bin/say`, terminating and reaping any prior in-flight utterance so announcements
+/// never overlap.
 pub trait SpeechAnnouncer {
     /// Whether this platform supports native spoken announcements.
     fn supports_announcements(&self) -> bool {

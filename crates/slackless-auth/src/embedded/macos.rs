@@ -27,7 +27,8 @@ use objc2_web_kit::{
 use slackless_types::net::redact_url;
 
 use super::{
-    SignInRequest, WebviewCapture, capture_script, capture_sessions, is_slack_https_url, user_agent,
+    SignInRequest, WebviewCapture, capture_script, capture_sessions, filter_captured_sessions,
+    is_slack_https_url, user_agent,
 };
 use crate::error::{AuthError, Result};
 use crate::session::Session;
@@ -42,6 +43,8 @@ const IPC_SHIM: &str = "Object.defineProperty(window, 'ipc', { value: Object.fre
 /// What the window's callbacks share with the completion handler of a cookie read.
 #[derive(Default)]
 struct State {
+    /// Requested workspace domain, if the caller deep-linked to a specific workspace.
+    workspace_domain: Option<String>,
     /// Set once sign-in is over: the captured sessions, or why it ended without any.
     outcome: RefCell<Option<Result<Vec<Session>>>>,
     reported_foreign_page: Cell<bool>,
@@ -121,12 +124,17 @@ impl State {
             local_config_v2: local_config_v2.to_owned(),
             d_cookie,
         }) {
-            // Not signed in to a workspace yet: the page posts again every second.
-            Ok(sessions) if sessions.is_empty() => {}
+            // Not signed in to the requested workspace yet: the page posts again every second.
+            Ok(sessions) => {
+                let sessions = filter_captured_sessions(sessions, self.workspace_domain.as_deref());
+                if !sessions.is_empty() {
+                    self.finish(Ok(sessions), mtm);
+                }
+            }
             Err(AuthError::Json(err)) => {
                 tracing::debug!(error = %err, "ignoring transient malformed localConfig_v2 during sign-in");
             }
-            captured => self.finish(captured, mtm),
+            Err(err) => self.finish(Err(err), mtm),
         }
     }
 }
@@ -296,16 +304,17 @@ pub fn embedded_sign_in(request: SignInRequest) -> Result<Vec<Session>> {
         .ok_or_else(|| window_error("the sign-in window can only open on the main thread"))?;
     // Outside the event loop nothing drains the main thread's autoreleased objects: do it here,
     // so the window and its web content are gone when this returns.
-    autoreleasepool(|_| run_window(mtm, &request.url()))
+    autoreleasepool(|_| run_window(mtm, &request))
 }
 
 fn window_error(what: &str) -> AuthError {
     AuthError::SignInWindow(what.to_owned())
 }
 
-/// Shows the sign-in window on `url` and runs the event loop until sign-in is over.
-fn run_window(mtm: MainThreadMarker, url: &str) -> Result<Vec<Session>> {
-    let url = NSURL::URLWithString(&NSString::from_str(url))
+/// Shows the sign-in window on `request.url()` and runs the event loop until sign-in is over.
+fn run_window(mtm: MainThreadMarker, request: &SignInRequest) -> Result<Vec<Session>> {
+    let url = request.url();
+    let url = NSURL::URLWithString(&NSString::from_str(&url))
         .ok_or_else(|| window_error("the sign-in address is not a valid URL"))?;
 
     let frame = NSRect::new(NSPoint::ZERO, NSSize::new(520.0, 760.0));
@@ -328,15 +337,18 @@ fn run_window(mtm: MainThreadMarker, url: &str) -> Result<Vec<Session>> {
     window.setTitlebarSeparatorStyle(NSTitlebarSeparatorStyle::None);
     window.center();
 
-    let state = Rc::new(State::default());
+    let state = Rc::new(State {
+        workspace_domain: request.workspace_domain.clone(),
+        ..Default::default()
+    });
     // SAFETY: plain WebKit setup on the main thread (`mtm`), with live objects of the types each
     // call expects. The handler and delegates registered here are kept alive by `delegate` and
     // unregistered below before it is dropped.
     let (webview, controller, delegate) = unsafe {
         let configuration = WKWebViewConfiguration::new(mtm);
-        // The persistent store: whoever is still signed in to Slack or their SSO provider from
-        // an earlier sign-in is not asked again.
-        let store = WKWebsiteDataStore::defaultDataStore(mtm);
+        // Ephemeral store so stale `localConfig_v2` entries and revoked Slack cookies never
+        // persist across sign-in windows or short-circuit sign-out / adding a second workspace.
+        let store = WKWebsiteDataStore::nonPersistentDataStore(mtm);
         configuration.setWebsiteDataStore(&store);
         configuration.preferences().setTabFocusesLinks(true);
 

@@ -157,6 +157,42 @@ fn is_slack_https_url(raw: &str) -> bool {
     })
 }
 
+/// Gates captured sessions against `workspace_domain`:
+/// - When `workspace_domain` normalizes to a specific Slack workspace host, returns `sessions`
+///   only once at least one captured session matches that host (otherwise returns an empty `Vec`
+///   so the sign-in window stays open while Slack redirects through another workspace).
+/// - When `workspace_domain` is `None` (or resolves only to a generic Slack origin), returns
+///   `sessions` as-is.
+#[cfg(any(test, feature = "webview"))]
+pub(crate) fn filter_captured_sessions(
+    sessions: Vec<Session>,
+    workspace_domain: Option<&str>,
+) -> Vec<Session> {
+    let Some(expected_host) = workspace_domain
+        .and_then(domain_url)
+        .filter(|url| is_slack_https_url(url))
+        .and_then(|url| normalized_host(&url))
+        .filter(|host| host != "slack.com" && host != "app.slack.com")
+    else {
+        return sessions;
+    };
+    if sessions.iter().any(|session| {
+        normalized_host(&session.workspace_url).is_some_and(|host| host == expected_host)
+    }) {
+        sessions
+    } else {
+        Vec::new()
+    }
+}
+
+#[cfg(any(test, feature = "webview"))]
+fn normalized_host(raw: &str) -> Option<String> {
+    Url::parse(raw)
+        .ok()?
+        .host_str()
+        .map(str::to_ascii_lowercase)
+}
+
 /// Whether the embedded sign-in webview may navigate to `url`: blocks `slack:` deep links
 /// (case-insensitively) so the launcher never hands off the session to the desktop Slack app.
 #[cfg(any(test, feature = "webview"))]
@@ -253,6 +289,7 @@ fn capture_script() -> String {
         location.replace(web ? web.href : "{APP_CLIENT_URL}");
         return;
       }}
+      if (!window.location.pathname.startsWith("/client/")) return;
       const config = window.localStorage.getItem("localConfig_v2");
       if (config && config.includes("xoxc-")) window.ipc.postMessage(config);
     }} catch (_) {{}}
@@ -337,7 +374,11 @@ pub fn embedded_sign_in(request: SignInRequest) -> Result<Vec<Session>> {
     let popups = event_loop.create_proxy();
     let script = capture_script();
     let reported_foreign_page = std::cell::Cell::new(false);
-    let mut builder = WebViewBuilder::new().with_url(request.url());
+    let mut builder = WebViewBuilder::new()
+        // Ephemeral session storage so adding another workspace never reuses prior cookies or
+        // localStorage (matching macOS `WKWebsiteDataStore::nonPersistentDataStore`).
+        .with_incognito(true)
+        .with_url(request.url());
     if let Some(ua) = user_agent() {
         builder = builder.with_user_agent(ua);
     }
@@ -399,12 +440,21 @@ pub fn embedded_sign_in(request: SignInRequest) -> Result<Vec<Session>> {
                     local_config_v2,
                     d_cookie,
                 }) {
-                    Ok(sessions) if sessions.is_empty() => {}
+                    Ok(sessions) => {
+                        let sessions = filter_captured_sessions(
+                            sessions,
+                            request.workspace_domain.as_deref(),
+                        );
+                        if !sessions.is_empty() {
+                            outcome = Ok(sessions);
+                            *control_flow = ControlFlow::Exit;
+                        }
+                    }
                     Err(AuthError::Json(err)) => {
                         tracing::debug!(error = %err, "ignoring transient malformed localConfig_v2 during sign-in");
                     }
-                    captured => {
-                        outcome = captured;
+                    Err(err) => {
+                        outcome = Err(err);
                         *control_flow = ControlFlow::Exit;
                     }
                 }
@@ -673,6 +723,79 @@ mod tests {
         assert_eq!(
             team_workspace_url(&team_with_path).as_deref(),
             Some("https://acme.slack.com/")
+        );
+    }
+
+    #[test]
+    fn capture_script_gates_local_config_posting_on_client_pathname() {
+        let script = capture_script();
+        let client_guard = r#"!window.location.pathname.startsWith("/client/")"#;
+        let guard_pos = script
+            .find(client_guard)
+            .expect("capture_script must gate posting on /client/ pathname");
+        let storage_pos = script
+            .find(r#"window.localStorage.getItem("localConfig_v2")"#)
+            .expect("capture_script must read localConfig_v2");
+        let post_pos = script
+            .find("window.ipc.postMessage(config)")
+            .expect("capture_script must post config");
+        assert!(
+            guard_pos < storage_pos && storage_pos < post_pos,
+            "capture_script must return on non-/client/ paths (e.g. /signin) before reading or posting localConfig_v2:\n{script}"
+        );
+    }
+
+    #[test]
+    fn filter_captured_sessions_gates_on_requested_workspace_domain() {
+        let only_alpha = capture_sessions(&capture(
+            r#"{
+                "teams": {
+                    "T1": { "token": "xoxc-1", "url": "https://alpha.slack.com/", "user_id": "U1" }
+                }
+            }"#,
+        ))
+        .expect("capture alpha");
+
+        // Workspace A alone must be rejected when the caller asked to sign into Workspace B.
+        assert!(
+            filter_captured_sessions(only_alpha.clone(), Some("beta")).is_empty(),
+            "unrelated workspace must not prematurely complete sign-in for beta"
+        );
+        assert!(
+            filter_captured_sessions(only_alpha.clone(), Some("https://beta.slack.com/client/T2"))
+                .is_empty()
+        );
+
+        // Generic sign-in (None, slack.com, app.slack.com) and case-insensitive matching domain
+        // all accept Workspace A.
+        assert_eq!(filter_captured_sessions(only_alpha.clone(), None).len(), 1);
+        assert_eq!(
+            filter_captured_sessions(only_alpha.clone(), Some("https://slack.com")).len(),
+            1
+        );
+        assert_eq!(
+            filter_captured_sessions(only_alpha.clone(), Some("https://app.slack.com/client"))
+                .len(),
+            1
+        );
+        assert_eq!(filter_captured_sessions(only_alpha, Some("ALPHA")).len(), 1);
+
+        // Once Workspace B is present in localConfig_v2, capture is accepted.
+        let alpha_and_beta = capture_sessions(&capture(
+            r#"{
+                "teams": {
+                    "T1": { "token": "xoxc-1", "url": "https://alpha.slack.com/", "user_id": "U1" },
+                    "T2": { "token": "xoxc-2", "domain": "beta", "user_id": "U2" }
+                }
+            }"#,
+        ))
+        .expect("capture alpha and beta");
+        let accepted = filter_captured_sessions(alpha_and_beta, Some("beta"));
+        assert_eq!(accepted.len(), 2);
+        assert!(
+            accepted
+                .iter()
+                .any(|s| s.workspace_url == "https://beta.slack.com/")
         );
     }
 }

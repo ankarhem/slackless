@@ -433,6 +433,9 @@ void slackless_draw_overlay_set_pen_mode(
                 if (g_draw_overlay_win) {
                     [g_draw_overlay_win orderOut:nil];
                 }
+                if (cb) {
+                    cb(ctx, 4, 0.0, 0.0);
+                }
                 return;
             }
             ensure_draw_overlay_window(frame);

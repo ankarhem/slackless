@@ -345,9 +345,7 @@ impl<B: Backend> Core<B> {
                         }
                     }
                 }
-                if let Some(channel) = refresh_target(&event) {
-                    self.refresh_conversation(channel);
-                }
+                let refresh_channel = refresh_target(&event);
                 let lifecycle_hydrate = lifecycle_hydrate_target(&event);
                 let deferred_bot = self.attach_cached_bot_profile(&mut event);
                 self.unfurls.resolve(event_messages(&event));
@@ -387,6 +385,9 @@ impl<B: Backend> Core<B> {
                 let (changed, hydrate_target) = store_res.unwrap_or((None, None));
                 if let Some(changed) = changed {
                     self.events.emit(changed);
+                }
+                if let Some(channel) = refresh_channel {
+                    self.refresh_conversation(channel);
                 }
                 if let Some((channel, message)) = posted {
                     self.events.emit(Event::MessagePosted { channel, message });
@@ -455,11 +456,20 @@ impl<B: Backend> Core<B> {
         self.spawn("conversations.info", async move {
             let conversation = ctx.backend.conversation_info(channel.clone()).await?;
             let ws = ctx.workspace.clone();
-            with_store(&ctx.store, move |s| {
-                s.merge_conversation(&ws, &conversation)
+            let ch = channel.clone();
+            let changed = with_store(&ctx.store, move |s| {
+                let before = s.conversation(&ws, &ch)?;
+                s.merge_conversation(&ws, &conversation)?;
+                let after = s.conversation(&ws, &ch)?;
+                Ok(conversation_snapshot_changed(
+                    before.as_ref(),
+                    after.as_ref(),
+                ))
             })
             .await?;
-            ctx.events.emit(Event::Conversations(vec![channel]));
+            if changed {
+                ctx.events.emit(Event::Conversations(vec![channel]));
+            }
             Ok(())
         });
     }
@@ -911,11 +921,14 @@ pub(super) fn posted_message(event: &SlackEvent) -> Option<(ChannelId, Box<Messa
 }
 
 /// Conversation events without a conversation object; the store needs a fresh copy.
-/// (`ChannelLeft` is reduced directly in `reducer.rs` because calling `conversations.info`
-/// after leaving a private channel fails with `channel_not_found`.)
+/// (`ChannelLeft` / `GroupLeft` are reduced directly in `reducer.rs` because calling
+/// `conversations.info` after leaving a private channel fails with `channel_not_found`.)
 pub(super) fn refresh_target(event: &SlackEvent) -> Option<ChannelId> {
     match event {
-        SlackEvent::ChannelArchive(e) | SlackEvent::ChannelUnarchive(e) => Some(e.channel.clone()),
+        SlackEvent::ChannelArchive(e)
+        | SlackEvent::ChannelUnarchive(e)
+        | SlackEvent::GroupArchive(e)
+        | SlackEvent::GroupUnarchive(e) => Some(e.channel.clone()),
         _ => None,
     }
 }
@@ -1324,5 +1337,36 @@ mod tests {
             "reconnect flush must preserve strict ascending SQLite FIFO order without duplicates"
         );
         core.shutdown().await;
+    }
+
+    #[test]
+    fn refresh_target_matches_channel_and_group_archive_events_only() {
+        for raw in [
+            r#"{"type":"channel_archive","channel":"C1"}"#,
+            r#"{"type":"channel_unarchive","channel":"C1"}"#,
+            r#"{"type":"group_archive","channel":"G1"}"#,
+            r#"{"type":"group_unarchive","channel":"G1"}"#,
+        ] {
+            let ev: SlackEvent = serde_json::from_str(raw).expect("parse archive event");
+            let expected = if raw.contains("G1") { "G1" } else { "C1" };
+            assert_eq!(
+                refresh_target(&ev),
+                Some(ChannelId::from(expected)),
+                "expected refresh_target for {raw}"
+            );
+        }
+        for raw in [
+            r#"{"type":"channel_left","channel":"C1"}"#,
+            r#"{"type":"group_left","channel":"G1"}"#,
+            r#"{"type":"channel_deleted","channel":"C1"}"#,
+            r#"{"type":"group_deleted","channel":"G1"}"#,
+        ] {
+            let ev: SlackEvent = serde_json::from_str(raw).expect("parse non-refresh event");
+            assert_eq!(
+                refresh_target(&ev),
+                None,
+                "refresh_target must be None for {raw}"
+            );
+        }
     }
 }

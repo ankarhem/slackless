@@ -4,10 +4,10 @@
 //! (section/list/quote/preformatted) holding inline elements (text, link, mentions, emoji, ...).
 //! Every level has an `Unknown` catch-all so a new element type never fails a message.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
-use crate::de::{is_false, null_default};
+use crate::de::{is_false, lenient_i64, null_default};
 use crate::ids::{ChannelId, FileId, TeamId, Ts, UserId, UsergroupId};
 use crate::macros::{string_enum, tagged_enum};
 
@@ -247,10 +247,17 @@ pub struct EmojiElement {
     pub style: Option<TextStyle>,
 }
 
+fn lenient_timestamp<'de, D>(d: D) -> Result<i64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(lenient_i64(d)?.unwrap_or(0))
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DateElement {
     /// Unix seconds.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_timestamp")]
     pub timestamp: i64,
     /// Slack date format string, e.g. `{date_short_pretty} at {time}`.
     #[serde(default, deserialize_with = "null_default")]
@@ -431,5 +438,52 @@ mod tests {
             serde_json::to_value(style).unwrap(),
             json!({"bold": true, "code": true, "underline": true})
         );
+    }
+
+    #[test]
+    fn date_element_accepts_stringified_integer_null_and_missing_timestamps() {
+        let stringified: RichTextElement = serde_json::from_value(json!({
+            "type": "date",
+            "timestamp": "1700000000",
+            "format": "{date_short}"
+        }))
+        .expect("stringified date timestamp");
+        assert!(matches!(
+            stringified,
+            RichTextElement::Date(DateElement {
+                timestamp: 1_700_000_000,
+                ref format,
+                ..
+            }) if format == "{date_short}"
+        ));
+
+        let numeric: RichTextElement = serde_json::from_value(json!({
+            "type": "date",
+            "timestamp": 1_700_000_000,
+            "format": "{date_short}"
+        }))
+        .expect("numeric date timestamp");
+        assert_eq!(numeric, stringified);
+
+        let null_ts: RichTextElement = serde_json::from_value(json!({
+            "type": "date",
+            "timestamp": null,
+            "format": "{date_short}"
+        }))
+        .expect("null date timestamp");
+        assert!(matches!(
+            null_ts,
+            RichTextElement::Date(DateElement { timestamp: 0, .. })
+        ));
+
+        let missing_ts: RichTextElement = serde_json::from_value(json!({
+            "type": "date",
+            "format": "{date_short}"
+        }))
+        .expect("missing date timestamp");
+        assert!(matches!(
+            missing_ts,
+            RichTextElement::Date(DateElement { timestamp: 0, .. })
+        ));
     }
 }

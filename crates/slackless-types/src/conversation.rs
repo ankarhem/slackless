@@ -8,40 +8,66 @@ use crate::ids::{ChannelId, FileId, TeamId, Ts, UserId};
 use crate::macros::string_enum;
 use crate::message::Message;
 
-const FLAG_IS_CHANNEL: u16 = 1 << 0;
-const FLAG_IS_GROUP: u16 = 1 << 1;
-const FLAG_IS_IM: u16 = 1 << 2;
-const FLAG_IS_MPIM: u16 = 1 << 3;
-const FLAG_IS_PRIVATE: u16 = 1 << 4;
-const FLAG_IS_ARCHIVED: u16 = 1 << 5;
-const FLAG_IS_GENERAL: u16 = 1 << 6;
-const FLAG_IS_MEMBER: u16 = 1 << 7;
-const FLAG_IS_OPEN: u16 = 1 << 8;
-const FLAG_IS_SHARED: u16 = 1 << 9;
-const FLAG_IS_EXT_SHARED: u16 = 1 << 10;
-const FLAG_IS_ORG_SHARED: u16 = 1 << 11;
-const FLAG_IS_ORG_DEFAULT: u16 = 1 << 12;
-const FLAG_IS_ORG_MANDATORY: u16 = 1 << 13;
+const FLAG_IS_CHANNEL: u32 = 1 << 0;
+const FLAG_IS_GROUP: u32 = 1 << 1;
+const FLAG_IS_IM: u32 = 1 << 2;
+const FLAG_IS_MPIM: u32 = 1 << 3;
+const FLAG_IS_PRIVATE: u32 = 1 << 4;
+const FLAG_IS_ARCHIVED: u32 = 1 << 5;
+const FLAG_IS_GENERAL: u32 = 1 << 6;
+const FLAG_IS_MEMBER: u32 = 1 << 7;
+const FLAG_IS_OPEN: u32 = 1 << 8;
+const FLAG_IS_SHARED: u32 = 1 << 9;
+const FLAG_IS_EXT_SHARED: u32 = 1 << 10;
+const FLAG_IS_ORG_SHARED: u32 = 1 << 11;
+const FLAG_IS_ORG_DEFAULT: u32 = 1 << 12;
+const FLAG_IS_ORG_MANDATORY: u32 = 1 << 13;
+const FLAG_SHARED_TEAM_IDS: u32 = 1 << 14;
+const FLAG_CONNECTED_TEAM_IDS: u32 = 1 << 15;
+const FLAG_CONNECTED_LIMITED_TEAM_IDS: u32 = 1 << 16;
+const FLAG_PENDING_CONNECTED_TEAM_IDS: u32 = 1 << 17;
+const FLAG_INTERNAL_TEAM_IDS: u32 = 1 << 18;
 
-/// Tracks which `is_*` boolean keys were explicitly present when deserializing a [`Conversation`]
-/// from JSON so [`Conversation::merge`] can distinguish an explicit `false` (e.g. unarchiving or
-/// leaving a channel) from an omitted key.
+/// Tracks which `is_*` boolean keys and Slack Connect `*_team_ids` arrays were explicitly present
+/// when deserializing a [`Conversation`] from JSON so [`Conversation::merge`] can distinguish an
+/// explicit `false` or `[]` (e.g. unarchiving, leaving, or disconnecting Slack Connect teams) from
+/// an omitted or `null` key.
 ///
 /// Equality ignores wire-presence metadata so programmatic and deserialized [`Conversation`]
 /// values with identical fields compare equal.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, Default)]
-pub struct PresentFlags(u16);
+pub struct PresentFlags(u32);
 
 impl PresentFlags {
     #[inline]
-    fn contains(self, bit: u16) -> bool {
+    fn contains(self, bit: u32) -> bool {
         (self.0 & bit) != 0
     }
 
     #[inline]
-    fn insert(&mut self, bit: u16) {
+    fn insert(&mut self, bit: u32) {
         self.0 |= bit;
+    }
+
+    #[inline]
+    fn unpack_bool(&mut self, opt: Option<bool>, bit: u32) -> bool {
+        if let Some(v) = opt {
+            self.insert(bit);
+            v
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    fn unpack_vec<T>(&mut self, opt: Option<Vec<T>>, bit: u32) -> Vec<T> {
+        if let Some(v) = opt {
+            self.insert(bit);
+            v
+        } else {
+            Vec::new()
+        }
     }
 }
 
@@ -222,16 +248,16 @@ struct ConversationWire {
     conversation_host_id: Option<TeamId>,
     #[serde(default)]
     enterprise_id: Option<TeamId>,
-    #[serde(default, deserialize_with = "null_default")]
-    shared_team_ids: Vec<TeamId>,
-    #[serde(default, deserialize_with = "null_default")]
-    connected_team_ids: Vec<TeamId>,
-    #[serde(default, deserialize_with = "null_default")]
-    connected_limited_team_ids: Vec<TeamId>,
-    #[serde(default, deserialize_with = "null_default")]
-    pending_connected_team_ids: Vec<TeamId>,
-    #[serde(default, deserialize_with = "null_default")]
-    internal_team_ids: Vec<TeamId>,
+    #[serde(default)]
+    shared_team_ids: Option<Vec<TeamId>>,
+    #[serde(default)]
+    connected_team_ids: Option<Vec<TeamId>>,
+    #[serde(default)]
+    connected_limited_team_ids: Option<Vec<TeamId>>,
+    #[serde(default)]
+    pending_connected_team_ids: Option<Vec<TeamId>>,
+    #[serde(default)]
+    internal_team_ids: Option<Vec<TeamId>>,
     #[serde(default)]
     priority: Option<f64>,
     #[serde(default)]
@@ -244,28 +270,33 @@ impl<'de> Deserialize<'de> for Conversation {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let w = ConversationWire::deserialize(deserializer)?;
         let mut present_flags = PresentFlags::default();
-        let mut unpack = |opt: Option<bool>, bit: u16| -> bool {
-            if let Some(v) = opt {
-                present_flags.insert(bit);
-                v
-            } else {
-                false
-            }
-        };
-        let is_channel = unpack(w.is_channel, FLAG_IS_CHANNEL);
-        let is_group = unpack(w.is_group, FLAG_IS_GROUP);
-        let is_im = unpack(w.is_im, FLAG_IS_IM);
-        let is_mpim = unpack(w.is_mpim, FLAG_IS_MPIM);
-        let is_private = unpack(w.is_private, FLAG_IS_PRIVATE);
-        let is_archived = unpack(w.is_archived, FLAG_IS_ARCHIVED);
-        let is_general = unpack(w.is_general, FLAG_IS_GENERAL);
-        let is_member = unpack(w.is_member, FLAG_IS_MEMBER);
-        let is_open = unpack(w.is_open, FLAG_IS_OPEN);
-        let is_shared = unpack(w.is_shared, FLAG_IS_SHARED);
-        let is_ext_shared = unpack(w.is_ext_shared, FLAG_IS_EXT_SHARED);
-        let is_org_shared = unpack(w.is_org_shared, FLAG_IS_ORG_SHARED);
-        let is_org_default = unpack(w.is_org_default, FLAG_IS_ORG_DEFAULT);
-        let is_org_mandatory = unpack(w.is_org_mandatory, FLAG_IS_ORG_MANDATORY);
+        let is_channel = present_flags.unpack_bool(w.is_channel, FLAG_IS_CHANNEL);
+        let is_group = present_flags.unpack_bool(w.is_group, FLAG_IS_GROUP);
+        let is_im = present_flags.unpack_bool(w.is_im, FLAG_IS_IM);
+        let is_mpim = present_flags.unpack_bool(w.is_mpim, FLAG_IS_MPIM);
+        let is_private = present_flags.unpack_bool(w.is_private, FLAG_IS_PRIVATE);
+        let is_archived = present_flags.unpack_bool(w.is_archived, FLAG_IS_ARCHIVED);
+        let is_general = present_flags.unpack_bool(w.is_general, FLAG_IS_GENERAL);
+        let is_member = present_flags.unpack_bool(w.is_member, FLAG_IS_MEMBER);
+        let is_open = present_flags.unpack_bool(w.is_open, FLAG_IS_OPEN);
+        let is_shared = present_flags.unpack_bool(w.is_shared, FLAG_IS_SHARED);
+        let is_ext_shared = present_flags.unpack_bool(w.is_ext_shared, FLAG_IS_EXT_SHARED);
+        let is_org_shared = present_flags.unpack_bool(w.is_org_shared, FLAG_IS_ORG_SHARED);
+        let is_org_default = present_flags.unpack_bool(w.is_org_default, FLAG_IS_ORG_DEFAULT);
+        let is_org_mandatory = present_flags.unpack_bool(w.is_org_mandatory, FLAG_IS_ORG_MANDATORY);
+        let shared_team_ids = present_flags.unpack_vec(w.shared_team_ids, FLAG_SHARED_TEAM_IDS);
+        let connected_team_ids =
+            present_flags.unpack_vec(w.connected_team_ids, FLAG_CONNECTED_TEAM_IDS);
+        let connected_limited_team_ids = present_flags.unpack_vec(
+            w.connected_limited_team_ids,
+            FLAG_CONNECTED_LIMITED_TEAM_IDS,
+        );
+        let pending_connected_team_ids = present_flags.unpack_vec(
+            w.pending_connected_team_ids,
+            FLAG_PENDING_CONNECTED_TEAM_IDS,
+        );
+        let internal_team_ids =
+            present_flags.unpack_vec(w.internal_team_ids, FLAG_INTERNAL_TEAM_IDS);
 
         Ok(Self {
             id: w.id,
@@ -300,11 +331,11 @@ impl<'de> Deserialize<'de> for Conversation {
             context_team_id: w.context_team_id,
             conversation_host_id: w.conversation_host_id.filter(|id| !id.as_str().is_empty()),
             enterprise_id: w.enterprise_id.filter(|id| !id.as_str().is_empty()),
-            shared_team_ids: w.shared_team_ids,
-            connected_team_ids: w.connected_team_ids,
-            connected_limited_team_ids: w.connected_limited_team_ids,
-            pending_connected_team_ids: w.pending_connected_team_ids,
-            internal_team_ids: w.internal_team_ids,
+            shared_team_ids,
+            connected_team_ids,
+            connected_limited_team_ids,
+            pending_connected_team_ids,
+            internal_team_ids,
             priority: w.priority,
             properties: w.properties,
             extra: w.extra,
@@ -491,18 +522,21 @@ impl Conversation {
             self.members = fresh.members.clone();
         }
         macro_rules! carried_vec {
-            ($($field:ident),* $(,)?) => {$(
-                if !fresh.$field.is_empty() {
+            ($(($field:ident, $bit:ident)),* $(,)?) => {$(
+                if fresh.present_flags.contains($bit) {
+                    self.$field = fresh.$field.clone();
+                    self.present_flags.insert($bit);
+                } else if !fresh.$field.is_empty() {
                     self.$field = fresh.$field.clone();
                 }
             )*};
         }
         carried_vec!(
-            shared_team_ids,
-            connected_team_ids,
-            connected_limited_team_ids,
-            pending_connected_team_ids,
-            internal_team_ids,
+            (shared_team_ids, FLAG_SHARED_TEAM_IDS),
+            (connected_team_ids, FLAG_CONNECTED_TEAM_IDS),
+            (connected_limited_team_ids, FLAG_CONNECTED_LIMITED_TEAM_IDS),
+            (pending_connected_team_ids, FLAG_PENDING_CONNECTED_TEAM_IDS),
+            (internal_team_ids, FLAG_INTERNAL_TEAM_IDS),
         );
         for (key, value) in &fresh.extra {
             self.extra.insert(key.clone(), value.clone());
@@ -1245,5 +1279,82 @@ mod tests {
             bare_stored.latest,
             Some(Latest::Ts(Ts::from("1700000300.000100")))
         );
+    }
+
+    #[test]
+    fn merge_clears_explicitly_emptied_slack_connect_team_arrays_and_preserves_omitted() {
+        let mut stored: Conversation = serde_json::from_value(serde_json::json!({
+            "id": "C1",
+            "name": "partner-ops",
+            "is_channel": true,
+            "is_ext_shared": true,
+            "shared_team_ids": ["T0OWN", "T0EXT"],
+            "connected_team_ids": ["T0EXT"],
+            "connected_limited_team_ids": ["T0LIM"],
+            "pending_connected_team_ids": ["T0PEND"],
+            "internal_team_ids": ["T0OWN"]
+        }))
+        .expect("stored slack connect channel");
+        assert!(stored.is_external_connect());
+
+        // An omitted-key or null patch must preserve all stored Slack Connect arrays.
+        let omitted_patch: Conversation = serde_json::from_value(serde_json::json!({
+            "id": "C1",
+            "name": "partner-ops-renamed",
+            "connected_team_ids": null
+        }))
+        .expect("omitted patch");
+        stored.merge(&omitted_patch);
+        assert!(stored.is_external_connect());
+        assert_eq!(stored.connected_team_ids, vec![TeamId::from("T0EXT")]);
+        assert_eq!(
+            stored.connected_limited_team_ids,
+            vec![TeamId::from("T0LIM")]
+        );
+        assert_eq!(
+            stored.pending_connected_team_ids,
+            vec![TeamId::from("T0PEND")]
+        );
+        assert_eq!(
+            stored.shared_team_ids,
+            vec![TeamId::from("T0OWN"), TeamId::from("T0EXT")]
+        );
+        assert_eq!(stored.internal_team_ids, vec![TeamId::from("T0OWN")]);
+
+        // Explicitly empty arrays clear the corresponding fields while omitted arrays stay intact.
+        let disconnect_patch: Conversation = serde_json::from_value(serde_json::json!({
+            "id": "C1",
+            "is_ext_shared": false,
+            "connected_team_ids": [],
+            "connected_limited_team_ids": [],
+            "pending_connected_team_ids": []
+        }))
+        .expect("disconnect patch");
+        stored.merge(&disconnect_patch);
+        assert!(!stored.is_ext_shared);
+        assert!(stored.connected_team_ids.is_empty());
+        assert!(stored.connected_limited_team_ids.is_empty());
+        assert!(stored.pending_connected_team_ids.is_empty());
+        assert!(
+            !stored.is_external_connect(),
+            "channel with is_ext_shared=false and emptied connected arrays must no longer be external"
+        );
+        // Omitted team arrays were untouched.
+        assert_eq!(
+            stored.shared_team_ids,
+            vec![TeamId::from("T0OWN"), TeamId::from("T0EXT")]
+        );
+        assert_eq!(stored.internal_team_ids, vec![TeamId::from("T0OWN")]);
+
+        // Clearing shared_team_ids and internal_team_ids explicitly also empties them.
+        let clear_rest: Conversation = serde_json::from_value(serde_json::json!({
+            "id": "C1",
+            "shared_team_ids": [],
+            "internal_team_ids": []
+        }))
+        .expect("clear remaining team arrays");
+        stored.merge(&clear_rest);
+        assert!(stored.shared_team_ids.is_empty());
+        assert!(stored.internal_team_ids.is_empty());
     }
 }
