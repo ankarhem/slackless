@@ -284,35 +284,53 @@ pub async fn run_edit(
     };
     let (channel, label) = resolve_channel(&session.workspace, channel_arg);
     let ts = Ts::from(ts.to_owned());
-    let updated = match session
-        .api
-        .chat_update(&channel, &ts, &mrkdwn_content(&text))
-        .await
-    {
-        Ok(msg) => msg,
+    let outcome = match perform_edit(&session.api, &channel, label.as_deref(), &ts, &text).await {
+        Ok(outcome) => outcome,
         Err(err) => return Ok(api_fail(ctx, &err)),
     };
+    record_echo(&session.workspace, &outcome.channel, outcome.echo.as_ref());
+    output::emit(ctx.json, &outcome.json, &outcome.human);
+    Ok(ExitCode::SUCCESS)
+}
+
+struct EditOutcome {
+    channel: ChannelId,
+    echo: Option<Message>,
+    json: serde_json::Value,
+    human: String,
+}
+
+async fn perform_edit(
+    api: &slackless_core::api::SlackApi,
+    channel: &ChannelId,
+    label: Option<&str>,
+    ts: &Ts,
+    text: &str,
+) -> std::result::Result<EditOutcome, slackless_core::api::ApiError> {
+    let updated = api.chat_update(channel, ts, &mrkdwn_content(text)).await?;
+    let canonical = canonical_posted_channel(channel, &updated.channel).clone();
     let fallback_ts = if updated.ts.as_str().is_empty() {
-        &ts
+        ts
     } else {
         &updated.ts
     };
     let echo = normalized_echo_message(updated.message, fallback_ts);
-    record_echo(&session.workspace, &channel, echo.as_ref());
-    output::emit(
-        ctx.json,
-        &serde_json::json!({
-            "ok": true,
-            "channel": channel.as_str(),
-            "ts": updated.ts.as_str(),
-        }),
-        &format!(
-            "updated {} in {}\n",
-            updated.ts,
-            display_channel(&channel, label.as_deref()),
-        ),
+    let json = serde_json::json!({
+        "ok": true,
+        "channel": canonical.as_str(),
+        "ts": fallback_ts.as_str(),
+    });
+    let human = format!(
+        "updated {} in {}\n",
+        fallback_ts,
+        display_channel(&canonical, label),
     );
-    Ok(ExitCode::SUCCESS)
+    Ok(EditOutcome {
+        channel: canonical,
+        echo,
+        json,
+        human,
+    })
 }
 
 /// `delete <channel> <ts>`: deletes a message (`chat.delete`) and mirrors the tombstone locally.
@@ -519,16 +537,13 @@ pub async fn run_mark_read(
     match session.api.conversations_mark(&channel, &ts).await {
         Ok(()) => {
             if let Some(archive) = archive.as_mut()
-                && let Ok(Some(mut conv)) =
-                    archive.store().conversation(&session.workspace, &channel)
+                && let Err(err) = archive.store_mut().set_conversation_last_read(
+                    &session.workspace,
+                    &channel,
+                    &ts,
+                )
             {
-                conv.last_read = Some(ts.clone());
-                if let Err(err) = archive
-                    .store_mut()
-                    .upsert_conversation(&session.workspace, &conv)
-                {
-                    eprintln!("slackless: marked read, but could not update local archive ({err})");
-                }
+                eprintln!("slackless: marked read, but could not update local archive ({err})");
             }
             output::emit(
                 ctx.json,
@@ -1341,6 +1356,118 @@ mod tests {
                 .expect("lookup orphan row")
                 .is_none(),
             "unresolved channel name must never create an orphaned SQLite row"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_edit_uses_canonical_channel_and_fallback_ts_for_output_and_echo() {
+        use wiremock::matchers::{body_string_contains, method as http_method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let ws = TeamId::from("T0EDITCANONICAL");
+        let orig_ts = Ts::from("1700000001.000100");
+        let mut archive = Archive::from_store(
+            slackless_core::store::Store::open_in_memory().expect("in-memory store"),
+        );
+
+        // `#general` is absent from the empty archive, so resolution falls back to raw `general`.
+        let (channel, label) = resolve_channel_with(Some(&archive), &ws, "#general");
+        assert_eq!(channel, ChannelId::from("general"));
+        assert!(label.is_none());
+
+        let server = MockServer::start().await;
+        // Case 1: outer `ts` is empty, inner `message.ts` is present — exercises `fallback_ts`
+        // for output while preserving the canonical-channel echo.
+        Mock::given(http_method("POST"))
+            .and(path("/api/chat.update"))
+            .and(body_string_contains("channel=general"))
+            .and(body_string_contains("ts=1700000001.000100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "channel": "C_REAL",
+                "ts": "",
+                "message": {
+                    "ts": "1700000001.000100",
+                    "text": "edited"
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // Case 2: outer `ts` is empty AND inner `message` lacks `ts` — `PostedMessageWire` drops
+        // the ts-less inner message so `echo` is `None`, while JSON/human still report `fallback_ts`.
+        let orig_ts_no_inner = Ts::from("1700000002.000100");
+        Mock::given(http_method("POST"))
+            .and(path("/api/chat.update"))
+            .and(body_string_contains("channel=general"))
+            .and(body_string_contains("ts=1700000002.000100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "channel": "C_REAL",
+                "ts": "",
+                "message": {
+                    "text": "edited without inner ts"
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let api = slackless_core::api::SlackApi::new(
+            &format!("{}/api/", server.uri()),
+            "xoxc-test",
+            "xoxd-test",
+        )
+        .expect("api");
+        let outcome = perform_edit(&api, &channel, label.as_deref(), &orig_ts, "edited")
+            .await
+            .expect("perform_edit");
+
+        assert_eq!(outcome.channel, ChannelId::from("C_REAL"));
+        assert_eq!(outcome.json["ok"], true);
+        assert_eq!(outcome.json["channel"], "C_REAL");
+        assert_eq!(outcome.json["ts"], "1700000001.000100");
+        assert_eq!(outcome.human, "updated 1700000001.000100 in C_REAL\n");
+
+        let echo = outcome.echo.as_ref().expect("echo message");
+        store_echo_in(&mut archive, &ws, &outcome.channel, echo).expect("store canonical echo");
+
+        let stored = archive
+            .store()
+            .message(&ws, &ChannelId::from("C_REAL"), &orig_ts)
+            .expect("lookup C_REAL row")
+            .expect("canonical row exists");
+        assert_eq!(stored.message.text, "edited");
+        assert!(
+            archive
+                .store()
+                .message(&ws, &ChannelId::from("general"), &orig_ts)
+                .expect("lookup orphan general row")
+                .is_none(),
+            "edit echo must not be stored under unresolved channel name"
+        );
+
+        let outcome_no_echo = perform_edit(
+            &api,
+            &channel,
+            label.as_deref(),
+            &orig_ts_no_inner,
+            "edited without inner ts",
+        )
+        .await
+        .expect("perform_edit without inner ts");
+        assert_eq!(outcome_no_echo.channel, ChannelId::from("C_REAL"));
+        assert_eq!(outcome_no_echo.json["ok"], true);
+        assert_eq!(outcome_no_echo.json["channel"], "C_REAL");
+        assert_eq!(outcome_no_echo.json["ts"], "1700000002.000100");
+        assert_eq!(
+            outcome_no_echo.human,
+            "updated 1700000002.000100 in C_REAL\n"
+        );
+        assert!(
+            outcome_no_echo.echo.is_none(),
+            "ts-less inner message must be dropped rather than stored with an empty ts"
         );
     }
 }

@@ -806,11 +806,18 @@ pub(crate) async fn live_channel_read(
         if remaining == 0 {
             break;
         }
-        let page_limit = u32::try_from(remaining).unwrap_or(200).clamp(1, 200);
+        let page_limit = if page_idx == 0 && window.since_secs.is_some() && window.before.is_some()
+        {
+            u32::try_from(remaining.saturating_add(1))
+                .unwrap_or(200)
+                .clamp(1, 200)
+        } else {
+            u32::try_from(remaining).unwrap_or(200).clamp(1, 200)
+        };
         let opts = HistoryOpts {
             oldest: window.since_secs.map(|s| Ts::from(format!("{s}.000000"))),
             latest: window.before.clone(),
-            inclusive: false,
+            inclusive: window.since_secs.is_some(),
             limit: Some(page_limit),
         };
         let page = api
@@ -841,15 +848,24 @@ pub(crate) async fn live_channel_read(
                 !m.is_ephemeral
                     && m.ts.secs().is_some_and(|s| s >= 0)
                     && (m.thread_ts.as_ref().is_none_or(|t| t == &m.ts)
-                        || m.subtype
-                            == Some(slackless_core::types::MessageSubtype::ThreadBroadcast))
+                        || matches!(
+                            m.subtype,
+                            Some(
+                                slackless_core::types::MessageSubtype::ThreadBroadcast
+                                    | slackless_core::types::MessageSubtype::ReplyBroadcast
+                            )
+                        ))
             })
             .map(|m| &m.ts)
             .min()
         {
             prev_oldest = Some(page_oldest.clone());
         }
-        collected.extend(page.items);
+        collected.extend(
+            page.items
+                .into_iter()
+                .filter(|m| window.before.as_ref().is_none_or(|b| m.ts < *b)),
+        );
         if collected.len() >= target {
             collected.truncate(target);
             break;
@@ -1605,6 +1621,139 @@ mod tests {
         assert!(
             !before_floor.tail_verified,
             "--before read must never mark tail_verified = true"
+        );
+    }
+
+    #[tokio::test]
+    async fn live_channel_read_anchors_reply_broadcast_and_applies_inclusive_since_exclusive_before()
+     {
+        let server = MockServer::start().await;
+
+        // 1. Page 1 contains ONLY a `reply_broadcast` (thread_ts != ts); page 2 must anchor on it
+        //    so `prev_oldest` is populated (rather than staying `None`) and extends the floor down.
+        Mock::given(method("POST"))
+            .and(path("/api/conversations.history"))
+            .and(body_string_contains("channel=C_RB"))
+            .and(body_string_contains("cursor=rb2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "messages": [
+                    {"type": "message", "ts": "1700000200.000100", "text": "older"},
+                    {"type": "message", "ts": "1700000100.000100", "text": "oldest"}
+                ],
+                "response_metadata": {"next_cursor": ""}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/conversations.history"))
+            .and(body_string_contains("channel=C_RB"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "messages": [
+                    {
+                        "type": "message",
+                        "subtype": "reply_broadcast",
+                        "ts": "1700000300.000100",
+                        "thread_ts": "1700000050.000100",
+                        "text": "broadcast reply"
+                    }
+                ],
+                "response_metadata": {"next_cursor": "rb2"}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // 2. Half-open `[since_secs, before)` window sends `inclusive=true` and `limit=3`
+        //    (target 2 + 1 headroom for the excluded `before` boundary), keeps the exact
+        //    `since_secs` boundary message, and excludes any `ts >= before` message Slack returns.
+        Mock::given(method("POST"))
+            .and(path("/api/conversations.history"))
+            .and(body_string_contains("channel=C_WIN"))
+            .and(body_string_contains("oldest=1700000100.000000"))
+            .and(body_string_contains("latest=1700000300.000100"))
+            .and(body_string_contains("inclusive=true"))
+            .and(body_string_contains("limit=3"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "messages": [
+                    {"type": "message", "ts": "1700000300.000100", "text": "at-before"},
+                    {"type": "message", "ts": "1700000200.000100", "text": "inside"},
+                    {"type": "message", "ts": "1700000100.000000", "text": "at-since"}
+                ],
+                "response_metadata": {"next_cursor": ""}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let api = SlackApi::new(&format!("{}/api/", server.uri()), "xoxc-test", "xoxd-test")
+            .expect("api");
+        let ws = TeamId::from("T1");
+        let mut archive = Ok(Archive::from_store(
+            Store::open_in_memory().expect("in-memory store"),
+        ));
+
+        let rb_read = live_channel_read(
+            &api,
+            &ws,
+            &mut archive,
+            "C_RB",
+            &ChannelWindow {
+                limit: 10,
+                ..ChannelWindow::default()
+            },
+        )
+        .await
+        .expect("reply_broadcast 2-page read");
+        assert_eq!(rb_read.messages.len(), 3);
+
+        let store = archive.as_ref().expect("archive").store();
+        let rb_msg = store
+            .message(
+                &ws,
+                &ChannelId::from("C_RB"),
+                &Ts::from("1700000300.000100"),
+            )
+            .expect("read broadcast")
+            .expect("broadcast stored");
+        assert!(
+            !rb_msg.deleted,
+            "page 2 must anchor on ReplyBroadcast rather than tombstoning it"
+        );
+        let rb_floor = store
+            .history_floor_state(&ws, &ChannelId::from("C_RB"))
+            .expect("read rb floor")
+            .expect("rb floor present");
+        assert_eq!(rb_floor.floor, Ts::from("1700000100.000100"));
+        assert_eq!(rb_floor.tail, Ts::from("1700000300.000100"));
+        assert!(rb_floor.tail_verified);
+
+        let win_read = live_channel_read(
+            &api,
+            &ws,
+            &mut archive,
+            "C_WIN",
+            &ChannelWindow {
+                since_secs: Some(1_700_000_100),
+                before: Some(Ts::from("1700000300.000100")),
+                limit: 2,
+                ..ChannelWindow::default()
+            },
+        )
+        .await
+        .expect("half-open window read");
+        let win_ts: Vec<&str> = win_read
+            .messages
+            .iter()
+            .map(|m| m.message.ts.as_str())
+            .collect();
+        assert_eq!(
+            win_ts,
+            vec!["1700000100.000000", "1700000200.000100"],
+            "window must include exact since_secs boundary and exclude exact before boundary"
         );
     }
 }

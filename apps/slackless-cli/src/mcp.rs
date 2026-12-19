@@ -577,43 +577,15 @@ impl McpServer {
                 None => None,
             };
 
-            if matches!(kind, TranscriptKind::All | TranscriptKind::File) {
-                let allowed_files: Option<HashSet<FileId>> =
-                    if let Some(ch_id) = resolved_channel_id.as_ref() {
-                        Some(
-                            archive
-                                .store()
-                                .file_transcript_ids_in_channel(ws, ch_id)
-                                .map_err(|err| {
-                                    format!("listing files in channel {ch_id} of {ws}: {err}")
-                                })?,
-                        )
-                    } else {
-                        None
-                    };
+            let channel_names = archive.channel_names(ws).unwrap_or_default();
 
-                let all_files = archive
+            if matches!(kind, TranscriptKind::All | TranscriptKind::File) {
+                let files = archive
                     .store()
-                    .all_file_transcripts(ws)
+                    .list_file_transcripts(ws, resolved_channel_id.as_ref(), since_secs, limit)
                     .map_err(|err| format!("listing file transcripts for {ws}: {err}"))?;
-                for file_id in all_files.keys() {
-                    if let Some(allowed) = allowed_files.as_ref()
-                        && !allowed.contains(file_id)
-                    {
-                        continue;
-                    }
-                    let Some(tr) = archive
-                        .store()
-                        .file_transcript(ws, file_id)
-                        .map_err(|err| format!("reading file transcript {file_id}: {err}"))?
-                    else {
-                        continue;
-                    };
-                    if let Some(cutoff) = since_secs
-                        && tr.updated_at < cutoff
-                    {
-                        continue;
-                    }
+                for entry in files {
+                    let tr = entry.transcript;
                     let duration_secs = transcript_duration_secs(&tr.cues);
                     let cue_count = tr.cues.len() as u64;
                     let uri = format!(
@@ -621,13 +593,17 @@ impl McpServer {
                         ws.as_str(),
                         tr.file_id.as_str()
                     );
+                    let ch_name = entry
+                        .channel
+                        .as_ref()
+                        .and_then(|c| channel_names.get(c.as_str()).cloned());
                     items.push(TranscriptListItem {
                         kind: "file",
                         workspace: ws.as_str().to_owned(),
                         id: tr.file_id.as_str().to_owned(),
                         source: Some(tr.source),
-                        channel: None,
-                        channel_name: None,
+                        channel: entry.channel.map(|c| c.as_str().to_owned()),
+                        channel_name: ch_name,
                         thread_root_ts: None,
                         updated_at: tr.updated_at,
                         started_at_ms: None,
@@ -642,7 +618,6 @@ impl McpServer {
             }
 
             if matches!(kind, TranscriptKind::All | TranscriptKind::Huddle) {
-                let channel_names = archive.channel_names(ws).unwrap_or_default();
                 let sessions = archive
                     .store()
                     .list_huddle_transcript_sessions(
@@ -2507,20 +2482,163 @@ impl McpServer {
             .map_err(|(_, msg)| invalid_params(msg))?;
 
         let parsed = SearchQuery::parse(&query);
+        let filters = &parsed.filters;
+        let has_file_filters = !filters.in_channels.is_empty()
+            || !filters.exclude_channels.is_empty()
+            || !filters.from_users.is_empty()
+            || !filters.exclude_users.is_empty()
+            || filters.before.is_some()
+            || filters.after.is_some();
+        let has_huddle_post_filters = filters.in_channels.len() > 1
+            || !filters.exclude_channels.is_empty()
+            || !filters.from_users.is_empty()
+            || !filters.exclude_users.is_empty()
+            || filters.before.is_some()
+            || filters.after.is_some()
+            || !parsed.excluded_terms.is_empty();
+        let excluded_terms: Vec<String> = parsed
+            .excluded_terms
+            .iter()
+            .map(|t| t.trim_end_matches('*').to_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+        let huddle_query = parsed.free_text();
+
         let mut context = format!("## Transcript Matches for `{query}`\n\n");
         let mut file_hits = 0usize;
         let mut huddle_hits = 0usize;
 
         context.push_str("### Audio/Video File Transcripts\n");
+        let needs_file_user_filter =
+            !filters.from_users.is_empty() || !filters.exclude_users.is_empty();
         for ws in &workspaces {
             let Some(archive) = self.open_archive(ws).map_err(internal_error)? else {
                 continue;
             };
-            let matches = archive
-                .store()
-                .search_file_transcripts(Some(ws), &parsed, 15)
-                .map_err(|err| internal_error(format!("searching file transcripts: {err}")))?;
+            let ch_names = archive.channel_names(ws).unwrap_or_default();
+            let allowed_channels = resolve_filter_channels(&archive, ws, &filters.in_channels);
+            let excluded_channels =
+                resolve_filter_channels(&archive, ws, &filters.exclude_channels);
+            let users = if needs_file_user_filter {
+                archive.user_display_map(ws).unwrap_or_default()
+            } else {
+                HashMap::new()
+            };
+            let allowed_users = if !filters.from_users.is_empty() {
+                resolve_filter_users(&archive, ws, &filters.from_users)
+            } else {
+                Vec::new()
+            };
+            let excluded_users = if !filters.exclude_users.is_empty() {
+                resolve_filter_users(&archive, ws, &filters.exclude_users)
+            } else {
+                Vec::new()
+            };
+            let file_fetch_limit = if has_file_filters { 200 } else { 15 };
+            let matches = if !filters.in_channels.is_empty() {
+                let scoped_channels: Vec<ChannelId> = allowed_channels
+                    .iter()
+                    .filter(|ch| {
+                        filters.exclude_channels.is_empty()
+                            || !channel_matches_filter(
+                                ch,
+                                &ch_names,
+                                &filters.exclude_channels,
+                                &excluded_channels,
+                            )
+                    })
+                    .cloned()
+                    .collect();
+                archive
+                    .store()
+                    .search_file_transcripts_in_channels(
+                        ws,
+                        &parsed,
+                        Some(scoped_channels.as_slice()),
+                        file_fetch_limit,
+                    )
+                    .map_err(|err| internal_error(format!("searching file transcripts: {err}")))?
+            } else if !parsed.terms.is_empty() || !parsed.excluded_terms.is_empty() {
+                archive
+                    .store()
+                    .search_file_transcripts(Some(ws), &parsed, file_fetch_limit)
+                    .map_err(|err| internal_error(format!("searching file transcripts: {err}")))?
+            } else if has_file_filters {
+                archive
+                    .store()
+                    .list_file_transcripts(ws, None, None, file_fetch_limit)
+                    .map_err(|err| internal_error(format!("listing file transcripts: {err}")))?
+            } else {
+                Vec::new()
+            };
             for entry in matches {
+                if !filters.in_channels.is_empty() {
+                    let Some(ch_id) = entry.channel.as_ref() else {
+                        continue;
+                    };
+                    if !channel_matches_filter(
+                        ch_id,
+                        &ch_names,
+                        &filters.in_channels,
+                        &allowed_channels,
+                    ) {
+                        continue;
+                    }
+                }
+                if !filters.exclude_channels.is_empty()
+                    && let Some(ch_id) = entry.channel.as_ref()
+                    && channel_matches_filter(
+                        ch_id,
+                        &ch_names,
+                        &filters.exclude_channels,
+                        &excluded_channels,
+                    )
+                {
+                    continue;
+                }
+                let effective_ts = entry
+                    .message_ts
+                    .as_ref()
+                    .and_then(Ts::secs)
+                    .unwrap_or(entry.transcript.updated_at);
+                if let Some(before) = filters.before
+                    && effective_ts >= before.unix_start()
+                {
+                    continue;
+                }
+                if let Some(after) = filters.after
+                    && effective_ts < after.unix_start() + 86_400
+                {
+                    continue;
+                }
+                if needs_file_user_filter {
+                    let carrier_user = entry
+                        .channel
+                        .as_ref()
+                        .zip(entry.message_ts.as_ref())
+                        .and_then(|(ch, ts)| archive.store().message(ws, ch, ts).ok().flatten())
+                        .and_then(|stored| stored.message.user);
+                    if !filters.from_users.is_empty() {
+                        let Some(author) = carrier_user.as_ref() else {
+                            continue;
+                        };
+                        if !user_matches_filter(author, &users, &filters.from_users, &allowed_users)
+                        {
+                            continue;
+                        }
+                    }
+                    if !filters.exclude_users.is_empty()
+                        && let Some(author) = carrier_user.as_ref()
+                        && user_matches_filter(
+                            author,
+                            &users,
+                            &filters.exclude_users,
+                            &excluded_users,
+                        )
+                    {
+                        continue;
+                    }
+                }
                 let dur = transcript_duration_secs(&entry.transcript.cues)
                     .map(|d| format!(" · {d:.0}s"))
                     .unwrap_or_default();
@@ -2550,17 +2668,89 @@ impl McpServer {
         }
 
         context.push_str("\n### Huddle Transcripts\n");
+        let run_huddle_query =
+            !parsed.terms.is_empty() || has_huddle_post_filters || !filters.in_channels.is_empty();
         for ws in &workspaces {
+            if !run_huddle_query {
+                break;
+            }
             let Some(archive) = self.open_archive(ws).map_err(internal_error)? else {
                 continue;
             };
             let users = archive.user_display_map(ws).unwrap_or_default();
             let ch_names = archive.channel_names(ws).unwrap_or_default();
+            let allowed_channels = resolve_filter_channels(&archive, ws, &filters.in_channels);
+            let excluded_channels =
+                resolve_filter_channels(&archive, ws, &filters.exclude_channels);
+            let allowed_users = resolve_filter_users(&archive, ws, &filters.from_users);
+            let excluded_users = resolve_filter_users(&archive, ws, &filters.exclude_users);
+            let single_channel = (allowed_channels.len() == 1).then(|| &allowed_channels[0]);
+            let huddle_fetch_limit = if has_huddle_post_filters { 200 } else { 25 };
             let segments = archive
                 .store()
-                .search_huddle_transcripts(ws, &query, None, None, 25)
+                .search_huddle_transcripts(
+                    ws,
+                    &huddle_query,
+                    single_channel,
+                    None,
+                    huddle_fetch_limit,
+                )
                 .map_err(|err| internal_error(format!("searching huddle transcripts: {err}")))?;
             for seg in segments {
+                if !filters.in_channels.is_empty()
+                    && !channel_matches_filter(
+                        &seg.channel,
+                        &ch_names,
+                        &filters.in_channels,
+                        &allowed_channels,
+                    )
+                {
+                    continue;
+                }
+                if !filters.exclude_channels.is_empty()
+                    && channel_matches_filter(
+                        &seg.channel,
+                        &ch_names,
+                        &filters.exclude_channels,
+                        &excluded_channels,
+                    )
+                {
+                    continue;
+                }
+                let seg_secs = seg.at_ms.div_euclid(1_000);
+                if let Some(before) = filters.before
+                    && seg_secs >= before.unix_start()
+                {
+                    continue;
+                }
+                if let Some(after) = filters.after
+                    && seg_secs < after.unix_start() + 86_400
+                {
+                    continue;
+                }
+                if !filters.from_users.is_empty() {
+                    let Some(speaker) = seg.speaker_id.as_ref() else {
+                        continue;
+                    };
+                    if !user_matches_filter(speaker, &users, &filters.from_users, &allowed_users) {
+                        continue;
+                    }
+                }
+                if !filters.exclude_users.is_empty()
+                    && let Some(speaker) = seg.speaker_id.as_ref()
+                    && user_matches_filter(speaker, &users, &filters.exclude_users, &excluded_users)
+                {
+                    continue;
+                }
+                if !excluded_terms.is_empty() {
+                    let text_lower = seg.text.to_lowercase();
+                    if excluded_terms
+                        .iter()
+                        .any(|ex| text_lower.contains(ex.as_str()))
+                    {
+                        continue;
+                    }
+                }
                 let ch = ch_names
                     .get(seg.channel.as_str())
                     .map(String::as_str)
@@ -2571,7 +2761,7 @@ impl McpServer {
                     .and_then(|u| users.get(u).map(String::as_str))
                     .or_else(|| seg.speaker_id.as_ref().map(|u| u.as_str()))
                     .unwrap_or("Speaker");
-                let stamp = format_utc_timestamp(seg.at_ms.div_euclid(1_000));
+                let stamp = format_utc_timestamp(seg_secs);
                 context.push_str(&format!(
                     "- [{}] huddle `{}` in {} ({stamp}) **{speaker}**: {}\n",
                     ws.as_str(),
@@ -2998,6 +3188,78 @@ fn parse_resource_uri(uri: &str) -> Result<ResourceUri, ErrorData> {
             "unknown or malformed resource URI '{uri}'"
         ))),
     }
+}
+
+fn resolve_filter_channels(
+    archive: &Archive,
+    ws: &TeamId,
+    raw_channels: &[String],
+) -> Vec<ChannelId> {
+    raw_channels
+        .iter()
+        .map(|ch_arg| {
+            archive
+                .resolve_channel(ws, ch_arg)
+                .ok()
+                .flatten()
+                .map_or_else(|| raw_channel_id(ch_arg), |row| row.id)
+        })
+        .collect()
+}
+
+fn channel_matches_filter(
+    ch_id: &ChannelId,
+    ch_names: &HashMap<String, String>,
+    raw_filters: &[String],
+    resolved_ids: &[ChannelId],
+) -> bool {
+    if resolved_ids
+        .iter()
+        .any(|id| id.as_str().eq_ignore_ascii_case(ch_id.as_str()))
+    {
+        return true;
+    }
+    let ch_name = ch_names.get(ch_id.as_str());
+    raw_filters.iter().any(|raw| {
+        let norm = raw.trim_start_matches('#');
+        norm.eq_ignore_ascii_case(ch_id.as_str())
+            || ch_name.is_some_and(|name| norm.eq_ignore_ascii_case(name.trim_start_matches('#')))
+    })
+}
+
+fn resolve_filter_users(archive: &Archive, ws: &TeamId, raw_users: &[String]) -> Vec<UserId> {
+    raw_users
+        .iter()
+        .map(|u| {
+            let clean = u.trim_start_matches('@');
+            archive
+                .store()
+                .resolve_user(ws, clean)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| UserId::from(clean))
+        })
+        .collect()
+}
+
+fn user_matches_filter(
+    speaker: &UserId,
+    user_displays: &HashMap<UserId, String>,
+    raw_filters: &[String],
+    resolved_ids: &[UserId],
+) -> bool {
+    if resolved_ids
+        .iter()
+        .any(|id| id.as_str().eq_ignore_ascii_case(speaker.as_str()))
+    {
+        return true;
+    }
+    let display = user_displays.get(speaker);
+    raw_filters.iter().any(|raw| {
+        let norm = raw.trim_start_matches('@');
+        norm.eq_ignore_ascii_case(speaker.as_str())
+            || display.is_some_and(|name| norm.eq_ignore_ascii_case(name))
+    })
 }
 
 #[cfg(test)]
@@ -5206,5 +5468,417 @@ mod tests {
             .expect("prompt_summarize_thread with padded args");
         let rendered = format!("{:?}", prompt.messages);
         assert!(rendered.contains("Thread follow-up"));
+    }
+
+    #[test]
+    fn list_transcripts_excludes_deleted_only_carriers_and_populates_channel_metadata() {
+        let dir = TempDir::new("mcp-list-transcripts-deleted-carrier");
+        let ws = TeamId::from("T1");
+        let db = dir.path().join("T1.sqlite");
+        {
+            let mut store = Store::open(&db).expect("open store");
+            store
+                .upsert_conversation(&ws, &conv("C_ENG", "eng"))
+                .expect("upsert eng");
+            let deleted_msg = Message {
+                files: vec![File {
+                    id: FileId::from("F_DEL_ONLY"),
+                    ..File::default()
+                }],
+                ..msg("1700000100.000100", Some("U1"), "deleted secret clip")
+            };
+            let live_msg = Message {
+                files: vec![File {
+                    id: FileId::from("F_LIVE_ENG"),
+                    ..File::default()
+                }],
+                ..msg("1700000200.000100", Some("U1"), "live eng clip")
+            };
+            store
+                .upsert_messages(
+                    &ws,
+                    &ChannelId::from("C_ENG"),
+                    &[deleted_msg.clone(), live_msg],
+                )
+                .expect("upsert messages");
+            store
+                .upsert_file_transcript(
+                    &ws,
+                    &FileId::from("F_DEL_ONLY"),
+                    "whisper",
+                    "confidential deleted audio",
+                )
+                .expect("upsert F_DEL_ONLY");
+            store
+                .upsert_file_transcript(
+                    &ws,
+                    &FileId::from("F_LIVE_ENG"),
+                    "whisper",
+                    "engineering standup clip",
+                )
+                .expect("upsert F_LIVE_ENG");
+            store
+                .upsert_file_transcript(
+                    &ws,
+                    &FileId::from("F_UNATTACHED"),
+                    "whisper",
+                    "standalone clip transcript",
+                )
+                .expect("upsert F_UNATTACHED");
+            store
+                .record_deletion(&ws, &ChannelId::from("C_ENG"), &deleted_msg.ts, None, None)
+                .expect("delete F_DEL_ONLY carrier");
+        }
+
+        let mcp = McpServer::for_test(
+            dir.path().to_path_buf(),
+            Vec::new(),
+            Some("T1".into()),
+            false,
+        );
+        let args: Args<ListTranscriptsArgs> =
+            serde_json::from_value(json!({ "kind": "file" })).expect("list_transcripts args");
+        let res = match mcp.list_transcripts(Parameters(args)) {
+            Ok(res) => res,
+            Err(err) => panic!("list_transcripts failed: {:?}", err.0),
+        };
+        let payload: Value =
+            serde_json::from_str(res.content[0].as_text().expect("text").text.as_str())
+                .expect("json");
+        let items = payload["transcripts"]
+            .as_array()
+            .expect("transcripts array");
+        let ids: Vec<&str> = items.iter().filter_map(|i| i["id"].as_str()).collect();
+        assert!(
+            !ids.contains(&"F_DEL_ONLY"),
+            "deleted-only carrier transcript must be excluded: {ids:?}"
+        );
+        assert!(ids.contains(&"F_LIVE_ENG"));
+        assert!(ids.contains(&"F_UNATTACHED"));
+
+        let live_item = items
+            .iter()
+            .find(|i| i["id"] == "F_LIVE_ENG")
+            .expect("F_LIVE_ENG present");
+        assert_eq!(live_item["channel"], "C_ENG");
+        assert_eq!(live_item["channel_name"], "#eng");
+
+        let unattached_item = items
+            .iter()
+            .find(|i| i["id"] == "F_UNATTACHED")
+            .expect("F_UNATTACHED present");
+        assert!(unattached_item["channel"].is_null());
+        assert!(unattached_item["channel_name"].is_null());
+    }
+
+    #[test]
+    fn prompt_search_transcripts_respects_channel_and_date_search_query_modifiers() {
+        let dir = TempDir::new("mcp-prompt-search-transcripts-modifiers");
+        let ws = TeamId::from("T1");
+        let db = dir.path().join("T1.sqlite");
+        {
+            let mut store = Store::open(&db).expect("open store");
+            store
+                .upsert_users(
+                    &ws,
+                    &[
+                        user("U_ALICE", "alice", "Alice"),
+                        user("U_BOB", "bob", "Bob"),
+                    ],
+                )
+                .expect("upsert users");
+            store
+                .upsert_conversations(
+                    &ws,
+                    &[
+                        conv("C_ENG", "eng"),
+                        conv("C_OPS", "ops"),
+                        conv("C_RANDOM", "random"),
+                    ],
+                )
+                .expect("upsert conversations");
+            // 1700000200 = 2023-11-14T22:16:40Z; 1700528400 = 2023-11-21T01:00:00Z.
+            let eng_msg = Message {
+                files: vec![File {
+                    id: FileId::from("F_ENG_DEPLOY"),
+                    ..File::default()
+                }],
+                ..msg("1700000200.000100", Some("U_ALICE"), "eng clip")
+            };
+            let random_msg = Message {
+                files: vec![File {
+                    id: FileId::from("F_RANDOM_DEPLOY"),
+                    ..File::default()
+                }],
+                ..msg("1700528400.000100", Some("U_BOB"), "random clip")
+            };
+            let ops_msg = Message {
+                files: vec![File {
+                    id: FileId::from("F_OPS_DEPLOY"),
+                    ..File::default()
+                }],
+                ..msg("1700000250.000100", Some("U_ALICE"), "ops clip")
+            };
+            // Shared across #eng (older, 2023-11-14, Alice) and #random (newer, 2023-11-21, Bob).
+            let shared_eng_msg = Message {
+                files: vec![File {
+                    id: FileId::from("F_SHARED_DEPLOY"),
+                    ..File::default()
+                }],
+                ..msg("1700000100.000100", Some("U_ALICE"), "shared in eng")
+            };
+            let shared_random_msg = Message {
+                files: vec![File {
+                    id: FileId::from("F_SHARED_DEPLOY"),
+                    ..File::default()
+                }],
+                ..msg("1700528500.000100", Some("U_BOB"), "shared newer in random")
+            };
+            store
+                .upsert_messages(&ws, &ChannelId::from("C_ENG"), &[eng_msg, shared_eng_msg])
+                .expect("upsert eng msgs");
+            store
+                .upsert_message(&ws, &ChannelId::from("C_OPS"), &ops_msg)
+                .expect("upsert ops msg");
+            store
+                .upsert_messages(
+                    &ws,
+                    &ChannelId::from("C_RANDOM"),
+                    &[random_msg, shared_random_msg],
+                )
+                .expect("upsert random msgs");
+            store
+                .upsert_file_transcript(
+                    &ws,
+                    &FileId::from("F_ENG_DEPLOY"),
+                    "whisper",
+                    "eng deploy checklist approved",
+                )
+                .expect("upsert eng transcript");
+            store
+                .upsert_file_transcript(
+                    &ws,
+                    &FileId::from("F_OPS_DEPLOY"),
+                    "whisper",
+                    "ops deploy rotation",
+                )
+                .expect("upsert ops transcript");
+            store
+                .upsert_file_transcript(
+                    &ws,
+                    &FileId::from("F_RANDOM_DEPLOY"),
+                    "whisper",
+                    "random deploy chatter",
+                )
+                .expect("upsert random transcript");
+            store
+                .upsert_file_transcript(
+                    &ws,
+                    &FileId::from("F_SHARED_DEPLOY"),
+                    "whisper",
+                    "shared deploy runbook",
+                )
+                .expect("upsert shared transcript");
+            store
+                .upsert_file_transcript(
+                    &ws,
+                    &FileId::from("F_UNATTACHED_DEPLOY"),
+                    "whisper",
+                    "standalone deploy memo",
+                )
+                .expect("upsert unattached transcript");
+
+            store
+                .insert_huddle_transcript_segment(
+                    &ws,
+                    &NewHuddleTranscriptSegment {
+                        channel: &ChannelId::from("C_ENG"),
+                        call_id: "R_ENG_DEPLOY",
+                        thread_root_ts: None,
+                        speaker_id: Some(&UserId::from("U_ALICE")),
+                        lang: Some("en"),
+                        source: "chime",
+                        text: "ready to deploy service now",
+                        at_ms: 1_700_000_200_000,
+                    },
+                )
+                .expect("insert eng huddle");
+            store
+                .insert_huddle_transcript_segment(
+                    &ws,
+                    &NewHuddleTranscriptSegment {
+                        channel: &ChannelId::from("C_RANDOM"),
+                        call_id: "R_RANDOM_DEPLOY",
+                        thread_root_ts: None,
+                        speaker_id: Some(&UserId::from("U_BOB")),
+                        lang: Some("en"),
+                        source: "chime",
+                        text: "unrelated deploy mention in random",
+                        at_ms: 1_700_528_400_000,
+                    },
+                )
+                .expect("insert random huddle");
+        }
+
+        let mcp = McpServer::for_test(
+            dir.path().to_path_buf(),
+            Vec::new(),
+            Some("T1".into()),
+            false,
+        );
+        let run = |query: &str| -> String {
+            let mut pmap = Map::new();
+            pmap.insert("query".into(), json!(query));
+            let result = mcp
+                .prompt_search_transcripts(&pmap)
+                .expect("prompt_search_transcripts");
+            format!("{:?}", result.messages)
+        };
+
+        // 1. `in:#eng deploy`: includes #eng file, shared file (despite newer #random carrier),
+        //    and #eng huddle; excludes #random, #ops, and unattached files.
+        let in_eng = run("in:#eng deploy");
+        assert!(in_eng.contains("F_ENG_DEPLOY"), "in:#eng: {in_eng}");
+        assert!(
+            in_eng.contains("F_SHARED_DEPLOY"),
+            "shared file must match in:#eng despite newer #random post: {in_eng}"
+        );
+        assert!(in_eng.contains("R_ENG_DEPLOY"), "in:#eng: {in_eng}");
+        assert!(!in_eng.contains("F_RANDOM_DEPLOY"), "in:#eng: {in_eng}");
+        assert!(!in_eng.contains("F_OPS_DEPLOY"), "in:#eng: {in_eng}");
+        assert!(!in_eng.contains("F_UNATTACHED_DEPLOY"), "in:#eng: {in_eng}");
+        assert!(!in_eng.contains("R_RANDOM_DEPLOY"), "in:#eng: {in_eng}");
+
+        // 2. Multi-channel `in:#eng in:#ops deploy` includes #eng, #ops, and shared file.
+        let in_multi = run("in:#eng in:#ops deploy");
+        assert!(in_multi.contains("F_ENG_DEPLOY"), "multi: {in_multi}");
+        assert!(in_multi.contains("F_OPS_DEPLOY"), "multi: {in_multi}");
+        assert!(in_multi.contains("F_SHARED_DEPLOY"), "multi: {in_multi}");
+        assert!(!in_multi.contains("F_RANDOM_DEPLOY"), "multi: {in_multi}");
+
+        // 3. `-in:#random deploy` excludes #random file and huddle, keeps #eng.
+        let excl_random = run("-in:#random deploy");
+        assert!(
+            excl_random.contains("F_ENG_DEPLOY"),
+            "-in:#random: {excl_random}"
+        );
+        assert!(
+            excl_random.contains("R_ENG_DEPLOY"),
+            "-in:#random: {excl_random}"
+        );
+        assert!(
+            !excl_random.contains("F_RANDOM_DEPLOY"),
+            "-in:#random: {excl_random}"
+        );
+        assert!(
+            !excl_random.contains("R_RANDOM_DEPLOY"),
+            "-in:#random: {excl_random}"
+        );
+
+        // 4. `before:` / `after:` date modifiers.
+        let before = run("before:2023-11-15 deploy");
+        assert!(before.contains("F_ENG_DEPLOY"), "before: {before}");
+        assert!(before.contains("R_ENG_DEPLOY"), "before: {before}");
+        assert!(!before.contains("F_RANDOM_DEPLOY"), "before: {before}");
+        assert!(!before.contains("R_RANDOM_DEPLOY"), "before: {before}");
+
+        // Shared file's #eng carrier (2023-11-14) satisfies `in:#eng before:2023-11-15 deploy`.
+        let eng_before = run("in:#eng before:2023-11-15 deploy");
+        assert!(
+            eng_before.contains("F_SHARED_DEPLOY"),
+            "shared file must use #eng carrier ts for date filtering: {eng_before}"
+        );
+
+        let after = run("after:2023-11-15 deploy");
+        assert!(after.contains("F_RANDOM_DEPLOY"), "after: {after}");
+        assert!(after.contains("R_RANDOM_DEPLOY"), "after: {after}");
+        assert!(!after.contains("F_ENG_DEPLOY"), "after: {after}");
+        assert!(!after.contains("R_ENG_DEPLOY"), "after: {after}");
+
+        // 5. `from:` / `-from:` enforced on both carrying messages (excluding unattached files)
+        //    and huddle speakers.
+        let from_alice = run("from:alice deploy");
+        assert!(
+            from_alice.contains("F_ENG_DEPLOY"),
+            "from:alice: {from_alice}"
+        );
+        assert!(
+            from_alice.contains("R_ENG_DEPLOY"),
+            "from:alice: {from_alice}"
+        );
+        assert!(
+            !from_alice.contains("F_RANDOM_DEPLOY"),
+            "from:alice must exclude Bob's file: {from_alice}"
+        );
+        assert!(
+            !from_alice.contains("F_UNATTACHED_DEPLOY"),
+            "from:alice must exclude unattached file: {from_alice}"
+        );
+        assert!(
+            !from_alice.contains("R_RANDOM_DEPLOY"),
+            "from:alice must exclude Bob's huddle: {from_alice}"
+        );
+
+        let eng_from_alice = run("in:#eng from:alice deploy");
+        assert!(
+            eng_from_alice.contains("F_SHARED_DEPLOY"),
+            "shared file's #eng carrier is Alice: {eng_from_alice}"
+        );
+
+        let excl_bob = run("-from:bob deploy");
+        assert!(excl_bob.contains("F_ENG_DEPLOY"), "-from:bob: {excl_bob}");
+        assert!(excl_bob.contains("R_ENG_DEPLOY"), "-from:bob: {excl_bob}");
+        assert!(
+            !excl_bob.contains("F_RANDOM_DEPLOY"),
+            "-from:bob must exclude Bob's file: {excl_bob}"
+        );
+        assert!(
+            !excl_bob.contains("R_RANDOM_DEPLOY"),
+            "-from:bob must exclude Bob's huddle: {excl_bob}"
+        );
+
+        // 6. Filter-only query `in:#eng` (no search terms) lists matching file & huddle hits.
+        let filter_only = run("in:#eng");
+        assert!(
+            filter_only.contains("F_ENG_DEPLOY"),
+            "filter-only in:#eng: {filter_only}"
+        );
+        assert!(
+            filter_only.contains("F_SHARED_DEPLOY"),
+            "filter-only in:#eng must include shared file: {filter_only}"
+        );
+        assert!(
+            filter_only.contains("R_ENG_DEPLOY"),
+            "filter-only in:#eng: {filter_only}"
+        );
+        assert!(
+            !filter_only.contains("F_RANDOM_DEPLOY"),
+            "filter-only in:#eng: {filter_only}"
+        );
+        assert!(
+            !filter_only.contains("F_UNATTACHED_DEPLOY"),
+            "filter-only in:#eng: {filter_only}"
+        );
+        assert!(
+            !filter_only.contains("R_RANDOM_DEPLOY"),
+            "filter-only in:#eng: {filter_only}"
+        );
+
+        // 7. Unsupported-only modifier `has:link` returns empty instead of scanning recent huddles.
+        let has_link = run("has:link");
+        assert!(
+            has_link.contains("_No matching audio/video file transcripts._"),
+            "has:link must not return file transcripts: {has_link}"
+        );
+        assert!(
+            has_link.contains("_No matching huddle transcript segments._"),
+            "has:link must not scan arbitrary recent huddles: {has_link}"
+        );
+        assert!(!has_link.contains("R_ENG_DEPLOY"), "has:link: {has_link}");
+        assert!(
+            !has_link.contains("R_RANDOM_DEPLOY"),
+            "has:link: {has_link}"
+        );
+        assert!(!has_link.contains("F_ENG_DEPLOY"), "has:link: {has_link}");
     }
 }
