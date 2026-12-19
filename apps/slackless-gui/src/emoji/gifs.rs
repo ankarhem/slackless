@@ -182,6 +182,9 @@ impl EmojiPicker {
                                     )
                                 })
                                 .on_hover(cx.listener(move |this, inside: &bool, _, cx| {
+                                    if *inside && crate::perf::is_actively_scrolling() {
+                                        return;
+                                    }
                                     if *inside {
                                         if this.hovered_gif != Some(idx) {
                                             if let Some(prev) =

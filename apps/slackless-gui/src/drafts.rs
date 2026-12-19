@@ -11,19 +11,24 @@
 //! emits `DraftsEvent::Open { workspace, channel, thread_ts }` / `DraftsEvent::SendNow(Entry)` /
 //! `DraftsEvent::Close`
 
+use std::ops::Range;
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render,
+    ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _,
+    UniformListScrollHandle, Window, div, px, uniform_list,
 };
 use slackless_core::types::{ChannelId, time};
 
 const DAY: u64 = 86_400;
 const HOUR: u64 = 3_600;
+/// Uniform height of one row in the virtualized Drafts / Scheduled / Sent list.
+const ROW_HEIGHT: f32 = 60.;
 
 /// Unix seconds now.
 pub fn now_secs() -> u64 {
@@ -187,6 +192,8 @@ pub struct DraftsView {
     tab: DraftsTab,
     /// Keyboard-selected row index within the active tab's entries (`Up` / `Down` / `Enter`).
     selected: Option<usize>,
+    /// Tracks virtualized `drafts-list` so keyboard stepping scrolls the selected row into view.
+    scroll_handle: UniformListScrollHandle,
     drafts: Vec<Entry>,
     scheduled: Vec<Entry>,
     sent: Vec<Entry>,
@@ -211,6 +218,7 @@ impl DraftsView {
             workspace: 0,
             tab: DraftsTab::Drafts,
             selected: None,
+            scroll_handle: UniformListScrollHandle::new(),
             drafts: Vec::new(),
             scheduled: Vec::new(),
             sent: Vec::new(),
@@ -223,6 +231,7 @@ impl DraftsView {
         if self.workspace != workspace {
             self.workspace = workspace;
             self.selected = None;
+            self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
             cx.notify();
         }
     }
@@ -720,6 +729,7 @@ impl DraftsView {
         if self.tab != tab {
             self.tab = tab;
             self.selected = None;
+            self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
             cx.notify();
         }
     }
@@ -744,6 +754,8 @@ impl DraftsView {
             None => 0,
         };
         self.selected = Some(next);
+        self.scroll_handle
+            .scroll_to_item(next, ScrollStrategy::Nearest);
         cx.notify();
     }
 
@@ -801,18 +813,197 @@ impl DraftsView {
             .filter(|e| e.workspace == self.workspace)
             .collect()
     }
+
+    fn render_rows(
+        &self,
+        range: Range<usize>,
+        selected: Option<usize>,
+        now: u64,
+        offset_secs: i64,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let theme = cx.theme();
+        let (border, muted, hover, secondary) = (
+            theme.border,
+            theme.muted_foreground,
+            theme.accent,
+            theme.secondary.opacity(0.65),
+        );
+        let tab = self.tab;
+        let entries = self.entries();
+        let end = range.end.min(entries.len());
+        let start = range.start.min(end);
+        (start..end)
+            .map(|ix| {
+                let entry = entries[ix];
+                let stamp = match tab {
+                    DraftsTab::Scheduled => {
+                        format!(
+                            "Sends {}",
+                            when_label_with_offset(entry.at, now, offset_secs)
+                        )
+                    }
+                    _ => when_label_with_offset(entry.at, now, offset_secs),
+                };
+                let (workspace, channel, thread_ts) = (
+                    entry.workspace,
+                    entry.channel.clone(),
+                    entry.thread_ts.clone(),
+                );
+                let is_thread = thread_ts.as_ref().is_some_and(|t| !t.as_str().is_empty());
+                let actions = match tab {
+                    DraftsTab::Drafts => {
+                        let del_ch = channel.clone();
+                        h_flex().flex_none().child(
+                            Button::new(("draft-delete", ix))
+                                .debug_selector(move || format!("draft-delete-{ix}"))
+                                .ghost()
+                                .with_size(Size::Small)
+                                .icon(IconName::Trash)
+                                .tooltip("Delete draft")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.delete_draft(workspace, &del_ch, cx);
+                                })),
+                        )
+                    }
+                    DraftsTab::Scheduled => {
+                        let entry_for_edit = entry.clone();
+                        let entry_for_reschedule = entry.clone();
+                        let entry_for_send = entry.clone();
+                        let entry_for_cancel = entry.clone();
+                        h_flex()
+                            .flex_none()
+                            .gap_1()
+                            .child(
+                                Button::new(("drafts-sched-edit", ix))
+                                    .debug_selector(move || format!("drafts-sched-edit-{ix}"))
+                                    .ghost()
+                                    .with_size(Size::Small)
+                                    .label("Edit")
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.stop_propagation();
+                                        cx.emit(DraftsEvent::EditScheduled(entry_for_edit.clone()));
+                                    })),
+                            )
+                            .child(
+                                Button::new(("drafts-sched-reschedule", ix))
+                                    .debug_selector(move || format!("drafts-sched-reschedule-{ix}"))
+                                    .ghost()
+                                    .with_size(Size::Small)
+                                    .label("Reschedule")
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.stop_propagation();
+                                        cx.emit(DraftsEvent::RescheduleScheduled(
+                                            entry_for_reschedule.clone(),
+                                        ));
+                                    })),
+                            )
+                            .child(
+                                Button::new(("scheduled-send", ix))
+                                    .debug_selector(move || format!("scheduled-send-{ix}"))
+                                    .ghost()
+                                    .with_size(Size::Small)
+                                    .label("Send now")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.send_scheduled_now(&entry_for_send, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new(("scheduled-cancel", ix))
+                                    .debug_selector(move || format!("scheduled-cancel-{ix}"))
+                                    .ghost()
+                                    .with_size(Size::Small)
+                                    .label("Cancel")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.cancel_scheduled_entry(&entry_for_cancel, cx);
+                                    })),
+                            )
+                    }
+                    DraftsTab::Sent => h_flex(),
+                };
+                h_flex()
+                    .id(("drafts-row", ix))
+                    .debug_selector(move || format!("drafts-row-{ix}"))
+                    .w_full()
+                    .h(px(ROW_HEIGHT))
+                    .items_start()
+                    .gap_3()
+                    .px_4()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(border)
+                    .cursor_pointer()
+                    .when(selected == Some(ix), |el| el.bg(hover))
+                    .hover(|el| el.bg(hover))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                h_flex()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(entry.label.clone()),
+                                    )
+                                    .when(is_thread, |row| {
+                                        row.child(
+                                            div()
+                                                .flex_none()
+                                                .debug_selector(move || {
+                                                    format!("drafts-thread-badge-{ix}")
+                                                })
+                                                .px_1p5()
+                                                .py(px(1.))
+                                                .rounded(px(4.))
+                                                .bg(secondary)
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child("Thread"),
+                                        )
+                                    })
+                                    .child(
+                                        div().flex_none().text_xs().text_color(muted).child(stamp),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .truncate()
+                                    .child(entry.text.replace('\n', " ")),
+                            ),
+                    )
+                    .child(actions)
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(DraftsEvent::Open {
+                            workspace,
+                            channel: channel.clone(),
+                            thread_ts: thread_ts.clone(),
+                        });
+                    }))
+                    .into_any_element()
+            })
+            .collect()
+    }
 }
 
 impl Render for DraftsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (border, muted, foreground, link, hover, secondary) = (
+        let (border, muted, foreground, link) = (
             theme.border,
             theme.muted_foreground,
             theme.foreground,
             theme.link,
-            theme.accent,
-            theme.secondary.opacity(0.65),
         );
         let now = now_secs();
         let offset_secs = crate::messages::local_offset_now();
@@ -868,164 +1059,11 @@ impl Render for DraftsView {
             }));
 
         let tab = self.tab;
-        let entries = self.entries();
+        let entry_count = self.entries().len();
         let selected = self
             .selected
-            .and_then(|pos| (!entries.is_empty()).then(|| pos.min(entries.len() - 1)));
-        let rows: Vec<_> = entries
-            .into_iter()
-            .enumerate()
-            .map(|(ix, entry)| {
-                let stamp = match tab {
-                    DraftsTab::Scheduled => {
-                        format!(
-                            "Sends {}",
-                            when_label_with_offset(entry.at, now, offset_secs)
-                        )
-                    }
-                    _ => when_label_with_offset(entry.at, now, offset_secs),
-                };
-                let (workspace, channel, thread_ts) = (
-                    entry.workspace,
-                    entry.channel.clone(),
-                    entry.thread_ts.clone(),
-                );
-                let is_thread = thread_ts.as_ref().is_some_and(|t| !t.as_str().is_empty());
-                let actions = match tab {
-                    DraftsTab::Drafts => {
-                        let del_ch = channel.clone();
-                        h_flex().child(
-                            Button::new(("draft-delete", ix))
-                                .debug_selector(|| format!("draft-delete-{ix}"))
-                                .ghost()
-                                .with_size(Size::Small)
-                                .icon(IconName::Trash)
-                                .tooltip("Delete draft")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.delete_draft(workspace, &del_ch, cx);
-                                })),
-                        )
-                    }
-                    DraftsTab::Scheduled => {
-                        let entry_for_edit = entry.clone();
-                        let entry_for_reschedule = entry.clone();
-                        let entry_for_send = entry.clone();
-                        let entry_for_cancel = entry.clone();
-                        h_flex()
-                            .flex_none()
-                            .gap_1()
-                            .child(
-                                Button::new(("drafts-sched-edit", ix))
-                                    .debug_selector(|| format!("drafts-sched-edit-{ix}"))
-                                    .ghost()
-                                    .with_size(Size::Small)
-                                    .label("Edit")
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.stop_propagation();
-                                        cx.emit(DraftsEvent::EditScheduled(entry_for_edit.clone()));
-                                    })),
-                            )
-                            .child(
-                                Button::new(("drafts-sched-reschedule", ix))
-                                    .debug_selector(|| format!("drafts-sched-reschedule-{ix}"))
-                                    .ghost()
-                                    .with_size(Size::Small)
-                                    .label("Reschedule")
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.stop_propagation();
-                                        cx.emit(DraftsEvent::RescheduleScheduled(
-                                            entry_for_reschedule.clone(),
-                                        ));
-                                    })),
-                            )
-                            .child(
-                                Button::new(("scheduled-send", ix))
-                                    .debug_selector(|| format!("scheduled-send-{ix}"))
-                                    .ghost()
-                                    .with_size(Size::Small)
-                                    .label("Send now")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.send_scheduled_now(&entry_for_send, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new(("scheduled-cancel", ix))
-                                    .debug_selector(|| format!("scheduled-cancel-{ix}"))
-                                    .ghost()
-                                    .with_size(Size::Small)
-                                    .label("Cancel")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.cancel_scheduled_entry(&entry_for_cancel, cx);
-                                    })),
-                            )
-                    }
-                    DraftsTab::Sent => h_flex(),
-                };
-                h_flex()
-                    .id(("drafts-row", ix))
-                    .debug_selector(|| format!("drafts-row-{ix}"))
-                    .items_start()
-                    .gap_3()
-                    .px_4()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(border)
-                    .cursor_pointer()
-                    .when(selected == Some(ix), |el| el.bg(hover))
-                    .hover(|el| el.bg(hover))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_0p5()
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(entry.label.clone()),
-                                    )
-                                    .when(is_thread, |row| {
-                                        row.child(
-                                            div()
-                                                .debug_selector(move || {
-                                                    format!("drafts-thread-badge-{ix}")
-                                                })
-                                                .px_1p5()
-                                                .py(px(1.))
-                                                .rounded(px(4.))
-                                                .bg(secondary)
-                                                .text_xs()
-                                                .text_color(muted)
-                                                .child("Thread"),
-                                        )
-                                    })
-                                    .child(div().text_xs().text_color(muted).child(stamp)),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .truncate()
-                                    .child(entry.text.replace('\n', " ")),
-                            ),
-                    )
-                    .child(actions)
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        cx.emit(DraftsEvent::Open {
-                            workspace,
-                            channel: channel.clone(),
-                            thread_ts: thread_ts.clone(),
-                        });
-                    }))
-            })
-            .collect();
-
-        let empty = rows.is_empty().then(|| {
+            .and_then(|pos| (entry_count > 0).then(|| pos.min(entry_count - 1)));
+        let list_body = if entry_count == 0 {
             let (icon, text) = match tab {
                 DraftsTab::Drafts => (
                     IconName::Pencil,
@@ -1041,14 +1079,34 @@ impl Render for DraftsView {
                 ),
             };
             v_flex()
-                .items_center()
-                .gap_2()
-                .py_10()
-                .text_sm()
-                .text_color(muted)
-                .child(Icon::new(icon).text_color(muted).size(px(28.)))
-                .child(text)
-        });
+                .id("drafts-list")
+                .flex_1()
+                .min_h_0()
+                .child(
+                    v_flex()
+                        .items_center()
+                        .gap_2()
+                        .py_10()
+                        .text_sm()
+                        .text_color(muted)
+                        .child(Icon::new(icon).text_color(muted).size(px(28.)))
+                        .child(text),
+                )
+                .into_any_element()
+        } else {
+            uniform_list(
+                "drafts-list",
+                entry_count,
+                cx.processor(move |this, range: Range<usize>, _, cx| {
+                    this.render_rows(range, selected, now, offset_secs, cx)
+                }),
+            )
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .track_scroll(&self.scroll_handle)
+            .into_any_element()
+        };
 
         v_flex()
             .track_focus(&self.focus)
@@ -1083,15 +1141,7 @@ impl Render for DraftsView {
                     ),
             )
             .child(tab_row)
-            .child(
-                v_flex()
-                    .id("drafts-list")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .children(rows)
-                    .children(empty),
-            )
+            .child(list_body)
     }
 }
 
@@ -1960,6 +2010,133 @@ mod tests {
             *canceled_ids.borrow(),
             vec![None, Some("Q_FIRST".to_owned())],
             "FIFO cancel must delete Q_FIRST and keep Q_SECOND attached to the newer entry"
+        );
+    }
+
+    #[gpui::test]
+    fn drafts_view_virtualizes_long_list_scrolls_on_step_and_resets_on_tab_or_workspace_switch(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = mounted.clone();
+        let win = cx.open_window(gpui::size(px(720.), px(400.)), move |window, cx| {
+            let view = DraftsView::new(cx);
+            *slot.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let view = mounted.borrow_mut().take().expect("DraftsView mounted");
+        let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                for i in 0..50usize {
+                    v.set_draft(
+                        Entry {
+                            id: None,
+                            workspace: 0,
+                            channel: ChannelId::from(format!("C_WS0_{i:02}")),
+                            thread_ts: None,
+                            label: format!("# channel-{i:02}"),
+                            text: format!("draft body {i:02}"),
+                            at: 1000 + i as u64,
+                        },
+                        cx,
+                    );
+                }
+                for i in 0..20usize {
+                    v.schedule(
+                        Entry {
+                            id: Some(format!("Q_{i:02}")),
+                            workspace: 0,
+                            channel: ChannelId::from(format!("C_SCHED_{i:02}")),
+                            thread_ts: None,
+                            label: format!("# sched-{i:02}"),
+                            text: format!("scheduled body {i:02}"),
+                            at: 5000 + i as u64,
+                        },
+                        cx,
+                    );
+                    v.set_draft(
+                        Entry {
+                            id: None,
+                            workspace: 1,
+                            channel: ChannelId::from(format!("C_WS1_{i:02}")),
+                            thread_ts: None,
+                            label: format!("# ws1-{i:02}"),
+                            text: format!("ws1 draft body {i:02}"),
+                            at: 2000 + i as u64,
+                        },
+                        cx,
+                    );
+                }
+            });
+            let _ = window.draw(cx);
+        });
+
+        // Initial render shows top rows and virtualizes far off-screen rows.
+        assert!(
+            vcx.debug_bounds("drafts-row-0").is_some(),
+            "first draft row must render initially"
+        );
+        assert!(
+            vcx.debug_bounds("drafts-row-30").is_none(),
+            "off-screen row 30 must be virtualized out of the initial render"
+        );
+
+        // Stepping down 31 times selects row 30 and scrolls it into view.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                for _ in 0..31 {
+                    v.step(true, cx);
+                }
+                assert_eq!(v.selected_index(), Some(30));
+            });
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("drafts-row-30").is_some(),
+            "DraftsView::step() must scroll selected row 30 into view"
+        );
+        assert!(
+            vcx.debug_bounds("drafts-row-0").is_none(),
+            "scrolling down to row 30 must move row 0 out of the viewport"
+        );
+
+        // Switching tabs clears selection and resets scroll back to top.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.show(DraftsTab::Scheduled, cx));
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+            assert_eq!(view.read(cx).selected_index(), None);
+        });
+        assert!(
+            vcx.debug_bounds("drafts-row-0").is_some(),
+            "switching tabs must reset scroll to the top of the new tab"
+        );
+
+        // Stepping down in Drafts then switching workspace resets selection and scroll back to top.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.show(DraftsTab::Drafts, cx);
+                for _ in 0..31 {
+                    v.step(true, cx);
+                }
+            });
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+            view.update(cx, |v, cx| v.set_workspace(1, cx));
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+            assert_eq!(view.read(cx).selected_index(), None);
+        });
+        assert!(
+            vcx.debug_bounds("drafts-row-0").is_some(),
+            "switching workspaces must reset scroll to the top"
         );
     }
 }

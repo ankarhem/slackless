@@ -1359,6 +1359,9 @@ impl Sidebar {
         let hover_id = id.clone();
         let this = cx.entity().downgrade();
         row.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+            if *hovered && crate::perf::is_actively_scrolling() {
+                return;
+            }
             if shared {
                 this.hover_shared_row(&hover_id, *hovered, cx);
             }

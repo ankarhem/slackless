@@ -790,6 +790,7 @@ impl PlatformWindow for ZoomWindow {
             match &event {
                 PlatformInput::Scroll(e) => {
                     if scroll_delta_is_nonzero(e.delta) {
+                        crate::perf::record_scroll_activity();
                         cursor_state.pointer_moved_since_scroll.set(false);
                     } else if e.touch_phase == TouchPhase::Ended {
                         cursor_state.pointer_moved_since_scroll.set(true);
@@ -2131,5 +2132,82 @@ mod tests {
             "settle timer must not double-flush after on_request_frame already flushed"
         );
         assert!(!dispatcher.advance_clock_to_next_timer());
+    }
+
+    #[test]
+    fn non_zero_scroll_input_records_scroll_activity_automatically() {
+        use gpui_kit::{
+            CursorStyle, DispatchEventResult, Platform as _, PlatformInput, PlatformWindow as _,
+            ScrollDelta, ScrollEvent, TouchPhase, point, px,
+        };
+
+        crate::perf::reset_for_test();
+        let _perf_guard = PerfResetGuard;
+
+        let ZoomHarness {
+            platform: zoom_platform,
+            window: zoom_win,
+            callbacks,
+            cursor_styles,
+            dispatcher,
+            ..
+        } = make_harness(1.0, false);
+
+        zoom_win.on_input(Box::new(|_| DispatchEventResult::default()));
+
+        let send_input = |event: PlatformInput| {
+            let mut cbs = callbacks.borrow_mut();
+            let on_input = cbs.input.as_mut().expect("on_input registered");
+            on_input(event);
+        };
+
+        assert!(!crate::perf::is_actively_scrolling());
+
+        // Zero-delta scroll events (Moved or Ended) must not record scroll activity.
+        send_input(PlatformInput::Scroll(ScrollEvent {
+            delta: ScrollDelta::Pixels(point(px(0.), px(0.))),
+            touch_phase: TouchPhase::Moved,
+            ..Default::default()
+        }));
+        assert!(!crate::perf::is_actively_scrolling());
+
+        send_input(PlatformInput::Scroll(ScrollEvent {
+            delta: ScrollDelta::Pixels(point(px(0.), px(0.))),
+            touch_phase: TouchPhase::Ended,
+            ..Default::default()
+        }));
+        assert!(!crate::perf::is_actively_scrolling());
+
+        send_input(PlatformInput::Scroll(ScrollEvent {
+            delta: ScrollDelta::Lines(point(0.0, 0.0)),
+            touch_phase: TouchPhase::Ended,
+            ..Default::default()
+        }));
+        assert!(!crate::perf::is_actively_scrolling());
+
+        // Non-zero pixel scroll automatically records scroll activity without any manual call,
+        // and defers stationary cursor updates immediately.
+        send_input(PlatformInput::Scroll(ScrollEvent {
+            delta: ScrollDelta::Pixels(point(px(0.), px(-24.))),
+            touch_phase: TouchPhase::Moved,
+            ..Default::default()
+        }));
+        assert!(crate::perf::is_actively_scrolling());
+        zoom_platform.set_cursor_style(CursorStyle::PointingHand);
+        dispatcher.run_until_parked();
+        assert!(
+            cursor_styles.borrow().is_empty(),
+            "cursor update must defer during non-zero scroll without manual record_scroll_activity"
+        );
+
+        // Non-zero line scroll also records scroll activity automatically.
+        crate::perf::reset_for_test();
+        assert!(!crate::perf::is_actively_scrolling());
+        send_input(PlatformInput::Scroll(ScrollEvent {
+            delta: ScrollDelta::Lines(point(0.0, -3.0)),
+            touch_phase: TouchPhase::Moved,
+            ..Default::default()
+        }));
+        assert!(crate::perf::is_actively_scrolling());
     }
 }

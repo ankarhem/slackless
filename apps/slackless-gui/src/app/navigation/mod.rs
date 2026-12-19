@@ -1395,6 +1395,9 @@ impl App {
         self.files_page.update(cx, |view, cx| {
             view.clear_for_workspace(fixtures.clone(), window, cx)
         });
+        self.directory.update(cx, |view, cx| {
+            view.clear_for_workspace(fixtures.clone(), window, cx)
+        });
         self.drafts
             .update(cx, |drafts, cx| drafts.set_workspace(index, cx));
         let draft_count = self.drafts.read(cx).draft_count_for(index);

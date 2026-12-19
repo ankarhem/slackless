@@ -34,7 +34,7 @@ async-channel = "2"
 similar = "2"
 # Named (IANA) time zones for the display clock's manual time zone preference.
 jiff = "1"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff", "webp"] }
 futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true

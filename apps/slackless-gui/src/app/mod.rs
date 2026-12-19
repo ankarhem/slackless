@@ -207,6 +207,7 @@ mod render;
 mod window_slot;
 mod workspace;
 
+use render::{ChannelChromeView, TabRailView, TopBarView, WorkspaceSwitcherView};
 use window_slot::WindowSlot;
 
 use workspace::{build_workspace, subscribe_workspace};
@@ -819,6 +820,14 @@ pub struct App {
     ws: WorkspaceState,
     channel: ChannelId,
     sidebar: Entity<Sidebar>,
+    /// Cached global title bar view (replayed across `MessageList` scroll ticks).
+    top_bar: Entity<TopBarView>,
+    /// Cached leftmost workspace switcher rail (replayed until active `Sidebar` changes).
+    workspace_switcher: Entity<WorkspaceSwitcherView>,
+    /// Cached vertical tab rail (replayed until active `Sidebar` changes).
+    tab_rail: Entity<TabRailView>,
+    /// Cached channel header + tabs + bookmarks bar (replayed until `App` or `Sidebar` changes).
+    channel_chrome: Entity<ChannelChromeView>,
     messages: Entity<MessageList>,
     composer: Entity<Composer>,
     thread: Entity<ThreadPanel>,

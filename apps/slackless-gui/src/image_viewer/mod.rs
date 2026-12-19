@@ -147,8 +147,10 @@ impl ImageViewer {
                 .step(1.)
                 .default_value(FIT_INDEX as f32)
         });
-        let image_cache =
-            crate::media::BoundedImageCache::new(crate::media::TRANSIENT_IMAGE_CACHE_BYTES, cx);
+        let image_cache = crate::media::BoundedImageCache::new_unscaled(
+            crate::media::TRANSIENT_IMAGE_CACHE_BYTES,
+            cx,
+        );
         let viewer = cx.new(|cx| {
             let _subscription = cx.subscribe_in(
                 &slider,

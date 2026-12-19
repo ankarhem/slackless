@@ -6,26 +6,316 @@
 //! and provides non-fetching eviction/removal (unlike `window.get_asset`, which starts a new HTTP
 //! download for any unloaded URL).
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+use std::io::Cursor;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use anyhow::Context as _;
+use futures::AsyncReadExt as _;
+use gpui_kit::gpui::http_client::{AsyncBody, HttpClient, http::header::CONTENT_LENGTH};
 use gpui_kit::gpui::{
     App, AppContext as _, Entity, EntityId, Global, ImageCache, ImageCacheError, ImageCacheItem,
-    RenderImage, Resource, WeakEntity, Window,
+    RenderImage, Resource, SharedUri, SvgRenderer, Task, WeakEntity, Window,
 };
+use image::codecs::gif::GifDecoder;
+use image::codecs::webp::WebPDecoder;
+use image::imageops::FilterType;
+use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat, Rgba};
+use smallvec::SmallVec;
 
 /// Default decoded BGRA byte budget for transcript/media panes (128 MiB).
 pub const DEFAULT_MEDIA_IMAGE_CACHE_BYTES: usize = 128 * 1024 * 1024;
 /// Default decoded BGRA byte budget for transient viewers / GIF pickers (48 MiB).
 pub const TRANSIENT_IMAGE_CACHE_BYTES: usize = 48 * 1024 * 1024;
+/// Maximum width or height (in pixels) for bounded static-image decoding: keeps 2x Retina
+/// crispness for unfurls and 720px Slack thumbnails while cutting 4000x3000 OG images from
+/// 48 MiB down to ~3 MiB BGRA.
+pub const DEFAULT_MAX_DECODE_DIM: u32 = 1280;
+/// Maximum remote image payload read into memory before decoding (matches GPUI's 32 MiB cap).
+const MAX_REMOTE_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+/// Maximum error response body captured in [`ImageCacheError::BadStatus`] (matches GPUI's 1 KiB).
+const MAX_ERROR_BODY_BYTES: u64 = 1024;
 /// Maximum tracked entries even if images are tiny (avatars/custom emoji) or still loading.
 const MAX_ENTRIES: usize = 1024;
 /// Entries touched within this window of the current `load()` belong to the active viewport
 /// paint burst and are protected from byte-budget eviction so an oversized decoded image
 /// (> `max_bytes`) cannot infinitely thrash sibling entries on every frame.
 const ACTIVE_BURST_WINDOW: Duration = Duration::from_millis(50);
+
+async fn fetch_remote_image_bytes(
+    client: Arc<dyn HttpClient>,
+    uri: &SharedUri,
+) -> Result<Vec<u8>, ImageCacheError> {
+    let too_large = || {
+        ImageCacheError::from(anyhow::anyhow!(
+            "image at {uri} exceeds the limit of {MAX_REMOTE_IMAGE_BYTES} bytes"
+        ))
+    };
+
+    let mut response = client
+        .get(uri.as_ref(), AsyncBody::empty(), true)
+        .await
+        .with_context(|| format!("loading image asset from {uri:?}"))?;
+
+    if !response.status().is_success() {
+        let mut body = Vec::new();
+        response
+            .body_mut()
+            .take(MAX_ERROR_BODY_BYTES)
+            .read_to_end(&mut body)
+            .await?;
+        let mut body = String::from_utf8_lossy(&body).into_owned();
+        let first_line = body.lines().next().unwrap_or("").trim_end();
+        body.truncate(first_line.len());
+        return Err(ImageCacheError::BadStatus {
+            uri: uri.clone(),
+            status: response.status(),
+            body,
+        });
+    }
+
+    let content_length = response
+        .headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+    if content_length.is_some_and(|length| length > MAX_REMOTE_IMAGE_BYTES) {
+        return Err(too_large());
+    }
+
+    let mut body = Vec::new();
+    response
+        .body_mut()
+        .take(MAX_REMOTE_IMAGE_BYTES + 1)
+        .read_to_end(&mut body)
+        .await?;
+    if body.len() as u64 > MAX_REMOTE_IMAGE_BYTES {
+        return Err(too_large());
+    }
+    Ok(body)
+}
+
+fn decode_static_from_decoder(
+    mut decoder: impl ImageDecoder,
+    max_decode_dim: Option<u32>,
+) -> Result<SmallVec<[image::Frame; 1]>, ImageCacheError> {
+    let orientation = decoder.orientation()?;
+    let mut img = DynamicImage::from_decoder(decoder)?;
+    img.apply_orientation(orientation);
+
+    if let Some(max_dim) = max_decode_dim
+        && max_dim > 0
+        && img.width().max(img.height()) > max_dim
+    {
+        img = img.resize(max_dim, max_dim, FilterType::Triangle);
+    }
+
+    let mut rgba = img.into_rgba8();
+    for px in rgba.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    Ok(SmallVec::from_elem(image::Frame::new(rgba), 1))
+}
+
+fn decode_static_frames(
+    bytes: &[u8],
+    format: ImageFormat,
+    max_decode_dim: Option<u32>,
+) -> Result<SmallVec<[image::Frame; 1]>, ImageCacheError> {
+    let decoder = image::ImageReader::with_format(Cursor::new(bytes), format).into_decoder()?;
+    decode_static_from_decoder(decoder, max_decode_dim)
+}
+
+fn decode_animated_frames<'a>(
+    decoder: impl AnimationDecoder<'a>,
+    format_name: &str,
+) -> Result<SmallVec<[image::Frame; 1]>, ImageCacheError> {
+    let mut frames = SmallVec::new();
+    for frame in decoder.into_frames() {
+        match frame {
+            Ok(mut frame) => {
+                for px in frame.buffer_mut().as_chunks_mut::<4>().0 {
+                    px.swap(0, 2);
+                }
+                frames.push(frame);
+            }
+            Err(err) => {
+                tracing::debug!(format = format_name, error = %err, "skipping animation frame");
+            }
+        }
+    }
+    if frames.is_empty() {
+        return Err(ImageCacheError::from(anyhow::anyhow!(
+            "{format_name} could not be decoded: all frames failed"
+        )));
+    }
+    Ok(frames)
+}
+
+fn decode_gif_frames(bytes: &[u8]) -> Result<SmallVec<[image::Frame; 1]>, ImageCacheError> {
+    let decoder = GifDecoder::new(Cursor::new(bytes))?;
+    decode_animated_frames(decoder, "GIF")
+}
+
+fn decode_webp_frames(
+    bytes: &[u8],
+    max_decode_dim: Option<u32>,
+) -> Result<SmallVec<[image::Frame; 1]>, ImageCacheError> {
+    let mut decoder = WebPDecoder::new(Cursor::new(bytes))?;
+    if decoder.has_animation() {
+        let _ = decoder.set_background_color(Rgba([0, 0, 0, 0]));
+        decode_animated_frames(decoder, "WebP")
+    } else {
+        decode_static_from_decoder(decoder, max_decode_dim)
+    }
+}
+
+/// Decode raw image bytes into BGRA [`RenderImage`] frames, downscaling oversized static raster
+/// images to fit within `max_decode_dim` while leaving animated GIFs/WebPs unresized.
+fn decode_image_bytes(
+    bytes: &[u8],
+    max_decode_dim: Option<u32>,
+    svg_renderer: Option<&SvgRenderer>,
+) -> Result<Arc<RenderImage>, ImageCacheError> {
+    match image::guess_format(bytes) {
+        Ok(format) => {
+            let frames = match format {
+                ImageFormat::Gif => decode_gif_frames(bytes)?,
+                ImageFormat::WebP => decode_webp_frames(bytes, max_decode_dim)?,
+                _ => decode_static_frames(bytes, format, max_decode_dim)?,
+            };
+            Ok(Arc::new(RenderImage::new(frames)))
+        }
+        Err(err) => {
+            if let Some(svg_renderer) = svg_renderer {
+                svg_renderer
+                    .render_single_frame(bytes, 1.0)
+                    .map_err(Into::into)
+            } else {
+                Err(err.into())
+            }
+        }
+    }
+}
+
+async fn load_downscaled_remote_image(
+    client: Arc<dyn HttpClient>,
+    uri: SharedUri,
+    max_dim: u32,
+    svg_renderer: SvgRenderer,
+) -> Result<Arc<RenderImage>, ImageCacheError> {
+    let result = async {
+        let bytes = fetch_remote_image_bytes(client, &uri).await?;
+        decode_image_bytes(&bytes, Some(max_dim), Some(&svg_renderer))
+    }
+    .await;
+    if let Err(ref err) = result {
+        tracing::debug!(uri = %uri, error = %err, "failed to load downscaled image");
+    }
+    result
+}
+
+enum DownscaledLoadState {
+    Loading(HashSet<EntityId>),
+    Loaded(Result<Arc<RenderImage>, ImageCacheError>),
+}
+
+/// Async remote image load mirroring GPUI's `ImageCacheItem` lifecycle (view notifications on
+/// completion, cancellation on drop) while capping static raster decode dimensions.
+struct DownscaledLoad {
+    state: Rc<RefCell<DownscaledLoadState>>,
+    // Keep the owner outside `state` so publishing a result cannot cancel its own task.
+    _task: Task<()>,
+}
+
+impl DownscaledLoad {
+    fn new(uri: SharedUri, max_dim: u32, cx: &App) -> Self {
+        let state = Rc::new(RefCell::new(DownscaledLoadState::Loading(HashSet::new())));
+        let client = cx.http_client();
+        let svg_renderer = cx.svg_renderer();
+        let bg_task = cx.background_executor().spawn(load_downscaled_remote_image(
+            client,
+            uri,
+            max_dim,
+            svg_renderer,
+        ));
+        let task = cx.spawn({
+            let state = Rc::downgrade(&state);
+            async move |cx| {
+                let result = bg_task.await;
+                let Some(state) = state.upgrade() else {
+                    return;
+                };
+                let views = {
+                    let previous = std::mem::replace(
+                        &mut *state.borrow_mut(),
+                        DownscaledLoadState::Loaded(result),
+                    );
+                    match previous {
+                        DownscaledLoadState::Loading(views) => views,
+                        DownscaledLoadState::Loaded(_) => HashSet::new(),
+                    }
+                };
+                cx.update(|cx| {
+                    for view in views {
+                        cx.notify(view);
+                    }
+                });
+            }
+        });
+        Self { state, _task: task }
+    }
+
+    fn get(&self) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
+        match &*self.state.borrow() {
+            DownscaledLoadState::Loading(_) => None,
+            DownscaledLoadState::Loaded(result) => Some(result.clone()),
+        }
+    }
+
+    fn use_image(&self, window: &Window) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
+        match &mut *self.state.borrow_mut() {
+            DownscaledLoadState::Loading(views) => {
+                views.insert(window.current_view());
+                None
+            }
+            DownscaledLoadState::Loaded(result) => Some(result.clone()),
+        }
+    }
+}
+
+enum CachedItem {
+    Native(ImageCacheItem),
+    Downscaled(DownscaledLoad),
+}
+
+impl CachedItem {
+    fn new(resource: &Resource, max_decode_dim: Option<u32>, cx: &mut App) -> Self {
+        if let (Some(max_dim), Resource::Uri(uri)) = (max_decode_dim, resource) {
+            Self::Downscaled(DownscaledLoad::new(uri.clone(), max_dim, cx))
+        } else {
+            Self::Native(ImageCacheItem::new(resource, cx))
+        }
+    }
+
+    fn get(&self) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
+        match self {
+            Self::Native(item) => item.get(),
+            Self::Downscaled(load) => load.get(),
+        }
+    }
+
+    fn use_image(&self, window: &Window) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
+        match self {
+            Self::Native(item) => item.use_image(window),
+            Self::Downscaled(load) => load.use_image(window),
+        }
+    }
+}
 
 fn hash_resource(resource: &Resource) -> u64 {
     let mut hasher = DefaultHasher::new();
@@ -42,7 +332,7 @@ pub(crate) fn render_image_bytes(image: &RenderImage) -> usize {
 }
 
 struct CacheEntry {
-    item: ImageCacheItem,
+    item: CachedItem,
     bytes: usize,
     last_used: u64,
     last_used_at: Instant,
@@ -53,25 +343,38 @@ pub struct BoundedImageCache {
     entries: HashMap<u64, CacheEntry>,
     max_bytes: usize,
     max_entries: usize,
+    max_decode_dim: Option<u32>,
     total_bytes: usize,
     clock: u64,
 }
 
 impl BoundedImageCache {
     pub fn new(max_bytes: usize, cx: &mut App) -> Entity<Self> {
-        Self::new_with_limits(max_bytes, MAX_ENTRIES, cx)
+        Self::new_with_limits(max_bytes, MAX_ENTRIES, Some(DEFAULT_MAX_DECODE_DIM), cx)
+    }
+
+    /// Create a bounded cache that decodes every image at native full resolution (for lossless
+    /// zoom viewers).
+    pub fn new_unscaled(max_bytes: usize, cx: &mut App) -> Entity<Self> {
+        Self::new_with_limits(max_bytes, MAX_ENTRIES, None, cx)
     }
 
     #[cfg(test)]
     pub(crate) fn new_for_test(max_bytes: usize, max_entries: usize, cx: &mut App) -> Entity<Self> {
-        Self::new_with_limits(max_bytes, max_entries, cx)
+        Self::new_with_limits(max_bytes, max_entries, Some(DEFAULT_MAX_DECODE_DIM), cx)
     }
 
-    fn new_with_limits(max_bytes: usize, max_entries: usize, cx: &mut App) -> Entity<Self> {
+    fn new_with_limits(
+        max_bytes: usize,
+        max_entries: usize,
+        max_decode_dim: Option<u32>,
+        cx: &mut App,
+    ) -> Entity<Self> {
         let entity = cx.new(|_| Self {
             entries: HashMap::new(),
             max_bytes,
             max_entries,
+            max_decode_dim,
             total_bytes: 0,
             clock: 0,
         });
@@ -119,8 +422,9 @@ impl BoundedImageCache {
         self.clock = self.clock.wrapping_add(1);
         let tick = self.clock;
 
+        let max_decode_dim = self.max_decode_dim;
         let entry = self.entries.entry(key).or_insert_with(|| CacheEntry {
-            item: ImageCacheItem::new(resource, cx),
+            item: CachedItem::new(resource, max_decode_dim, cx),
             bytes: 0,
             last_used: tick,
             last_used_at: now,
@@ -375,19 +679,18 @@ pub(crate) fn peek_any_image_cache(resource: &Resource, cx: &App) -> Option<Arc<
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
     use std::future::Future;
     use std::pin::Pin;
-    use std::rc::Rc;
 
     use super::*;
     use gpui::http_client::http::HeaderValue;
-    use gpui::http_client::{AsyncBody, HttpClient, Request, Response, Url};
-    use gpui::{Context, IntoElement, Render, SharedUri, Styled as _, canvas};
+    use gpui::http_client::{Request, Response, Url};
+    use gpui::{Context, IntoElement, Render, Styled as _, canvas};
 
     #[derive(Clone)]
     enum MockOutcome {
         Png(Vec<u8>),
+        Gif(Vec<u8>),
         NotFound,
         Pending(async_channel::Receiver<()>),
     }
@@ -413,9 +716,11 @@ mod tests {
             let outcome = self.routes.get(&url).cloned();
             Box::pin(async move {
                 match outcome {
-                    Some(MockOutcome::Png(bytes)) => Ok(Response::builder()
-                        .status(200)
-                        .body(AsyncBody::from(bytes))?),
+                    Some(MockOutcome::Png(bytes) | MockOutcome::Gif(bytes)) => {
+                        Ok(Response::builder()
+                            .status(200)
+                            .body(AsyncBody::from(bytes))?)
+                    }
                     Some(MockOutcome::NotFound) | None => {
                         Err(anyhow::anyhow!("http status 404: not found"))
                     }
@@ -498,6 +803,36 @@ mod tests {
     fn png_bytes(width: u32, height: u32) -> Vec<u8> {
         let bgra = vec![255u8; (width as usize) * (height as usize) * 4];
         super::super::clipboard::encode_bgra_to_png(width, height, &bgra).expect("encode test png")
+    }
+
+    fn solid_rgba_png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
+        // `encode_bgra_to_png` expects BGRA pixels and swizzles them to RGBA when writing PNG.
+        let bgra_pixel = [rgba[2], rgba[1], rgba[0], rgba[3]];
+        let mut bgra = Vec::with_capacity((width as usize) * (height as usize) * 4);
+        for _ in 0..(width as usize) * (height as usize) {
+            bgra.extend_from_slice(&bgra_pixel);
+        }
+        super::super::clipboard::encode_bgra_to_png(width, height, &bgra).expect("encode test png")
+    }
+
+    fn animated_gif_bytes(width: u32, height: u32, delays_ms: &[u32]) -> Vec<u8> {
+        use image::codecs::gif::GifEncoder;
+        let mut out = Vec::new();
+        {
+            let mut encoder = GifEncoder::new(&mut out);
+            for (i, &delay_ms) in delays_ms.iter().enumerate() {
+                let r = ((i as u8).saturating_mul(80)).saturating_add(20);
+                let img = image::RgbaImage::from_pixel(width, height, Rgba([r, 100, 200, 255]));
+                let frame = image::Frame::from_parts(
+                    img,
+                    0,
+                    0,
+                    image::Delay::from_numer_denom_ms(delay_ms, 1),
+                );
+                encoder.encode_frame(frame).expect("encode test gif frame");
+            }
+        }
+        out
     }
 
     #[test]
@@ -822,5 +1157,169 @@ mod tests {
         });
 
         drop(pending_tx);
+    }
+
+    #[test]
+    fn decode_downscales_oversized_png_and_preserves_bgra_swizzle() {
+        let bytes = solid_rgba_png(2400, 1600, [10, 120, 230, 255]);
+        let img = decode_image_bytes(&bytes, Some(DEFAULT_MAX_DECODE_DIM), None)
+            .expect("decode oversized png");
+        let sz = img.size(0);
+        assert_eq!(i32::from(sz.width), 1280);
+        assert_eq!(i32::from(sz.height), 853);
+        assert_eq!(img.frame_count(), 1);
+        let pixels = img.as_bytes(0).expect("decoded frame bytes");
+        assert_eq!(&pixels[..4], &[230, 120, 10, 255]);
+    }
+
+    #[test]
+    fn decode_does_not_upscale_small_png() {
+        let bytes = solid_rgba_png(400, 300, [50, 150, 200, 255]);
+        let img = decode_image_bytes(&bytes, Some(DEFAULT_MAX_DECODE_DIM), None)
+            .expect("decode small png");
+        let sz = img.size(0);
+        assert_eq!(i32::from(sz.width), 400);
+        assert_eq!(i32::from(sz.height), 300);
+        let pixels = img.as_bytes(0).expect("decoded frame bytes");
+        assert_eq!(&pixels[..4], &[200, 150, 50, 255]);
+    }
+
+    #[test]
+    fn decode_unscaled_preserves_full_resolution() {
+        let bytes = solid_rgba_png(2400, 1600, [10, 120, 230, 255]);
+        let img = decode_image_bytes(&bytes, None, None).expect("decode full-res png");
+        let sz = img.size(0);
+        assert_eq!(i32::from(sz.width), 2400);
+        assert_eq!(i32::from(sz.height), 1600);
+    }
+
+    #[test]
+    fn decode_preserves_animated_gif_frames_and_delays_unresized() {
+        let delays_ms = [100, 250, 400];
+        let bytes = animated_gif_bytes(64, 48, &delays_ms);
+        // Even with a smaller `max_decode_dim`, animated GIFs stay unresized with all frames intact.
+        let img = decode_image_bytes(&bytes, Some(32), None).expect("decode animated gif");
+        assert_eq!(img.frame_count(), delays_ms.len());
+        for (i, &expected_ms) in delays_ms.iter().enumerate() {
+            let sz = img.size(i);
+            assert_eq!(i32::from(sz.width), 64);
+            assert_eq!(i32::from(sz.height), 48);
+            assert_eq!(
+                img.delay(i),
+                image::Delay::from_numer_denom_ms(expected_ms, 1)
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn bounded_cache_downscales_remote_png_while_unscaled_preserves_full_resolution(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let url_large = "https://example.invalid/og-2400x1600.png";
+        let url_small = "https://example.invalid/thumb-400x300.png";
+        let url_gif = "https://example.invalid/animated.gif";
+
+        let mut routes = HashMap::new();
+        routes.insert(
+            url_large.to_owned(),
+            MockOutcome::Png(solid_rgba_png(2400, 1600, [10, 120, 230, 255])),
+        );
+        routes.insert(
+            url_small.to_owned(),
+            MockOutcome::Png(solid_rgba_png(400, 300, [50, 150, 200, 255])),
+        );
+        routes.insert(
+            url_gif.to_owned(),
+            MockOutcome::Gif(animated_gif_bytes(64, 48, &[100, 250])),
+        );
+
+        let scaled_cache = cx.update(|cx| {
+            cx.set_http_client(Arc::new(MockImageHttp { routes }));
+            BoundedImageCache::new(DEFAULT_MEDIA_IMAGE_CACHE_BYTES, cx)
+        });
+        let unscaled_cache =
+            cx.update(|cx| BoundedImageCache::new_unscaled(DEFAULT_MEDIA_IMAGE_CACHE_BYTES, cx));
+
+        let res_large = Resource::Uri(SharedUri::from(url_large));
+        let res_small = Resource::Uri(SharedUri::from(url_small));
+        let res_gif = Resource::Uri(SharedUri::from(url_gif));
+
+        {
+            let mut driver = TestCacheDriver::new(scaled_cache, cx);
+            let t0 = Instant::now();
+            {
+                let res_large = res_large.clone();
+                let res_small = res_small.clone();
+                let res_gif = res_gif.clone();
+                driver.in_draw(move |c, window, cx| {
+                    let _ = c.load_at(&res_large, t0, window, cx);
+                    let _ = c.load_at(&res_small, t0, window, cx);
+                    let _ = c.load_at(&res_gif, t0, window, cx);
+                });
+            }
+            driver.run_until_parked();
+            {
+                let res_large = res_large.clone();
+                let res_small = res_small.clone();
+                let res_gif = res_gif.clone();
+                driver.in_draw(move |c, window, cx| {
+                    let large = c
+                        .load_at(&res_large, t0, window, cx)
+                        .expect("large settled")
+                        .expect("large decoded");
+                    assert_eq!(i32::from(large.size(0).width), 1280);
+                    assert_eq!(i32::from(large.size(0).height), 853);
+                    assert_eq!(
+                        &large.as_bytes(0).expect("large bytes")[..4],
+                        &[230, 120, 10, 255]
+                    );
+
+                    let small = c
+                        .load_at(&res_small, t0, window, cx)
+                        .expect("small settled")
+                        .expect("small decoded");
+                    assert_eq!(i32::from(small.size(0).width), 400);
+                    assert_eq!(i32::from(small.size(0).height), 300);
+
+                    let gif = c
+                        .load_at(&res_gif, t0, window, cx)
+                        .expect("gif settled")
+                        .expect("gif decoded");
+                    assert_eq!(gif.frame_count(), 2);
+                    assert_eq!(i32::from(gif.size(0).width), 64);
+                    assert_eq!(i32::from(gif.size(0).height), 48);
+                    assert_eq!(gif.delay(0), image::Delay::from_numer_denom_ms(100, 1));
+                    assert_eq!(gif.delay(1), image::Delay::from_numer_denom_ms(250, 1));
+
+                    let expected_bytes = render_image_bytes(&large)
+                        + render_image_bytes(&small)
+                        + render_image_bytes(&gif);
+                    assert_eq!(c.total_bytes(), expected_bytes);
+                    c.clear(Some(window), cx);
+                });
+            }
+        }
+
+        {
+            let mut driver = TestCacheDriver::new(unscaled_cache, cx);
+            let t0 = Instant::now();
+            {
+                let res_large = res_large.clone();
+                driver.in_draw(move |c, window, cx| {
+                    let _ = c.load_at(&res_large, t0, window, cx);
+                });
+            }
+            driver.run_until_parked();
+            driver.in_draw(move |c, window, cx| {
+                let full = c
+                    .load_at(&res_large, t0, window, cx)
+                    .expect("unscaled large settled")
+                    .expect("unscaled large decoded");
+                assert_eq!(i32::from(full.size(0).width), 2400);
+                assert_eq!(i32::from(full.size(0).height), 1600);
+                assert_eq!(c.total_bytes(), 2400 * 1600 * 4);
+                c.clear(Some(window), cx);
+            });
+        }
     }
 }

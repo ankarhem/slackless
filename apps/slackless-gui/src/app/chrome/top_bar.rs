@@ -322,7 +322,7 @@ impl App {
     /// The global bar (gpui-kit `TitleBar`): history navigation on the left, the wide
     /// centered search pill, and the workspace chip, theme toggle and help on the right —
     /// the reference screenshot's top row.
-    pub(in crate::app) fn global_bar(&mut self, cx: &mut Context<Self>) -> TitleBar {
+    pub(in crate::app) fn global_bar(&self, cx: &mut Context<Self>) -> TitleBar {
         // The top bar sits directly over `title_bar` chrome (which may be dark-tinted even in
         // Light mode under Aubergine/Jade/Clementine/etc. or Darker sidebars), so all icons,
         // text, and translucent pill washes derive from `sidebar_foreground`.

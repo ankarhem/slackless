@@ -357,6 +357,27 @@ impl DirectoryView {
         self.list_scroll.set_offset(Point::default());
     }
 
+    /// Clear workspace-scoped filter text, expanded user group, disabled-group toggle, optimistic
+    /// joins, memoized matches, and pagination/scroll when switching workspaces so outgoing state
+    /// never leaks into the incoming workspace.
+    pub fn clear_for_workspace(
+        &mut self,
+        fixtures: Arc<Fixtures>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.workspace = workspace_identity(&fixtures);
+        self.fixtures = fixtures;
+        self.joined.clear();
+        self.expanded_group = None;
+        self.show_disabled_groups = false;
+        self.memo = None;
+        self.reset_paging();
+        self.filter
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        cx.notify();
+    }
+
     /// Live refresh: search the directory in `fixtures`, keeping the typed filter.
     /// Clears session-local `joined` overrides when the snapshot data changes (e.g. workspace
     /// switch or live membership reload) so leaving a channel never stays stuck as "Joined",
@@ -1492,6 +1513,108 @@ mod tests {
         assert_eq!(
             empty_state_label(DirectoryTab::UserGroups, false),
             "Nothing matches your search."
+        );
+    }
+
+    #[gpui_kit::gpui::test]
+    fn directory_clear_for_workspace_resets_filter_group_state_joins_and_paging(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::component::Root;
+        use std::cell::RefCell;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let build_workspace = |team_id: &str, count: usize| {
+            let mut fx = crate::fixtures::load();
+            fx.teams = vec![Team {
+                id: TeamId::from(team_id),
+                name: team_id.into(),
+                domain: team_id.to_lowercase(),
+                ..Default::default()
+            }];
+            fx.set_rail_workspaces(fx.teams.clone());
+            fx.users_mut().clear();
+            for i in 0..count {
+                fx.users_mut().push(User {
+                    id: UserId::from(format!("U_{team_id}_{i:02}")),
+                    name: format!("person{i:02}"),
+                    real_name: Some(format!("Person {i:02}")),
+                    ..Default::default()
+                });
+            }
+            Arc::new(fx)
+        };
+
+        let fx_t1 = build_workspace("T_CLEAR_1", 65);
+        let fx_t2 = build_workspace("T_CLEAR_2", 65);
+
+        let slot: Rc<RefCell<Option<Entity<DirectoryView>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let fx_in = fx_t1.clone();
+        let win = cx.open_window(::gpui::size(px(800.), px(640.)), move |window, cx| {
+            let view = DirectoryView::new(fx_in, window, cx);
+            *slot_in.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = slot.borrow_mut().take().expect("DirectoryView");
+        let mut vcx = ::gpui::VisualTestContext::from_window(win.into(), cx);
+
+        // Dirty every workspace-scoped UI field in workspace 1.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.filter
+                    .update(cx, |s, cx| s.set_value("person", window, cx));
+                v.expanded_group = Some("S_LEAK".into());
+                v.show_disabled_groups = true;
+                v.join(ChannelId::from("C_LEAK"), cx);
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+            view.update(cx, |v, cx| {
+                v.visible_limit = PAGE_SIZE * 2;
+                v.list_scroll.scroll_to_bottom();
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+            let v = view.read(cx);
+            assert_eq!(v.filter.read(cx).value(), "person");
+            assert_eq!(v.expanded_group.as_deref(), Some("S_LEAK"));
+            assert!(v.show_disabled_groups);
+            assert!(v.joined.contains(&ChannelId::from("C_LEAK")));
+            assert!(v.memo.is_some());
+            assert_eq!(v.visible_limit, PAGE_SIZE * 2);
+        });
+
+        // Switching workspace via `clear_for_workspace` must reset all workspace-scoped state.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.clear_for_workspace(fx_t2.clone(), window, cx);
+            });
+            let v = view.read(cx);
+            assert_eq!(v.filter.read(cx).value(), "");
+            assert_eq!(v.expanded_group, None);
+            assert!(!v.show_disabled_groups);
+            assert!(v.joined.is_empty());
+            assert!(v.memo.is_none());
+            assert_eq!(v.visible_limit, PAGE_SIZE);
+            assert_eq!(v.list_scroll.offset(), Point::default());
+            assert_eq!(v.workspace, workspace_identity(&fx_t2));
+
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("directory-person-0").is_some(),
+            "first person row of incoming workspace must render at top"
+        );
+        assert!(
+            vcx.debug_bounds("directory-person-50").is_none(),
+            "clear_for_workspace must reset pagination back to first page"
         );
     }
 }

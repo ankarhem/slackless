@@ -961,6 +961,9 @@ impl QuickSwitcher {
                             .when(!on, |row| row.hover(|el| el.bg(hover)))
                             .when_some(hover_channel, |row, ch| {
                                 row.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                    if *hovered && crate::perf::is_actively_scrolling() {
+                                        return;
+                                    }
                                     if *hovered {
                                         this.schedule_channel_prefetch(ch.clone(), cx);
                                     }

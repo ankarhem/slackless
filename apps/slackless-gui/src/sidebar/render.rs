@@ -226,6 +226,7 @@ impl Render for Sidebar {
                         // sidebars divide from the conversation with a separate 1px hairline
                         // sibling below, while light default Slack uses the shadow strip.
                         div()
+                            .debug_selector(|| "sidebar-opaque-bg".to_owned())
                             .relative()
                             .flex_1()
                             .min_w(px(0.))

@@ -9,12 +9,13 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use hashlink::LruCache;
 use tokio::runtime::Handle;
 
-use crate::api::{AssetClient, MAX_FILE_BYTES, SlackApi};
+use crate::api::{ApiError, AssetClient, MAX_FILE_BYTES, SlackApi};
 use crate::types::time::now_epoch_secs;
 
 /// Default prefix for Slack's primary file host; combined with [`is_private_slack_file_url`]
@@ -74,6 +75,15 @@ const MAX_CONCURRENT_DISK_WRITES: usize = 8;
 /// Disk-cache reads in flight at once. They take no download slot: an image already on disk
 /// never waits behind downloads stuck on a network that hangs instead of failing.
 const MAX_CONCURRENT_DISK_READS: usize = 16;
+/// How long permanent HTTP not-found/gone (`404`/`410`) asset failures are negative-cached in
+/// memory before retrying the origin (5 minutes).
+const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(300);
+/// Maximum number of URLs retained in the in-memory negative HTTP-status cache.
+const NEGATIVE_CACHE_MAX_ENTRIES: usize = 512;
+
+fn is_negative_cacheable_status(status: u16) -> bool {
+    matches!(status, 404 | 410)
+}
 
 /// Stable 128-bit FNV-1a hex filename for caching a public asset URL on disk without extra deps.
 fn cache_key(url: &str) -> String {
@@ -243,8 +253,87 @@ impl ByteLru {
     }
 }
 
+#[derive(Clone, Copy)]
+struct NegativeEntry {
+    status: u16,
+    recorded_at: Instant,
+    /// Monotonic insertion sequence used to break ties deterministically when entries share an
+    /// `Instant`.
+    seq: u64,
+}
+
+/// Bounded in-memory negative cache for permanent HTTP `404`/`410` asset failures. Prevents
+/// repeated scrolling over dead external icon/favicon URLs from hammering origins after an entry
+/// ages out of the front-end image cache.
+struct NegativeCache {
+    entries: HashMap<String, NegativeEntry>,
+    ttl: Duration,
+    max_entries: usize,
+    next_seq: u64,
+}
+
+impl NegativeCache {
+    fn new(ttl: Duration, max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            ttl,
+            max_entries,
+            next_seq: 0,
+        }
+    }
+
+    fn get(&mut self, url: &str, now: Instant) -> Option<u16> {
+        let entry = *self.entries.get(url)?;
+        if now.saturating_duration_since(entry.recorded_at) < self.ttl {
+            Some(entry.status)
+        } else {
+            self.entries.remove(url);
+            None
+        }
+    }
+
+    fn insert(&mut self, url: String, status: u16, now: Instant) {
+        if self.max_entries == 0 {
+            return;
+        }
+        self.entries.remove(&url);
+        if self.entries.len() >= self.max_entries {
+            let ttl = self.ttl;
+            self.entries
+                .retain(|_, entry| now.saturating_duration_since(entry.recorded_at) < ttl);
+        }
+        while self.entries.len() >= self.max_entries {
+            let oldest_key = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| (entry.recorded_at, entry.seq))
+                .map(|(k, _)| k.clone());
+            let Some(key) = oldest_key else {
+                break;
+            };
+            self.entries.remove(&key);
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.entries.insert(
+            url,
+            NegativeEntry {
+                status,
+                recorded_at: now,
+                seq,
+            },
+        );
+    }
+
+    fn remove(&mut self, url: &str) {
+        self.entries.remove(url);
+    }
+}
+
 type InFlightMap = HashMap<String, tokio::sync::broadcast::Sender<Result<Bytes, String>>>;
 type FetchFuture = std::pin::Pin<Box<dyn Future<Output = Result<Bytes, String>> + Send + 'static>>;
+#[cfg(test)]
+type NowFn = Arc<dyn Fn() -> Instant + Send + Sync>;
 
 /// Cheap to clone; hand one to whatever loads remote images.
 #[derive(Clone)]
@@ -255,6 +344,8 @@ pub struct Fetcher {
     files: Option<SlackApi>,
     /// Bounded LRU cache of fetched asset bytes shared across clones.
     cache: Arc<Mutex<ByteLru>>,
+    /// Bounded TTL negative cache for permanent HTTP `404`/`410` responses, shared across clones.
+    negative_cache: Arc<Mutex<NegativeCache>>,
     /// Coalesces concurrent misses for the same URL into a single in-flight fetch.
     in_flight: Arc<Mutex<InFlightMap>>,
     /// Persistent on-disk cache directory for public avatars and custom emoji.
@@ -267,6 +358,8 @@ pub struct Fetcher {
     write_slots: Arc<tokio::sync::Semaphore>,
     /// Permits for disk-cache reads in flight ([`MAX_CONCURRENT_DISK_READS`]).
     read_slots: Arc<tokio::sync::Semaphore>,
+    #[cfg(test)]
+    now: NowFn,
 }
 
 struct InFlightGuard {
@@ -302,12 +395,18 @@ impl Fetcher {
             assets: shared_asset_client(),
             files,
             cache: Arc::new(Mutex::new(ByteLru::new(MAX_CACHE_BYTES, MAX_CACHE_ENTRIES))),
+            negative_cache: Arc::new(Mutex::new(NegativeCache::new(
+                NEGATIVE_CACHE_TTL,
+                NEGATIVE_CACHE_MAX_ENTRIES,
+            ))),
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             disk_dir,
             private_prefix: Cow::Borrowed(SLACK_FILES),
             fetch_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_FETCHES)),
             write_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DISK_WRITES)),
             read_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DISK_READS)),
+            #[cfg(test)]
+            now: Arc::new(Instant::now),
         }
     }
 
@@ -323,13 +422,30 @@ impl Fetcher {
             assets: AssetClient::new(),
             files,
             cache: Arc::new(Mutex::new(ByteLru::new(MAX_CACHE_BYTES, MAX_CACHE_ENTRIES))),
+            negative_cache: Arc::new(Mutex::new(NegativeCache::new(
+                NEGATIVE_CACHE_TTL,
+                NEGATIVE_CACHE_MAX_ENTRIES,
+            ))),
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             disk_dir,
             private_prefix: private_prefix.into(),
             fetch_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_FETCHES)),
             write_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DISK_WRITES)),
             read_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DISK_READS)),
+            now: Arc::new(Instant::now),
         }
+    }
+
+    #[cfg(test)]
+    fn with_clock(mut self, now: impl Fn() -> Instant + Send + Sync + 'static) -> Self {
+        self.now = Arc::new(now);
+        self
+    }
+
+    #[cfg(test)]
+    fn with_negative_cache(mut self, ttl: Duration, max_entries: usize) -> Self {
+        self.negative_cache = Arc::new(Mutex::new(NegativeCache::new(ttl, max_entries)));
+        self
     }
 
     /// Directory holding the persistent disk cache for public avatars & custom emoji.
@@ -356,11 +472,16 @@ impl Fetcher {
         &self,
         url: String,
     ) -> impl Future<Output = Result<Bytes, String>> + Send + 'static + use<> {
-        {
+        let memory_hit = {
             let mut guard = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(hit) = guard.get(&url) {
-                return futures::future::Either::Left(async move { Ok(hit) });
-            }
+            guard.get(&url)
+        };
+        if let Some(hit) = memory_hit {
+            self.negative_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&url);
+            return futures::future::Either::Left(async move { Ok(hit) });
         }
         let mut follower_rx = None;
         let mut leader_tx = None;
@@ -389,6 +510,11 @@ impl Fetcher {
         let is_private_file = self.is_private_file_url(&url);
         let files = self.files.clone().filter(|_| is_private_file);
         let cache = Arc::clone(&self.cache);
+        let negative_cache = Arc::clone(&self.negative_cache);
+        #[cfg(test)]
+        let now = Arc::clone(&self.now);
+        #[cfg(not(test))]
+        let now = Instant::now;
         let guard = InFlightGuard {
             in_flight: Arc::clone(&self.in_flight),
             url: url.clone(),
@@ -425,8 +551,23 @@ impl Fetcher {
                                 .unwrap_or_else(PoisonError::into_inner)
                                 .insert(url.clone(), bytes.clone());
                         }
+                        negative_cache
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .remove(&url);
                         return Ok(bytes);
                     }
+                }
+                let cached_status = negative_cache
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(&url, now());
+                if let Some(status) = cached_status {
+                    return Err(ApiError::Status {
+                        status,
+                        body: String::new(),
+                    }
+                    .to_string());
                 }
                 let _slot = fetch_slots
                     .acquire_owned()
@@ -435,25 +576,41 @@ impl Fetcher {
                 // Retry once on transient transport errors (e.g. stale pooled HTTP/2 sockets right
                 // after macOS sleep/wake or a brief network handoff); never retry 4xx/5xx status
                 // codes or URL/size errors.
-                let result = match files {
+                let fetch_result: crate::api::Result<Bytes> = match files {
                     Some(api) => match api.download_file(&url).await {
-                        Err(crate::api::ApiError::Http(_)) => {
-                            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        Err(ApiError::Http(_)) => {
+                            tokio::time::sleep(Duration::from_millis(250)).await;
                             api.download_file(&url).await
                         }
                         other => other,
-                    }
-                    .map_err(|e| e.to_string()),
+                    },
                     None => match assets.get(&url).await {
-                        Err(crate::api::ApiError::Http(_)) => {
-                            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        Err(ApiError::Http(_)) => {
+                            tokio::time::sleep(Duration::from_millis(250)).await;
                             assets.get(&url).await
                         }
                         other => other,
                     }
-                    .map(Bytes::from)
-                    .map_err(|e| e.to_string()),
+                    .map(Bytes::from),
                 };
+                match &fetch_result {
+                    Ok(_) => {
+                        negative_cache
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .remove(&url);
+                    }
+                    Err(ApiError::Status { status, .. })
+                        if is_negative_cacheable_status(*status) =>
+                    {
+                        negative_cache
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .insert(url.clone(), *status, now());
+                    }
+                    Err(_) => {}
+                }
+                let result = fetch_result.map_err(|e| e.to_string());
                 if let Ok(ref bytes) = result
                     && bytes.len() <= MAX_SINGLE_ENTRY_BYTES
                     && (is_private_file || looks_like_image(bytes))
@@ -1090,5 +1247,394 @@ mod tests {
                 "expected non-private URL: {public_or_untrusted}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn negative_cache_caches_404_and_410_without_repeat_http_requests() {
+        let dir = unique_temp_dir("neg-404-410");
+        let srv = spawn_test_server(|path, _| match path {
+            "/missing.png" => (404, "text/plain", b"not found".to_vec()),
+            "/gone.png" => (410, "text/plain", b"gone".to_vec()),
+            _ => (200, "image/png", png("ok")),
+        });
+        let fetcher =
+            Fetcher::new_for_test(Handle::current(), None, Some(dir.clone()), SLACK_FILES);
+
+        let url_404 = format!("{}/missing.png", srv.base_url);
+        let expected_404 = ApiError::Status {
+            status: 404,
+            body: String::new(),
+        }
+        .to_string();
+        assert_eq!(
+            fetcher
+                .get(url_404.clone())
+                .await
+                .expect_err("404 must error"),
+            expected_404
+        );
+        assert_eq!(srv.hits.load(Ordering::SeqCst), 1);
+
+        // Second request hits the negative cache without hitting the origin.
+        assert_eq!(
+            fetcher
+                .get(url_404.clone())
+                .await
+                .expect_err("cached 404 must error"),
+            expected_404
+        );
+        assert_eq!(srv.hits.load(Ordering::SeqCst), 1);
+
+        let url_410 = format!("{}/gone.png", srv.base_url);
+        let expected_410 = ApiError::Status {
+            status: 410,
+            body: String::new(),
+        }
+        .to_string();
+        assert_eq!(
+            fetcher
+                .get(url_410.clone())
+                .await
+                .expect_err("410 must error"),
+            expected_410
+        );
+        assert_eq!(srv.hits.load(Ordering::SeqCst), 2);
+
+        // Cloned Fetcher shares the same negative cache.
+        assert_eq!(
+            fetcher
+                .clone()
+                .get(url_410.clone())
+                .await
+                .expect_err("cached 410 must error"),
+            expected_410
+        );
+        assert_eq!(srv.hits.load(Ordering::SeqCst), 2);
+
+        // A positive disk-cache hit still wins and removes the stale negative-cache entry.
+        write_disk_cache(&dir, &url_404, &png("from-disk"));
+        assert_eq!(
+            fetcher
+                .get(url_404.clone())
+                .await
+                .expect("disk hit must succeed"),
+            png("from-disk")
+        );
+        assert_eq!(srv.hits.load(Ordering::SeqCst), 2);
+        assert!(
+            !fetcher
+                .negative_cache
+                .lock()
+                .expect("negative_cache lock")
+                .entries
+                .contains_key(&url_404),
+            "positive hit must clear negative cache entry"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn transient_and_auth_errors_are_not_negative_cached() {
+        let dir = unique_temp_dir("neg-transient");
+        let fail_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let fail_srv = Arc::clone(&fail_flag);
+        let srv = spawn_test_server(move |path, _| {
+            let status: u16 = path
+                .strip_prefix("/status/")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(500);
+            if fail_srv.load(Ordering::SeqCst) {
+                (status, "text/plain", b"temporary error".to_vec())
+            } else {
+                (200, "image/png", png(&format!("recovered-{status}")))
+            }
+        });
+        let fetcher =
+            Fetcher::new_for_test(Handle::current(), None, Some(dir.clone()), SLACK_FILES);
+
+        let statuses = [500u16, 502, 429, 403, 401, 408];
+        for status in statuses {
+            let url = format!("{}/status/{status}", srv.base_url);
+            let err = fetcher
+                .get(url)
+                .await
+                .expect_err("non-2xx status must error");
+            assert!(
+                err.contains(&status.to_string()),
+                "expected status {status} in error: {err}"
+            );
+        }
+        assert_eq!(srv.hits.load(Ordering::SeqCst), statuses.len());
+        assert!(
+            fetcher
+                .negative_cache
+                .lock()
+                .expect("negative_cache lock")
+                .entries
+                .is_empty(),
+            "transient and auth statuses must never enter negative cache"
+        );
+
+        // Once the origin recovers, retries hit the server and succeed.
+        fail_flag.store(false, Ordering::SeqCst);
+        for status in statuses {
+            let url = format!("{}/status/{status}", srv.base_url);
+            let body = fetcher
+                .get(url)
+                .await
+                .expect("retry after recovery must succeed");
+            assert_eq!(body, png(&format!("recovered-{status}")));
+        }
+        assert_eq!(srv.hits.load(Ordering::SeqCst), statuses.len() * 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn transport_errors_are_not_negative_cached() {
+        let dir = unique_temp_dir("neg-transport");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let fail_transport = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hits = Arc::new(AtomicUsize::new(0));
+
+        let fail_bg = Arc::clone(&fail_transport);
+        let stop_bg = Arc::clone(&stop);
+        let hits_bg = Arc::clone(&hits);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                if stop_bg.load(Ordering::Relaxed) {
+                    break;
+                }
+                let fail_req = Arc::clone(&fail_bg);
+                let hits_req = Arc::clone(&hits_bg);
+                std::thread::spawn(move || {
+                    let mut stream = stream;
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    loop {
+                        match stream.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                buf.extend_from_slice(&chunk[..n]);
+                                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if buf.is_empty() {
+                        return;
+                    }
+                    hits_req.fetch_add(1, Ordering::SeqCst);
+                    if fail_req.load(Ordering::SeqCst) {
+                        // Drop socket without writing a response to force a transport error.
+                        return;
+                    }
+                    let body = png("after-transport-err");
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(&body);
+                    let _ = stream.flush();
+                });
+            }
+        });
+
+        let fetcher =
+            Fetcher::new_for_test(Handle::current(), None, Some(dir.clone()), SLACK_FILES);
+        let url = format!("http://{addr}/flaky.png");
+        assert!(
+            fetcher.get(url.clone()).await.is_err(),
+            "dropped connection must fail"
+        );
+        let hits_after_err = hits.load(Ordering::SeqCst);
+        assert!(
+            hits_after_err >= 1,
+            "failed request must have reached the test listener"
+        );
+        assert!(
+            fetcher
+                .negative_cache
+                .lock()
+                .expect("negative_cache lock")
+                .entries
+                .is_empty(),
+            "transport errors must not be negative-cached"
+        );
+
+        fail_transport.store(false, Ordering::SeqCst);
+        let recovered = fetcher
+            .get(url)
+            .await
+            .expect("retry after transport recovery must succeed");
+        assert_eq!(recovered, png("after-transport-err"));
+        assert!(hits.load(Ordering::SeqCst) > hits_after_err);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn negative_cache_expires_after_ttl_and_refetches() {
+        let dir = unique_temp_dir("neg-ttl");
+        let missing = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let missing_srv = Arc::clone(&missing);
+        let srv = spawn_test_server(move |_, _| {
+            if missing_srv.load(Ordering::SeqCst) {
+                (404, "text/plain", b"not found".to_vec())
+            } else {
+                (200, "image/png", png("restored"))
+            }
+        });
+
+        let base = Instant::now();
+        let elapsed_secs = Arc::new(AtomicU64::new(0));
+        let clock_secs = Arc::clone(&elapsed_secs);
+        let fetcher =
+            Fetcher::new_for_test(Handle::current(), None, Some(dir.clone()), SLACK_FILES)
+                .with_clock(move || base + Duration::from_secs(clock_secs.load(Ordering::SeqCst)));
+
+        let url = format!("{}/favicon.png", srv.base_url);
+        assert!(fetcher.get(url.clone()).await.is_err());
+        assert_eq!(srv.hits.load(Ordering::SeqCst), 1);
+
+        // Just before TTL expires, still served from negative cache.
+        elapsed_secs.store(NEGATIVE_CACHE_TTL.as_secs() - 1, Ordering::SeqCst);
+        assert!(fetcher.get(url.clone()).await.is_err());
+        assert_eq!(srv.hits.load(Ordering::SeqCst), 1);
+
+        // At exact TTL boundary, entry expires and re-fetches from origin.
+        elapsed_secs.store(NEGATIVE_CACHE_TTL.as_secs(), Ordering::SeqCst);
+        assert!(fetcher.get(url.clone()).await.is_err());
+        assert_eq!(srv.hits.load(Ordering::SeqCst), 2);
+
+        // Re-fetched 404 is cached again for another full TTL window.
+        elapsed_secs.store(NEGATIVE_CACHE_TTL.as_secs() * 2 - 1, Ordering::SeqCst);
+        assert!(fetcher.get(url.clone()).await.is_err());
+        assert_eq!(srv.hits.load(Ordering::SeqCst), 2);
+
+        // Once expired again and origin recovers, fetch succeeds and clears negative cache.
+        missing.store(false, Ordering::SeqCst);
+        elapsed_secs.store(NEGATIVE_CACHE_TTL.as_secs() * 2, Ordering::SeqCst);
+        let body = fetcher
+            .get(url.clone())
+            .await
+            .expect("refetch after TTL expiry should succeed");
+        assert_eq!(body, png("restored"));
+        assert_eq!(srv.hits.load(Ordering::SeqCst), 3);
+        assert!(
+            fetcher
+                .negative_cache
+                .lock()
+                .expect("negative_cache lock")
+                .entries
+                .is_empty(),
+            "successful refetch must remove negative cache entry"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn negative_cache_respects_max_entries_and_evicts_expired_before_oldest() {
+        let t0 = Instant::now();
+        let mut cache = NegativeCache::new(NEGATIVE_CACHE_TTL, NEGATIVE_CACHE_MAX_ENTRIES);
+        for i in 0..NEGATIVE_CACHE_MAX_ENTRIES {
+            cache.insert(
+                format!("https://example.com/{i}.png"),
+                404,
+                t0 + Duration::from_millis(i as u64),
+            );
+        }
+        assert_eq!(cache.entries.len(), NEGATIVE_CACHE_MAX_ENTRIES);
+
+        // Inserting past capacity evicts the oldest entry (url 0) and keeps the cap intact.
+        let t_overflow = t0 + Duration::from_millis(NEGATIVE_CACHE_MAX_ENTRIES as u64);
+        cache.insert(
+            "https://example.com/overflow.png".to_owned(),
+            410,
+            t_overflow,
+        );
+        assert_eq!(cache.entries.len(), NEGATIVE_CACHE_MAX_ENTRIES);
+        assert_eq!(cache.get("https://example.com/0.png", t_overflow), None);
+        assert_eq!(
+            cache.get("https://example.com/1.png", t_overflow),
+            Some(404)
+        );
+        assert_eq!(
+            cache.get("https://example.com/overflow.png", t_overflow),
+            Some(410)
+        );
+
+        // Deterministic tie-breaking when entries share the exact same timestamp.
+        let mut tied = NegativeCache::new(NEGATIVE_CACHE_TTL, 3);
+        tied.insert("a".to_owned(), 404, t0);
+        tied.insert("b".to_owned(), 404, t0);
+        tied.insert("c".to_owned(), 404, t0);
+        tied.insert("d".to_owned(), 410, t0);
+        assert_eq!(tied.entries.len(), 3);
+        assert_eq!(tied.get("a", t0), None);
+        assert_eq!(tied.get("b", t0), Some(404));
+        assert_eq!(tied.get("c", t0), Some(404));
+        assert_eq!(tied.get("d", t0), Some(410));
+
+        // Expired entries are evicted first before any live entry is dropped.
+        let mut expiring = NegativeCache::new(Duration::from_secs(60), 2);
+        expiring.insert("expired".to_owned(), 404, t0);
+        expiring.insert("live".to_owned(), 404, t0 + Duration::from_secs(30));
+        let t_later = t0 + Duration::from_secs(65);
+        expiring.insert("fresh".to_owned(), 410, t_later);
+        assert_eq!(expiring.entries.len(), 2);
+        assert_eq!(expiring.get("expired", t_later), None);
+        assert_eq!(expiring.get("live", t_later), Some(404));
+        assert_eq!(expiring.get("fresh", t_later), Some(410));
+
+        // Overwriting an existing key at full capacity refreshes it without evicting neighbors.
+        let mut refresh = NegativeCache::new(Duration::from_secs(60), 2);
+        refresh.insert("a".to_owned(), 404, t0);
+        refresh.insert("b".to_owned(), 404, t0 + Duration::from_secs(10));
+        refresh.insert("a".to_owned(), 410, t0 + Duration::from_secs(20));
+        assert_eq!(refresh.entries.len(), 2);
+        assert_eq!(refresh.get("a", t0 + Duration::from_secs(20)), Some(410));
+        assert_eq!(refresh.get("b", t0 + Duration::from_secs(20)), Some(404));
+        // Now "b" is older than refreshed "a", so inserting "c" evicts "b".
+        refresh.insert("c".to_owned(), 404, t0 + Duration::from_secs(25));
+        assert_eq!(refresh.get("b", t0 + Duration::from_secs(25)), None);
+        assert_eq!(refresh.get("a", t0 + Duration::from_secs(25)), Some(410));
+        assert_eq!(refresh.get("c", t0 + Duration::from_secs(25)), Some(404));
+    }
+
+    #[tokio::test]
+    async fn fetcher_negative_cache_evicts_oldest_entry_when_full() {
+        let dir = unique_temp_dir("neg-cap");
+        let srv = spawn_test_server(|_, _| (404, "text/plain", b"not found".to_vec()));
+        let fetcher =
+            Fetcher::new_for_test(Handle::current(), None, Some(dir.clone()), SLACK_FILES)
+                .with_negative_cache(NEGATIVE_CACHE_TTL, 2);
+
+        let url_a = format!("{}/a.png", srv.base_url);
+        let url_b = format!("{}/b.png", srv.base_url);
+        let url_c = format!("{}/c.png", srv.base_url);
+
+        assert!(fetcher.get(url_a.clone()).await.is_err());
+        assert!(fetcher.get(url_b.clone()).await.is_err());
+        assert!(fetcher.get(url_c.clone()).await.is_err());
+        assert_eq!(srv.hits.load(Ordering::SeqCst), 3);
+
+        // `b` and `c` remain negative-cached; `a` was evicted so fetching it hits the server again.
+        assert!(fetcher.get(url_b).await.is_err());
+        assert!(fetcher.get(url_c).await.is_err());
+        assert_eq!(srv.hits.load(Ordering::SeqCst), 3);
+
+        assert!(fetcher.get(url_a).await.is_err());
+        assert_eq!(srv.hits.load(Ordering::SeqCst), 4);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

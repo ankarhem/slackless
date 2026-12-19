@@ -1093,6 +1093,27 @@ fn parse_table_block(raw: &Json) -> ParsedTable {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TABLE_PARSE_MISSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_table_parse_misses_for_test() {
+    TABLE_PARSE_MISSES.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn table_parse_misses_for_test() -> usize {
+    TABLE_PARSE_MISSES.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) use blocks::{
+    clear_virtual_table_height_cache, reset_virtual_table_telemetry,
+    virtual_table_telemetry_snapshot,
+};
+
 /// Parse an entire Block Kit `table` block once and reuse the parsed `Rc<ParsedTable>` across
 /// frames, verified against the stored `Json` on hit so hash collisions never return the wrong
 /// table.
@@ -1101,6 +1122,8 @@ pub(crate) fn parse_cached_table_block(raw: &Json) -> Rc<ParsedTable> {
         cache
             .borrow_mut()
             .get_or_insert_with(raw, TABLE_BLOCK_CACHE_CAP, |raw| {
+                #[cfg(test)]
+                TABLE_PARSE_MISSES.with(|c| c.set(c.get() + 1));
                 Rc::new(parse_table_block(raw))
             })
     })
@@ -1996,58 +2019,59 @@ mod suggestion_race_tests {
 }
 
 #[cfg(test)]
+pub(crate) fn build_devin_table_json(row_count: usize) -> Json {
+    let mut rows = Vec::with_capacity(row_count);
+    rows.push(serde_json::json!([
+        { "type": "raw_text", "text": "Service" },
+        { "type": "raw_text", "text": "Status" },
+        { "type": "raw_text", "text": "Endpoint" },
+        { "type": "raw_text", "text": "Notes" }
+    ]));
+    for r in 1..row_count {
+        rows.push(serde_json::json!([
+            {
+                "type": "rich_text",
+                "elements": [{
+                    "type": "rich_text_section",
+                    "elements": [{ "type": "text", "text": format!("Service alpha row {r}") }]
+                }]
+            },
+            { "type": "raw_text", "text": "Healthy" },
+            {
+                "type": "rich_text",
+                "elements": [{
+                    "type": "rich_text_section",
+                    "elements": [{
+                        "type": "link",
+                        "url": format!("https://example.com/row/{r}"),
+                        "text": format!("Open row {r} details")
+                    }]
+                }]
+            },
+            {
+                "type": "rich_text",
+                "elements": [{
+                    "type": "rich_text_section",
+                    "elements": [{ "type": "text", "text": format!("Latency {r}ms steady") }]
+                }]
+            }
+        ]));
+    }
+    serde_json::json!({
+        "type": "table",
+        "column_settings": [
+            { "align": "left" },
+            { "align": "center" },
+            { "align": "left" },
+            { "align": "right" }
+        ],
+        "rows": rows
+    })
+}
+
+#[cfg(test)]
 mod virtual_table_tests {
     use super::*;
-
-    fn build_devin_table_json(row_count: usize) -> Json {
-        let mut rows = Vec::with_capacity(row_count);
-        rows.push(serde_json::json!([
-            { "type": "raw_text", "text": "Service" },
-            { "type": "raw_text", "text": "Status" },
-            { "type": "raw_text", "text": "Endpoint" },
-            { "type": "raw_text", "text": "Notes" }
-        ]));
-        for r in 1..row_count {
-            rows.push(serde_json::json!([
-                {
-                    "type": "rich_text",
-                    "elements": [{
-                        "type": "rich_text_section",
-                        "elements": [{ "type": "text", "text": format!("Service alpha row {r}") }]
-                    }]
-                },
-                { "type": "raw_text", "text": "Healthy" },
-                {
-                    "type": "rich_text",
-                    "elements": [{
-                        "type": "rich_text_section",
-                        "elements": [{
-                            "type": "link",
-                            "url": format!("https://example.com/row/{r}"),
-                            "text": format!("Open row {r} details")
-                        }]
-                    }]
-                },
-                {
-                    "type": "rich_text",
-                    "elements": [{
-                        "type": "rich_text_section",
-                        "elements": [{ "type": "text", "text": format!("Latency {r}ms steady") }]
-                    }]
-                }
-            ]));
-        }
-        serde_json::json!({
-            "type": "table",
-            "column_settings": [
-                { "align": "left" },
-                { "align": "center" },
-                { "align": "left" },
-                { "align": "right" }
-            ],
-            "rows": rows
-        })
-    }
 
     #[gpui::test]
     fn virtual_table_virtualizes_rows_scrolls_clicks_links_and_participates_in_selection(

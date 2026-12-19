@@ -7,6 +7,7 @@
 //! `ChannelBrowserEvent::Open(ChannelId)` (a row was clicked).
 
 use std::collections::HashSet;
+use std::ops::Range;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
@@ -16,13 +17,27 @@ use gpui_kit::component::{ActiveTheme as _, Sizable as _, Size, WindowExt as _, 
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     AnyElement, AppContext as _, Context, Entity, EventEmitter, Focusable as _,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, ScrollStrategy,
+    SharedString, Styled as _, Subscription, UniformListScrollHandle, Window, div, px,
+    uniform_list,
 };
 use slackless_core::types::{ChannelId, Conversation, TeamId};
 
 use crate::directory_rows::{ChannelRowSpec, filter_channels, render_channel_row};
 use crate::fixtures::Fixtures;
+
+/// Uniform height of one channel row in the virtualized browser list.
+const ROW_HEIGHT: f32 = 60.;
+/// Maximum viewport height of the channel list before scrolling.
+const MAX_LIST_HEIGHT: f32 = 420.;
+
+/// Filtered channels cached for `(query, fixtures)` so keyboard navigation and scroll ticks
+/// do O(1) slice lookups instead of re-filtering the workspace channel directory.
+struct BrowserMemo {
+    query: String,
+    fixtures: Arc<Fixtures>,
+    channels: Vec<Conversation>,
+}
 
 pub enum ChannelBrowserEvent {
     Join(ChannelId),
@@ -35,10 +50,14 @@ pub struct ChannelBrowser {
     /// Channels joined from this browser during the session.
     joined: HashSet<ChannelId>,
     filter: Entity<InputState>,
-    /// Keyboard-highlighted row index in [`Self::visible`], clamped on render/navigation.
+    /// Keyboard-highlighted row index in [`Self::ensure_memo`], clamped on render/navigation.
     selected: usize,
-    /// Tracks `browse-list` so keyboard navigation scrolls the selected row into view.
-    scroll_handle: ScrollHandle,
+    /// Tracks virtualized `browse-list` so keyboard navigation scrolls the selected row into view.
+    scroll_handle: UniformListScrollHandle,
+    /// Memoized filtered channels invalidated when `fixtures` or the search query changes.
+    memo: Option<BrowserMemo>,
+    #[cfg(test)]
+    memo_rebuilds: usize,
     /// Set on workspace switch or row open so the next render clears any stale query.
     pending_clear: bool,
     /// Focus the search input on first render and after reopen.
@@ -63,7 +82,7 @@ impl ChannelBrowser {
                 |this: &mut ChannelBrowser, _, event: &InputEvent, _, cx| {
                     if let InputEvent::Change = event {
                         this.selected = 0;
-                        this.scroll_handle.scroll_to_item(0);
+                        this.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
                         cx.notify();
                     }
                 },
@@ -78,7 +97,10 @@ impl ChannelBrowser {
                 joined: HashSet::new(),
                 filter,
                 selected: 0,
-                scroll_handle: ScrollHandle::new(),
+                scroll_handle: UniformListScrollHandle::new(),
+                memo: None,
+                #[cfg(test)]
+                memo_rebuilds: 0,
                 pending_clear: false,
                 needs_focus: true,
                 _subscriptions: subscriptions,
@@ -97,11 +119,12 @@ impl ChannelBrowser {
             next_team != self.team_id || self.fixtures.sample != fixtures.sample;
         if !self.fixtures.shares_data(&fixtures) || workspace_changed {
             self.joined.clear();
+            self.memo = None;
         }
         if workspace_changed {
             self.team_id = next_team;
             self.selected = 0;
-            self.scroll_handle.scroll_to_item(0);
+            self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
             self.pending_clear = true;
             self.needs_focus = true;
         }
@@ -114,7 +137,7 @@ impl ChannelBrowser {
         self.pending_clear = false;
         self.needs_focus = true;
         self.selected = 0;
-        self.scroll_handle.scroll_to_item(0);
+        self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
         self.filter.update(cx, |state, cx| {
             state.set_value("", window, cx);
             state.focus_handle(cx).focus(window, cx);
@@ -126,7 +149,7 @@ impl ChannelBrowser {
     fn clear_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pending_clear = false;
         self.selected = 0;
-        self.scroll_handle.scroll_to_item(0);
+        self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
         self.filter.update(cx, |state, cx| {
             state.set_value("", window, cx);
             state.focus_handle(cx).focus(window, cx);
@@ -135,7 +158,7 @@ impl ChannelBrowser {
     }
 
     fn step(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let count = self.visible(cx).len();
+        let count = self.ensure_memo(cx).len();
         if count == 0 {
             self.selected = 0;
             return;
@@ -146,17 +169,21 @@ impl ChannelBrowser {
         } else {
             (cur + count - 1) % count
         };
-        self.scroll_handle.scroll_to_item(self.selected);
+        self.scroll_handle
+            .scroll_to_item(self.selected, ScrollStrategy::Nearest);
         cx.notify();
     }
 
     fn confirm_selected(&mut self, cx: &mut Context<Self>) {
-        let channels = self.visible(cx);
-        if channels.is_empty() {
-            return;
-        }
-        let idx = self.selected.min(channels.len() - 1);
-        let id = channels[idx].id.clone();
+        let selected = self.selected;
+        let id = {
+            let channels = self.ensure_memo(cx);
+            if channels.is_empty() {
+                return;
+            }
+            let idx = selected.min(channels.len() - 1);
+            channels[idx].id.clone()
+        };
         self.pending_clear = true;
         self.needs_focus = true;
         cx.emit(ChannelBrowserEvent::Open(id));
@@ -212,10 +239,46 @@ impl ChannelBrowser {
         conversation.is_member || self.joined.contains(&conversation.id)
     }
 
-    /// Every channel matching the filter (name or topic, case-insensitive), by name.
-    fn visible(&self, cx: &Context<Self>) -> Vec<Conversation> {
-        let needle = self.filter.read(cx).value();
-        filter_channels(&self.fixtures, &needle)
+    /// Every channel matching the filter (name or topic, case-insensitive), by name, memoized
+    /// across renders and keyboard steps until the query or underlying workspace snapshot changes.
+    fn ensure_memo(&mut self, cx: &Context<Self>) -> &[Conversation] {
+        let query = self.filter.read(cx).value().trim().to_lowercase();
+        let up_to_date = self
+            .memo
+            .as_ref()
+            .is_some_and(|memo| memo.query == query && memo.fixtures.shares_data(&self.fixtures));
+        if !up_to_date {
+            let channels = filter_channels(&self.fixtures, &query);
+            self.memo = Some(BrowserMemo {
+                query,
+                fixtures: self.fixtures.clone(),
+                channels,
+            });
+            #[cfg(test)]
+            {
+                self.memo_rebuilds += 1;
+            }
+        }
+        self.memo
+            .as_ref()
+            .map(|memo| memo.channels.as_slice())
+            .unwrap_or(&[])
+    }
+
+    fn render_rows(
+        &self,
+        range: Range<usize>,
+        selected: usize,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let Some(memo) = self.memo.as_ref() else {
+            return Vec::new();
+        };
+        let end = range.end.min(memo.channels.len());
+        let start = range.start.min(end);
+        (start..end)
+            .map(|ix| self.row(ix == selected, &memo.channels[ix], cx))
+            .collect()
     }
 
     fn row(
@@ -254,6 +317,7 @@ impl ChannelBrowser {
         );
         div()
             .w_full()
+            .h(px(ROW_HEIGHT))
             .when(is_selected, move |el| {
                 el.bg(accent)
                     .debug_selector(move || format!("browse-selected-{selected_id}"))
@@ -268,7 +332,7 @@ impl Render for ChannelBrowser {
         if self.pending_clear {
             self.pending_clear = false;
             self.selected = 0;
-            self.scroll_handle.scroll_to_item(0);
+            self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
             self.filter.update(cx, |s, cx| s.set_value("", window, cx));
         }
         if self.needs_focus {
@@ -280,8 +344,7 @@ impl Render for ChannelBrowser {
         let raw_query = self.filter.read(cx).value();
         let has_query = !raw_query.is_empty();
         let filtering = !raw_query.trim().is_empty();
-        let channels = self.visible(cx);
-        let count = channels.len();
+        let count = self.ensure_memo(cx).len();
         let total = self.fixtures.channels.len() + self.fixtures.directory.len();
         let selected = if count == 0 {
             0
@@ -291,14 +354,10 @@ impl Render for ChannelBrowser {
         if selected != self.selected {
             self.selected = selected;
             if count > 0 {
-                self.scroll_handle.scroll_to_item(selected);
+                self.scroll_handle
+                    .scroll_to_item(selected, ScrollStrategy::Nearest);
             }
         }
-        let rows: Vec<_> = channels
-            .iter()
-            .enumerate()
-            .map(|(ix, c)| self.row(ix == selected, c, cx))
-            .collect();
         let count_label = if filtering {
             let noun = if total == 1 { "channel" } else { "channels" };
             format!("{count} of {total} {noun}")
@@ -306,6 +365,49 @@ impl Render for ChannelBrowser {
             "1 channel".to_owned()
         } else {
             format!("{count} channels")
+        };
+
+        let list_body = if count == 0 {
+            if filtering {
+                v_flex()
+                    .debug_selector(|| "browse-empty-search".to_owned())
+                    .items_start()
+                    .gap_2()
+                    .p_6()
+                    .text_color(muted)
+                    .child("No matching channels.")
+                    .child(
+                        Button::new("browse-empty-clear")
+                            .debug_selector(|| "browse-empty-clear".to_owned())
+                            .outline()
+                            .with_size(Size::Small)
+                            .label("Clear search")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.clear_filter(window, cx);
+                            })),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .debug_selector(|| "browse-empty-workspace".to_owned())
+                    .p_6()
+                    .text_color(muted)
+                    .child("No channels in this workspace yet.")
+                    .into_any_element()
+            }
+        } else {
+            let list_height = ((count as f32) * ROW_HEIGHT).min(MAX_LIST_HEIGHT);
+            uniform_list(
+                "browse-list",
+                count,
+                cx.processor(move |this, range: Range<usize>, _, cx| {
+                    this.render_rows(range, selected, cx)
+                }),
+            )
+            .w_full()
+            .h(px(list_height))
+            .track_scroll(&self.scroll_handle)
+            .into_any_element()
         };
 
         v_flex()
@@ -343,43 +445,11 @@ impl Render for ChannelBrowser {
                     .child(count_label),
             )
             .child(
-                v_flex()
-                    .id("browse-list")
-                    .max_h(px(420.))
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll_handle)
+                div()
+                    .w_full()
                     .border_t_1()
                     .border_color(border)
-                    .children(rows)
-                    .when(count == 0, |list| {
-                        list.child(if filtering {
-                            v_flex()
-                                .debug_selector(|| "browse-empty-search".to_owned())
-                                .items_start()
-                                .gap_2()
-                                .p_6()
-                                .text_color(muted)
-                                .child("No matching channels.")
-                                .child(
-                                    Button::new("browse-empty-clear")
-                                        .debug_selector(|| "browse-empty-clear".to_owned())
-                                        .outline()
-                                        .with_size(Size::Small)
-                                        .label("Clear search")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.clear_filter(window, cx);
-                                        })),
-                                )
-                                .into_any_element()
-                        } else {
-                            div()
-                                .debug_selector(|| "browse-empty-workspace".to_owned())
-                                .p_6()
-                                .text_color(muted)
-                                .child("No channels in this workspace yet.")
-                                .into_any_element()
-                        })
-                    }),
+                    .child(list_body),
             )
             .child(
                 h_flex()
@@ -872,6 +942,128 @@ mod tests {
             assert!(
                 !window.has_active_dialog(cx),
                 "Escape on empty filter must close the ChannelBrowser dialog"
+            );
+        });
+    }
+
+    #[gpui_kit::gpui::test]
+    fn channel_browser_memoizes_filter_and_virtualizes_250_channels(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let mut fx = crate::fixtures::load();
+        fx.channels.clear();
+        fx.directory = (0..250)
+            .map(|i| Conversation {
+                id: ChannelId::from(format!("C_VIRT_{i:03}")),
+                name: Some(format!("ch-{i:03}")),
+                is_channel: true,
+                is_member: false,
+                is_archived: false,
+                ..Default::default()
+            })
+            .collect();
+        let fx_arc = Arc::new(fx);
+
+        let mounted: Rc<RefCell<Option<Entity<ChannelBrowser>>>> = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let fx_in = fx_arc.clone();
+        let win = cx.open_window(gpui::size(px(720.), px(640.)), move |window, cx| {
+            let browser = ChannelBrowser::new(fx_in, window, cx);
+            *slot.borrow_mut() = Some(browser.clone());
+            Root::new(browser, window, cx)
+        });
+        let browser = mounted.borrow_mut().take().expect("ChannelBrowser");
+        let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+        // Initial render populates the memo once and virtualizes off-screen rows.
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let b = browser.read(cx);
+            assert_eq!(b.memo_rebuilds, 1);
+            assert_eq!(b.memo.as_ref().map(|m| m.channels.len()), Some(250));
+        });
+        assert!(
+            vcx.debug_bounds("join-C_VIRT_000").is_some(),
+            "first visible row must render"
+        );
+        assert!(
+            vcx.debug_bounds("join-C_VIRT_240").is_none(),
+            "off-screen row 240 must be virtualized out of the initial render"
+        );
+
+        // Keyboard Up/Down navigation hits the memo cache (no rebuilds) and scrolls row into view.
+        for _ in 0..15 {
+            vcx.simulate_keystrokes("down");
+        }
+        vcx.simulate_keystrokes("up");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+            let b = browser.read(cx);
+            assert_eq!(b.selected, 14);
+            assert_eq!(
+                b.memo_rebuilds, 1,
+                "Up/Down navigation must reuse memoized channel list without re-filtering"
+            );
+        });
+        assert!(
+            vcx.debug_bounds("browse-selected-C_VIRT_014").is_some(),
+            "keyboard-selected row 14 must scroll into view"
+        );
+        assert!(
+            vcx.debug_bounds("join-C_VIRT_000").is_none(),
+            "scrolling down to row 14 must virtualize row 0 out of the viewport"
+        );
+
+        // Same-data refresh keeps memo intact; typing a query invalidates & rebuilds memo once.
+        vcx.update(|window, cx| {
+            let same = browser.read(cx).fixtures.clone();
+            browser.update(cx, |b, cx| b.set_fixtures(same, cx));
+            let _ = window.draw(cx);
+            assert_eq!(
+                browser.read(cx).memo_rebuilds,
+                1,
+                "same-data refresh must keep memoized channel list"
+            );
+        });
+
+        vcx.simulate_input("ch-19");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+            let b = browser.read(cx);
+            assert_eq!(b.selected, 0);
+            assert_eq!(b.memo.as_ref().map(|m| m.channels.len()), Some(10));
+            assert!(
+                b.memo_rebuilds >= 2,
+                "typing a query must invalidate and rebuild the memo"
+            );
+        });
+        assert!(
+            vcx.debug_bounds("browse-selected-C_VIRT_190").is_some(),
+            "query change must reset scroll to top and show first matching row"
+        );
+
+        // Fresh snapshot with distinct WorkspaceData Arc invalidates the memo.
+        let rebuilds_before_fresh = vcx.read(|cx| browser.read(cx).memo_rebuilds);
+        vcx.update(|window, cx| {
+            let mut fresh = crate::fixtures::load();
+            fresh.channels.clear();
+            fresh.directory = fx_arc.directory.clone();
+            browser.update(cx, |b, cx| b.set_fixtures(Arc::new(fresh), cx));
+            let _ = window.draw(cx);
+            assert_eq!(
+                browser.read(cx).memo_rebuilds,
+                rebuilds_before_fresh + 1,
+                "fresh fixtures snapshot must invalidate and rebuild the memo"
             );
         });
     }

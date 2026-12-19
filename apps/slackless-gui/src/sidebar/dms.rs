@@ -235,6 +235,9 @@ impl Sidebar {
             .when(selected, |row| row.bg(selected_bg))
             .when(!selected, |row| row.hover(|row| row.bg(hover)))
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                if *hovered && crate::perf::is_actively_scrolling() {
+                    return;
+                }
                 this.schedule_hover_prefetch(hover_id.clone(), *hovered, cx);
             }))
             .child(conversation_avatar(&self.fixtures, dm, 36., ring, cx))

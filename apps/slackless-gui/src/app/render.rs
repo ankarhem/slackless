@@ -50,6 +50,211 @@ pub(crate) fn media_pane<V: Render>(view: Entity<V>, cx: &gpui::App) -> AnyEleme
     }
 }
 
+/// Exact fixed heights of the three rows inside [`ChannelChromeView`], matching
+/// [`App::conversation_header`], [`App::conversation_tabs`], and [`bookmarks::bar`].
+const CHANNEL_HEADER_HEIGHT: Pixels = px(50.);
+const CHANNEL_TABS_HEIGHT: Pixels = px(40.);
+const CHANNEL_BOOKMARKS_HEIGHT: Pixels = px(32.);
+
+/// Cached wrapper around [`App::global_bar`]: replays across `MessageList` scroll ticks and
+/// invalidates only when `App`, the global `search` input, or `preferences` notify.
+pub(super) struct TopBarView {
+    app: gpui::WeakEntity<App>,
+    _observers: [Subscription; 3],
+    #[cfg(test)]
+    renders: Cell<usize>,
+}
+
+impl TopBarView {
+    pub(super) fn new(
+        app: &Entity<App>,
+        search: &Entity<InputState>,
+        preferences: &Entity<Preferences>,
+        cx: &mut gpui::App,
+    ) -> Entity<Self> {
+        let weak = app.downgrade();
+        cx.new(|cx| {
+            let _observers = [
+                cx.observe(app, |_, _, cx| cx.notify()),
+                cx.observe(search, |_, _, cx| cx.notify()),
+                cx.observe(preferences, |_, _, cx| cx.notify()),
+            ];
+            Self {
+                app: weak,
+                _observers,
+                #[cfg(test)]
+                renders: Cell::new(0),
+            }
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn renders(&self) -> usize {
+        self.renders.get()
+    }
+}
+
+impl Render for TopBarView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        self.renders.set(self.renders.get() + 1);
+        let Some(app) = self.app.upgrade() else {
+            return div().into_any_element();
+        };
+        app.update(cx, |app, cx| app.global_bar(cx).into_any_element())
+    }
+}
+
+/// Cached wrapper around [`Sidebar::workspace_switcher`]: replays across scroll ticks and
+/// invalidates only when the active workspace's [`Sidebar`] notifies or swaps.
+pub(super) struct WorkspaceSwitcherView {
+    sidebar: Entity<Sidebar>,
+    _observe: Subscription,
+    #[cfg(test)]
+    renders: Cell<usize>,
+}
+
+impl WorkspaceSwitcherView {
+    pub(super) fn new(sidebar: Entity<Sidebar>, cx: &mut gpui::App) -> Entity<Self> {
+        cx.new(|cx| {
+            let _observe = cx.observe(&sidebar, |_, _, cx| cx.notify());
+            Self {
+                sidebar,
+                _observe,
+                #[cfg(test)]
+                renders: Cell::new(0),
+            }
+        })
+    }
+
+    pub(super) fn set_sidebar(&mut self, sidebar: Entity<Sidebar>, cx: &mut Context<Self>) {
+        if self.sidebar == sidebar {
+            return;
+        }
+        self._observe = cx.observe(&sidebar, |_, _, cx| cx.notify());
+        self.sidebar = sidebar;
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(super) fn renders(&self) -> usize {
+        self.renders.get()
+    }
+}
+
+impl Render for WorkspaceSwitcherView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        self.renders.set(self.renders.get() + 1);
+        self.sidebar.update(cx, |s, cx| s.workspace_switcher(cx))
+    }
+}
+
+/// Cached wrapper around [`Sidebar::tab_rail`]: replays across scroll ticks and invalidates only
+/// when the active workspace's [`Sidebar`] notifies or swaps.
+pub(super) struct TabRailView {
+    sidebar: Entity<Sidebar>,
+    _observe: Subscription,
+    #[cfg(test)]
+    renders: Cell<usize>,
+}
+
+impl TabRailView {
+    pub(super) fn new(sidebar: Entity<Sidebar>, cx: &mut gpui::App) -> Entity<Self> {
+        cx.new(|cx| {
+            let _observe = cx.observe(&sidebar, |_, _, cx| cx.notify());
+            Self {
+                sidebar,
+                _observe,
+                #[cfg(test)]
+                renders: Cell::new(0),
+            }
+        })
+    }
+
+    pub(super) fn set_sidebar(&mut self, sidebar: Entity<Sidebar>, cx: &mut Context<Self>) {
+        if self.sidebar == sidebar {
+            return;
+        }
+        self._observe = cx.observe(&sidebar, |_, _, cx| cx.notify());
+        self.sidebar = sidebar;
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(super) fn renders(&self) -> usize {
+        self.renders.get()
+    }
+}
+
+impl Render for TabRailView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        self.renders.set(self.renders.get() + 1);
+        self.sidebar.update(cx, |s, cx| s.tab_rail(cx))
+    }
+}
+
+/// Cached wrapper around the active channel's header + tabs + optional bookmarks bar: replays
+/// across `MessageList` scroll ticks and invalidates only when `App` or active [`Sidebar`] notify.
+pub(super) struct ChannelChromeView {
+    app: gpui::WeakEntity<App>,
+    sidebar: Entity<Sidebar>,
+    _app_observe: Subscription,
+    _sidebar_observe: Subscription,
+    #[cfg(test)]
+    renders: Cell<usize>,
+}
+
+impl ChannelChromeView {
+    pub(super) fn new(
+        app: &Entity<App>,
+        sidebar: Entity<Sidebar>,
+        cx: &mut gpui::App,
+    ) -> Entity<Self> {
+        let weak = app.downgrade();
+        cx.new(|cx| {
+            let _app_observe = cx.observe(app, |_, _, cx| cx.notify());
+            let _sidebar_observe = cx.observe(&sidebar, |_, _, cx| cx.notify());
+            Self {
+                app: weak,
+                sidebar,
+                _app_observe,
+                _sidebar_observe,
+                #[cfg(test)]
+                renders: Cell::new(0),
+            }
+        })
+    }
+
+    pub(super) fn set_sidebar(&mut self, sidebar: Entity<Sidebar>, cx: &mut Context<Self>) {
+        if self.sidebar == sidebar {
+            return;
+        }
+        self._sidebar_observe = cx.observe(&sidebar, |_, _, cx| cx.notify());
+        self.sidebar = sidebar;
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(super) fn renders(&self) -> usize {
+        self.renders.get()
+    }
+}
+
+impl Render for ChannelChromeView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        self.renders.set(self.renders.get() + 1);
+        let Some(app) = self.app.upgrade() else {
+            return div().into_any_element();
+        };
+        app.update(cx, |app, cx| {
+            app.render_channel_chrome(cx).into_any_element()
+        })
+    }
+}
+
 impl App {
     /// Shared Canvas callbacks used by both live and sample canvases (profile/channel links,
     /// media links, print/PDF export, lookups, and pop-out).
@@ -746,15 +951,65 @@ impl App {
         )
     }
 
-    fn render_channel_column(
-        &self,
-        title: &str,
-        topic: &str,
-        conversation: Option<&Conversation>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let header = self.conversation_header(title, topic, conversation, cx);
+    /// Keep sidebar-backed cached chrome views observing the active workspace's [`Sidebar`]
+    /// after workspace switches.
+    pub(super) fn sync_chrome_sidebar(&self, cx: &mut Context<Self>) {
+        if self.workspace_switcher.read(cx).sidebar == self.sidebar {
+            return;
+        }
+        let sidebar = self.sidebar.clone();
+        self.workspace_switcher
+            .update(cx, |view, cx| view.set_sidebar(sidebar.clone(), cx));
+        self.tab_rail
+            .update(cx, |view, cx| view.set_sidebar(sidebar.clone(), cx));
+        self.channel_chrome
+            .update(cx, |view, cx| view.set_sidebar(sidebar, cx));
+    }
+
+    /// Allocation-free check matching [`Self::render_channel_chrome`] for whether the 32px
+    /// bookmarks bar is visible on the active conversation.
+    fn has_bookmarks_bar(&self) -> bool {
+        if self
+            .fixture_bookmarks
+            .get(&self.channel)
+            .is_some_and(|added| !added.is_empty())
+        {
+            return true;
+        }
+        if self.fixtures.sample {
+            return self.fixtures.conversation(&self.channel).is_some()
+                || !pins::pinned(&self.fixtures, &self.channel).is_empty();
+        }
+        if let Some(Ok(pinned)) = self.ws.pins.get(&self.channel)
+            && !pinned.is_empty()
+        {
+            return true;
+        }
+        let Some(Ok(list)) = self.ws.bookmarks.get(&self.channel) else {
+            return false;
+        };
+        list.iter().any(|bookmark| {
+            bookmark.parent_id.as_deref().unwrap_or_default().is_empty()
+                && (bookmark.kind.as_deref() == Some("folder")
+                    || bookmark
+                        .link
+                        .as_deref()
+                        .is_some_and(|link| !link.is_empty()))
+        })
+    }
+
+    /// Render the active channel's header + tabs + optional bookmarks bar inside
+    /// [`ChannelChromeView`].
+    pub(super) fn render_channel_chrome(&self, cx: &mut Context<Self>) -> Div {
+        let conversation = self.fixtures.conversation(&self.channel);
+        let title = conversation
+            .map(|c| self.fixtures.conversation_label(c))
+            .unwrap_or_else(|| self.channel.to_string());
+        let topic = conversation
+            .and_then(|c| c.topic.as_ref())
+            .map(|t| t.value.as_str())
+            .unwrap_or("");
+        let header = self.conversation_header(&title, topic, conversation, cx);
         let tabs = self.conversation_tabs(cx);
         let this = cx.weak_entity();
         // The bookmarks bar: the sample workspace's fixture set (plus links added in the
@@ -818,11 +1073,34 @@ impl App {
                     cx,
                 )
             });
-        let column = v_flex()
+        v_flex()
             .size_full()
             .child(header)
             .child(tabs)
-            .children(bookmark_bar);
+            .children(bookmark_bar)
+    }
+
+    fn render_channel_column(
+        &self,
+        conversation: Option<&Conversation>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let chrome_height = CHANNEL_HEADER_HEIGHT
+            + CHANNEL_TABS_HEIGHT
+            + if self.has_bookmarks_bar() {
+                CHANNEL_BOOKMARKS_HEIGHT
+            } else {
+                px(0.)
+            };
+        let column = v_flex().size_full().child(
+            self.channel_chrome.clone().cached(
+                gpui::StyleRefinement::default()
+                    .flex_none()
+                    .w_full()
+                    .h(chrome_height),
+            ),
+        );
         match &self.tab {
             ConversationTab::Home => {
                 let view = self.app_home_view(window, cx);
@@ -1225,8 +1503,6 @@ impl App {
 
     fn render_main_column(
         &self,
-        title: &str,
-        topic: &str,
         conversation: Option<&Conversation>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1262,13 +1538,7 @@ impl App {
                             .debug_selector(|| "activity-split-conversation".to_owned())
                             .border_l_1()
                             .border_color(divider)
-                            .child(self.render_channel_column(
-                                title,
-                                topic,
-                                conversation,
-                                window,
-                                cx,
-                            ))
+                            .child(self.render_channel_column(conversation, window, cx))
                             .into_any_element(),
                         ActivitySplit::Thread => crate::messages::with_selection_pane(
                             self.side_selection_pane,
@@ -1327,7 +1597,7 @@ impl App {
                 if self.sidebar.read(cx).active_nav() == NavItem::Files {
                     page(cached_pane(self.files_page.clone()))
                 } else {
-                    self.render_channel_column(title, topic, conversation, window, cx)
+                    self.render_channel_column(conversation, window, cx)
                 }
             }
         };
@@ -1341,7 +1611,6 @@ impl App {
 
     fn render_side_panel(
         &self,
-        title: &str,
         dark: bool,
         outline: Hsla,
         window: &mut Window,
@@ -1358,7 +1627,13 @@ impl App {
                     // Unrounded, borderless opaque fill so GPUI Metal submits the side panel
                     // to `draw_opaque_quads` for Early-Z culling even when the inner view
                     // carries a left border.
-                    .child(div().size_full().bg(background).child(pane)),
+                    .child(
+                        div()
+                            .debug_selector(|| "side-panel-opaque-bg".to_owned())
+                            .size_full()
+                            .bg(background)
+                            .child(pane),
+                    ),
             )
             .into_any_element()
         };
@@ -1370,6 +1645,11 @@ impl App {
             }
             RightPane::Thread => None,
             RightPane::Pins => {
+                let title = self
+                    .fixtures
+                    .conversation(&self.channel)
+                    .map(|c| self.fixtures.conversation_label(c))
+                    .unwrap_or_else(|| self.channel.to_string());
                 let this = cx.weak_entity();
                 let close = move |_: &mut Window, cx: &mut gpui::App| {
                     this.update(cx, |app, cx| {
@@ -1444,7 +1724,7 @@ impl App {
                     &self.fixtures,
                     &self.channel,
                     pinned,
-                    title,
+                    &title,
                     close,
                     Some(on_action),
                     Some(on_link),
@@ -2503,19 +2783,17 @@ impl Render for App {
         let chrome = cx.theme().title_bar;
         let (glow_side, glow) = crate::theme::chrome_glow(cx);
 
-        // Borrowed through a handle of its own, so `global_bar` may take `&mut self`.
-        let fixtures = Arc::clone(&self.fixtures);
-        let conversation = fixtures.conversation(&self.channel);
-        let title = conversation
-            .map(|c| fixtures.conversation_label(c))
-            .unwrap_or_else(|| self.channel.to_string());
-        let topic = conversation
-            .and_then(|c| c.topic.as_ref())
-            .map(|t| t.value.clone())
-            .unwrap_or_default();
-
-        let title_bar = self.global_bar(cx);
-        let main_column = self.render_main_column(&title, &topic, conversation, window, cx);
+        self.sync_chrome_sidebar(cx);
+        let title_bar = self.top_bar.clone().cached(
+            gpui::StyleRefinement::default()
+                .flex_none()
+                .w_full()
+                .h(px(40.)),
+        );
+        let main_column = {
+            let conversation = self.fixtures.conversation(&self.channel);
+            self.render_main_column(conversation, window, cx)
+        };
 
         // Slack's DM list is wider than its channel sidebar, and each keeps the width it is
         // dragged to: one resizable layout (and so one remembered width) per destination.
@@ -2528,7 +2806,7 @@ impl Render for App {
         };
         let dark = cx.theme().mode.is_dark();
         let outline = cx.theme().sidebar_border;
-        let side_panel_el = self.render_side_panel(&title, dark, outline, window, cx);
+        let side_panel_el = self.render_side_panel(dark, outline, window, cx);
         let side_panel = side_panel_el.is_some();
         // Like Slack, opening the thread / profile / pins panel narrows the conversation,
         // never the sidebar, and resizing the window only resizes the conversation: the
@@ -2553,6 +2831,7 @@ impl Render for App {
         // `draw_opaque_quads` and Early-Z culls `chrome_glow` behind the entire main column;
         // the outer workspace panel's `corner_cap`s round the right corners cleanly.
         let main_column_body = div()
+            .debug_selector(|| "main-column-opaque-bg".to_owned())
             .relative()
             .size_full()
             .bg(background)
@@ -2600,9 +2879,18 @@ impl Render for App {
             );
         }
 
-        let (switcher, rail) = self.sidebar.update(cx, |sidebar, cx| {
-            (sidebar.workspace_switcher(cx), sidebar.tab_rail(cx))
-        });
+        let switcher = self.workspace_switcher.clone().cached(
+            gpui::StyleRefinement::default()
+                .flex_none()
+                .w(px(crate::sidebar::SWITCHER_WIDTH))
+                .h_full(),
+        );
+        let rail = self.tab_rail.clone().cached(
+            gpui::StyleRefinement::default()
+                .flex_none()
+                .w(px(crate::sidebar::TAB_RAIL_WIDTH))
+                .h_full(),
+        );
 
         let root = v_flex()
             .id("root")
@@ -2711,10 +2999,12 @@ impl Render for App {
             .when_some(self.huddle_dock.clone(), |root, dock| {
                 root.child(div().flex_none().w_full().px_1().pb_1().child(dock))
             });
-        div()
-            .image_cache(media_image_cache)
-            .size_full()
-            .child(self.render_overlays(root, window, cx))
+        crate::perf::capture_scroll_activity(
+            div()
+                .image_cache(media_image_cache)
+                .size_full()
+                .child(self.render_overlays(root, window, cx)),
+        )
     }
 }
 
@@ -2923,6 +3213,288 @@ mod tests {
         let settled = counts(cx);
         draw(cx);
         assert_eq!(counts(cx), settled);
+    }
+
+    #[gpui::test]
+    fn cached_chrome_views_skip_rerender_on_message_list_scroll_and_invalidate_on_own_changes(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new(
+                Arc::new(crate::fixtures::load()),
+                CoreBridge::offline(),
+                window,
+                cx,
+            );
+            *slot.borrow_mut() = Some(app.clone());
+            gpui_kit::base::Root::new(app, window, cx)
+        });
+        let app = mounted
+            .borrow_mut()
+            .take()
+            .expect("the root view mounted App");
+        vcx.run_until_parked();
+
+        let draw = |vcx: &mut VisualTestContext| {
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        let counts = |vcx: &mut VisualTestContext| {
+            vcx.read(|cx| {
+                let a = app.read(cx);
+                (
+                    a.top_bar.read(cx).renders(),
+                    a.tab_rail.read(cx).renders(),
+                    a.workspace_switcher.read(cx).renders(),
+                    a.channel_chrome.read(cx).renders(),
+                )
+            })
+        };
+
+        // Settle initial two-pass scroll-handle measurement so every view starts clean.
+        draw(vcx);
+        draw(vcx);
+        vcx.run_until_parked();
+        draw(vcx);
+        let base = counts(vcx);
+        assert!(
+            base.0 > 0 && base.1 > 0 && base.2 > 0 && base.3 > 0,
+            "all four chrome views must render initially: {base:?}"
+        );
+
+        // 1. Notifying MessageList (simulating scroll ticks) causes 0 re-renders of all 4
+        //    cached chrome views.
+        for _ in 0..3 {
+            vcx.update(|window, cx| {
+                let messages = app.read(cx).messages.clone();
+                messages.update(cx, |_, cx| cx.notify());
+                let _ = window.draw(cx);
+            });
+        }
+        assert_eq!(
+            counts(vcx),
+            base,
+            "MessageList scroll ticks must cause 0 re-renders of TopBarView, TabRailView, WorkspaceSwitcherView, and ChannelChromeView"
+        );
+
+        // 2. Updating the search input invalidates TopBarView only.
+        let before = counts(vcx);
+        vcx.update(|window, cx| {
+            let search = app.read(cx).search.clone();
+            search.update(cx, |input, cx| input.set_value("deploy", window, cx));
+            let _ = window.draw(cx);
+        });
+        let after = counts(vcx);
+        assert!(
+            after.0 > before.0,
+            "search input update must re-render TopBarView: before={before:?} after={after:?}"
+        );
+        assert_eq!(
+            (after.1, after.2, after.3),
+            (before.1, before.2, before.3),
+            "search input update must not re-render rail or channel chrome: before={before:?} after={after:?}"
+        );
+
+        // 3. Notifying preferences directly invalidates TopBarView only; enabling
+        //    `stealth_mode` re-renders TopBarView and paints the stealth pill.
+        let before = counts(vcx);
+        vcx.update(|window, cx| {
+            let prefs = app.read(cx).preferences.clone();
+            prefs.update(cx, |_, cx| cx.notify());
+            let _ = window.draw(cx);
+        });
+        let after = counts(vcx);
+        assert!(
+            after.0 > before.0,
+            "preferences notify must re-render TopBarView: before={before:?} after={after:?}"
+        );
+        assert_eq!(
+            (after.1, after.2, after.3),
+            (before.1, before.2, before.3),
+            "preferences notify must not re-render rail or channel chrome: before={before:?} after={after:?}"
+        );
+
+        let before = counts(vcx);
+        vcx.update(|window, cx| {
+            let prefs = app.read(cx).preferences.clone();
+            prefs.update(cx, |p, cx| p.set_stealth_mode(true, cx));
+            let _ = window.draw(cx);
+        });
+        let after = counts(vcx);
+        assert!(
+            after.0 > before.0,
+            "stealth_mode toggle must re-render TopBarView: before={before:?} after={after:?}"
+        );
+        assert!(
+            vcx.debug_bounds("stealth-mode-pill").is_some(),
+            "TopBarView must render stealth-mode-pill once stealth_mode is enabled"
+        );
+
+        // 4. Updating Sidebar (star toggle) invalidates TabRailView, WorkspaceSwitcherView,
+        //    and ChannelChromeView without re-rendering TopBarView.
+        let before = counts(vcx);
+        vcx.update(|window, cx| {
+            let (sidebar, ch) = {
+                let a = app.read(cx);
+                (a.sidebar.clone(), a.channel.clone())
+            };
+            sidebar.update(cx, |s, cx| s.toggle_star(ch, cx));
+            let _ = window.draw(cx);
+        });
+        let after = counts(vcx);
+        assert_eq!(
+            after.0, before.0,
+            "sidebar star toggle must not re-render TopBarView: before={before:?} after={after:?}"
+        );
+        assert!(
+            after.1 > before.1 && after.2 > before.2 && after.3 > before.3,
+            "sidebar star toggle must re-render TabRailView, WorkspaceSwitcherView, and ChannelChromeView: before={before:?} after={after:?}"
+        );
+
+        // 5. Updating App directly invalidates TopBarView and ChannelChromeView without
+        //    re-rendering TabRailView or WorkspaceSwitcherView.
+        let before = counts(vcx);
+        vcx.update(|window, cx| {
+            app.update(cx, |_, cx| cx.notify());
+            let _ = window.draw(cx);
+        });
+        let after = counts(vcx);
+        assert!(
+            after.0 > before.0 && after.3 > before.3,
+            "App notify must re-render TopBarView and ChannelChromeView: before={before:?} after={after:?}"
+        );
+        assert_eq!(
+            (after.1, after.2),
+            (before.1, before.2),
+            "App notify must not re-render TabRailView or WorkspaceSwitcherView: before={before:?} after={after:?}"
+        );
+
+        // 6. Switching workspaces re-binds sidebar observers to the incoming workspace's Sidebar.
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| a.switch_workspace(1, window, cx));
+            let _ = window.draw(cx);
+        });
+        draw(vcx);
+        let before = counts(vcx);
+        vcx.update(|window, cx| {
+            let (sidebar, ch) = {
+                let a = app.read(cx);
+                (a.sidebar.clone(), a.channel.clone())
+            };
+            sidebar.update(cx, |s, cx| s.toggle_star(ch, cx));
+            let _ = window.draw(cx);
+        });
+        let after = counts(vcx);
+        assert!(
+            after.1 > before.1 && after.2 > before.2 && after.3 > before.3,
+            "after workspace switch, new Sidebar updates must invalidate rail and channel chrome: before={before:?} after={after:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn early_z_opaque_quads_cover_main_column_side_panel_and_sidebar(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+        let fx = crate::fixtures::load();
+        let (thread_ch, thread_root) = fx
+            .threads
+            .keys()
+            .next()
+            .cloned()
+            .expect("fixture workspace must contain a thread");
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new(Arc::new(fx), CoreBridge::offline(), window, cx);
+            *slot.borrow_mut() = Some(app.clone());
+            gpui_kit::base::Root::new(app, window, cx)
+        });
+        let app = mounted
+            .borrow_mut()
+            .take()
+            .expect("the root view mounted App");
+        vcx.run_until_parked();
+        vcx.simulate_resize(gpui::size(px(1440.), px(900.)));
+
+        let modes = [
+            ("Light + None", SlackTheme::Light, RightPane::None),
+            ("Light + Thread", SlackTheme::Light, RightPane::Thread),
+            ("Dark + None", SlackTheme::Dark, RightPane::None),
+            ("Dark + Thread", SlackTheme::Dark, RightPane::Thread),
+        ];
+
+        for (label, theme_mode, pane) in modes {
+            vcx.update(|window, cx| {
+                theme::activate(theme_mode, cx);
+                app.update(cx, |a, cx| match pane {
+                    RightPane::None => {
+                        a.set_right_pane(RightPane::None, cx);
+                        cx.notify();
+                    }
+                    RightPane::Thread => {
+                        a.open_thread(thread_ch.clone(), thread_root.clone(), cx);
+                    }
+                    other => {
+                        a.set_right_pane(other, cx);
+                        cx.notify();
+                    }
+                });
+                window.refresh();
+                let _ = window.draw(cx);
+            });
+
+            let (scale, quads) =
+                vcx.update(|window, _| (window.scale_factor(), window.painted_quads()));
+            let mut selectors = vec!["main-column-opaque-bg", "sidebar-opaque-bg"];
+            if pane.is_open() {
+                selectors.push("side-panel-opaque-bg");
+            }
+
+            for selector in selectors {
+                let bounds = vcx
+                    .debug_bounds(selector)
+                    .unwrap_or_else(|| panic!("{selector} must be painted in {label}"));
+                assert!(
+                    bounds.size.width > px(0.) && bounds.size.height > px(0.),
+                    "{selector} must have non-zero bounds in {label}: {bounds:?}"
+                );
+                let expected = bounds.scale(scale);
+                let has_early_z_quad = quads.iter().any(|q| {
+                    let opaque = q.background.as_solid().is_some_and(|c| c.a >= 1.0);
+                    let unrounded = q.corner_radii.top_left.as_f32() == 0.0
+                        && q.corner_radii.top_right.as_f32() == 0.0
+                        && q.corner_radii.bottom_right.as_f32() == 0.0
+                        && q.corner_radii.bottom_left.as_f32() == 0.0;
+                    let borderless = q.border_widths.top.as_f32() == 0.0
+                        && q.border_widths.right.as_f32() == 0.0
+                        && q.border_widths.bottom.as_f32() == 0.0
+                        && q.border_widths.left.as_f32() == 0.0;
+                    if !(opaque && unrounded && borderless) {
+                        return false;
+                    }
+                    let visible = q.bounds.intersect(&q.content_mask.bounds);
+                    (visible.left().as_f32() - expected.left().as_f32()).abs() <= 1.0
+                        && (visible.top().as_f32() - expected.top().as_f32()).abs() <= 1.0
+                        && (visible.right().as_f32() - expected.right().as_f32()).abs() <= 1.0
+                        && (visible.bottom().as_f32() - expected.bottom().as_f32()).abs() <= 1.0
+                });
+                assert!(
+                    has_early_z_quad,
+                    "{selector} in {label} must have an opaque, unrounded, borderless Early-Z quad matching scaled bounds {expected:?}"
+                );
+            }
+        }
     }
 
     /// What a frame of the real root costs over the sample workspace: one drawn because the

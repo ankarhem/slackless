@@ -314,6 +314,34 @@ fn register_pane_paragraph(
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static EAGER_UPDATE_RUNS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_eager_update_runs_for_test() {
+    EAGER_UPDATE_RUNS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn eager_update_runs_for_test() -> usize {
+    EAGER_UPDATE_RUNS.with(Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn pending_pane_run_count_for_test(window: &Window, cx: &App) -> usize {
+    let window_id = window.window_handle().window_id();
+    cx.try_global::<PaneSelectionRegistry>()
+        .and_then(|reg| reg.windows.get(&window_id))
+        .map_or(0, |win| {
+            win.entries
+                .values()
+                .filter(|entry| entry.pending_run.is_some() && entry.alive.upgrade().is_some())
+                .count()
+        })
+}
+
 fn pane_has_pending_runs(window_id: WindowId, pane: SelectionPaneId, cx: &App) -> bool {
     cx.try_global::<PaneSelectionRegistry>()
         .and_then(|reg| reg.windows.get(&window_id))
@@ -1438,6 +1466,8 @@ impl Element for SelectableParagraph {
             || prep.handle.snapshot(cx).is_some()
             || prep.local_range.borrow().is_some();
         let projection = if needs_projection || !prep.in_pane {
+            #[cfg(test)]
+            EAGER_UPDATE_RUNS.with(|c| c.set(c.get() + 1));
             let projection = prep.handle.update_runs(
                 &[
                     TextSelectionRun::new(self.text.clone(), layout.clone(), bounds)

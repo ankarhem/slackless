@@ -848,6 +848,9 @@ impl SearchMenu {
                 row.hover(|el| el.bg(selected_bg).text_color(selected_fg))
             })
             .on_hover(cx.listener(move |menu, hovered: &bool, _, cx| {
+                if *hovered && crate::perf::is_actively_scrolling() {
+                    return;
+                }
                 // Hovering selects the row, as in Slack: the field ghosts it and Enter
                 // opens it. Leaving the row keeps the selection — the field's preview
                 // stays, as Slack's does.

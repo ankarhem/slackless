@@ -527,6 +527,9 @@ impl EmojiPicker {
             .hover(|cell| cell.bg(hover))
             .child(face)
             .on_hover(cx.listener(move |this, inside: &bool, _, cx| {
+                if *inside && crate::perf::is_actively_scrolling() {
+                    return;
+                }
                 if *inside {
                     this.hovered = this.cell_at(row, col).cloned();
                     cx.notify();

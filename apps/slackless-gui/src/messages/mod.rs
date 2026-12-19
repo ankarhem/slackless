@@ -36,8 +36,8 @@ use gpui_kit::gpui::{
     AnyElement, App, AppContext as _, Bounds, Context, DispatchPhase, Div, Element, ElementId,
     Entity, EventEmitter, FontWeight, GlobalElementId, InspectorElementId, InteractiveElement as _,
     IntoElement, LayoutId, ParentElement as _, Pixels, Point, Render, ScrollEvent, SharedString,
-    Stateful, StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription, Window,
-    div, px, size,
+    Stateful, StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription,
+    WeakEntity, Window, div, px, size,
 };
 use slackless_core::api::MessageContent;
 use slackless_core::types::{ChannelId, Message, MessageSubtype, Ts, UserId};
@@ -441,6 +441,8 @@ pub struct MessageList {
     /// used both for tall-viewport `NeedNewer` and to scope `refresh_detached_window` to visible
     /// rows).
     rendered_range: Rc<std::cell::Cell<Option<(usize, usize)>>>,
+    /// Prevents queuing multiple deferred `request_older_near_top` checks within one frame.
+    older_check_queued: Rc<std::cell::Cell<bool>>,
     /// Prevents queuing multiple deferred `request_newer_near_bottom` checks within one frame.
     newer_check_queued: Rc<std::cell::Cell<bool>>,
     _subscriptions: Vec<Subscription>,
@@ -545,6 +547,7 @@ impl MessageList {
                 pending_initial_unread_jump: false,
                 highlight_clear: gpui_kit::gpui::Task::ready(()),
                 rendered_range: Rc::new(std::cell::Cell::new(None)),
+                older_check_queued: Rc::new(std::cell::Cell::new(false)),
                 newer_check_queued: Rc::new(std::cell::Cell::new(false)),
                 _subscriptions: subscriptions,
             }
@@ -1502,6 +1505,7 @@ impl MessageList {
     fn sync(&mut self, cx: &mut Context<Self>) {
         self.requested_older = None;
         self.rendered_range.set(None);
+        self.older_check_queued.set(false);
         self.newer_check_queued.set(false);
         let history = history_of(&self.messages, &self.channel);
         let last_read = self.fixtures.last_read(&self.channel).cloned();
@@ -1536,8 +1540,8 @@ impl MessageList {
     }
 
     /// Away from the live tail and near the top, ask the root for the next older page, once per
-    /// oldest message. Checked on every render, which every scroll causes: the scroller itself
-    /// only notifies when the list leaves or rejoins its tail. A list still following its tail
+    /// oldest message. Triggered on scroller state changes, non-zero scroll events, and near-top
+    /// row renders (never synchronously inside `Render::render`). A list still following its tail
     /// (freshly reset, or shorter than the viewport) never asks.
     fn request_older_near_top(
         &mut self,
@@ -1710,6 +1714,9 @@ impl MessageList {
             detached.newer_error_count = 0;
         }
         if cleared {
+            let scroller = self.scroller.clone();
+            self.request_older_near_top(&scroller, cx);
+            self.request_newer_near_bottom(&scroller, cx);
             cx.notify();
         }
     }
@@ -3039,26 +3046,38 @@ fn merge_older(history: &mut Vec<Rc<Message>>, mut older: Vec<Message>) {
     *history = merged;
 }
 
-/// Transparent element wrapper that records scroll activity in [`DispatchPhase::Capture`] before
-/// `child` paints.
+/// Transparent element wrapper that queues a coalesced deferred paging check in
+/// [`DispatchPhase::Capture`] on non-zero scroll events inside `bounds`.
 ///
 /// `MessageScroller` wraps its list in `gpui_base::ScrollBounce`, which registers a Capture-phase
-/// [`ScrollEvent`] listener and calls `cx.stop_propagation()`. A bubble-phase `.on_scroll(...)`
-/// listener on a parent `div` therefore never fires during channel scrolling. Registering our
-/// Capture listener before painting `child` guarantees it runs before `ScrollBounce` (GPUI
-/// dispatches Capture listeners in forward registration order), adds zero layout/hitbox overhead,
-/// and never stops propagation.
-struct ScrollActivityCapture<E> {
+/// [`ScrollEvent`] listener and calls `cx.stop_propagation()`. Scheduling `cx.defer` here runs
+/// right after `ScrollBounce` finishes updating `list_state` in the same event dispatch, keeping
+/// `MessageList::render` free of synchronous `ListState::logical_scroll_top()` reads.
+struct ScrollEdgeCheckCapture<E> {
     child: E,
+    list: WeakEntity<MessageList>,
+    scroller: Entity<MessageScrollerState>,
+    older_check_queued: Rc<std::cell::Cell<bool>>,
+    newer_check_queued: Rc<std::cell::Cell<bool>>,
 }
 
-fn capture_scroll_activity<E: IntoElement>(child: E) -> ScrollActivityCapture<E::Element> {
-    ScrollActivityCapture {
+fn capture_scroll_edges<E: IntoElement>(
+    child: E,
+    list: WeakEntity<MessageList>,
+    scroller: Entity<MessageScrollerState>,
+    older_check_queued: Rc<std::cell::Cell<bool>>,
+    newer_check_queued: Rc<std::cell::Cell<bool>>,
+) -> ScrollEdgeCheckCapture<E::Element> {
+    ScrollEdgeCheckCapture {
         child: child.into_element(),
+        list,
+        scroller,
+        older_check_queued,
+        newer_check_queued,
     }
 }
 
-impl<E: Element> Element for ScrollActivityCapture<E> {
+impl<E: Element> Element for ScrollEdgeCheckCapture<E> {
     type RequestLayoutState = E::RequestLayoutState;
     type PrepaintState = E::PrepaintState;
 
@@ -3103,12 +3122,39 @@ impl<E: Element> Element for ScrollActivityCapture<E> {
         window: &mut Window,
         cx: &mut App,
     ) {
-        window.on_mouse_event(move |event: &ScrollEvent, phase, window, _| {
+        let list = self.list.clone();
+        let scroller = self.scroller.clone();
+        let older_queued = self.older_check_queued.clone();
+        let newer_queued = self.newer_check_queued.clone();
+        window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
             if phase == DispatchPhase::Capture
                 && bounds.contains(&event.position)
                 && event.delta.pixel_delta(window.line_height()) != Point::default()
             {
-                crate::perf::record_scroll_activity();
+                let need_older = !older_queued.replace(true);
+                let need_newer = !newer_queued.replace(true);
+                if need_older || need_newer {
+                    let list = list.clone();
+                    let scroller = scroller.clone();
+                    let older_queued = older_queued.clone();
+                    let newer_queued = newer_queued.clone();
+                    cx.defer(move |cx| {
+                        if need_older {
+                            older_queued.set(false);
+                        }
+                        if need_newer {
+                            newer_queued.set(false);
+                        }
+                        let _ = list.update(cx, |list, cx| {
+                            if need_older {
+                                list.request_older_near_top(&scroller, cx);
+                            }
+                            if need_newer {
+                                list.request_newer_near_bottom(&scroller, cx);
+                            }
+                        });
+                    });
+                }
             }
         });
         self.child.paint(
@@ -3127,8 +3173,6 @@ impl Render for MessageList {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let scroller = self.scroller.clone();
         self.rendered_range.set(None);
-        self.request_older_near_top(&scroller, cx);
-        self.request_newer_near_bottom(&scroller, cx);
         let row_count = self.data.read(cx).messages.len();
         let _perf = crate::perf::RenderTimer::start("MessageList", || {
             format!("channel={} rows={row_count}", self.channel)
@@ -3153,6 +3197,7 @@ impl Render for MessageList {
 
         let scroller_for_rows = scroller.clone();
         let rendered_range = self.rendered_range.clone();
+        let older_check_queued = self.older_check_queued.clone();
         let newer_check_queued = self.newer_check_queued.clone();
         let is_detached = detached_new_count.is_some();
         let scroller_el = MessageScroller::new("message-list", scroller, move |ix, window, cx| {
@@ -3171,6 +3216,17 @@ impl Render for MessageList {
                 Some((lo, hi)) => (lo.min(ix), hi.max(ix)),
                 None => (ix, ix),
             }));
+            if ix <= NEAR_TOP_ROWS && !older_check_queued.replace(true) {
+                let this = this.clone();
+                let scroller = scroller_for_rows.clone();
+                let queued = older_check_queued.clone();
+                cx.defer(move |cx| {
+                    queued.set(false);
+                    this.update(cx, |list, cx| {
+                        list.request_older_near_top(&scroller, cx);
+                    });
+                });
+            }
             if is_detached
                 && ix.saturating_add(NEAR_BOTTOM_ROWS) >= msg_count
                 && !newer_check_queued.replace(true)
@@ -3212,7 +3268,14 @@ impl Render for MessageList {
         )
         .with_bottom_fade(background);
 
-        let scroller_el = capture_scroll_activity(scroller_el);
+        let scroller_el = capture_scroll_edges(
+            scroller_el,
+            cx.entity().downgrade(),
+            self.scroller.clone(),
+            self.older_check_queued.clone(),
+            self.newer_check_queued.clone(),
+        );
+        let scroller_el = crate::perf::capture_scroll_activity(scroller_el);
 
         if let Some(new_count) = detached_new_count {
             v_flex()
@@ -3678,6 +3741,287 @@ mod regression_tests {
         assert!(
             vcx.debug_bounds("message-list-jump-to-latest").is_none(),
             "jump-to-latest button must hide immediately upon returning to the tail"
+        );
+    }
+
+    #[gpui::test]
+    async fn devin_table_message_list_scroll_stays_virtualized_cached_and_silent(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{Modifiers, ScrollDelta, TouchPhase, point};
+        use slackless_core::types::Block;
+
+        struct SelectionPaneListHost {
+            pane: SelectionPaneId,
+            list: Entity<MessageList>,
+        }
+
+        impl Render for SelectionPaneListHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                with_selection_pane(
+                    self.pane,
+                    div()
+                        .w(px(900.))
+                        .h(px(400.))
+                        .overflow_hidden()
+                        .child(self.list.clone()),
+                )
+            }
+        }
+
+        struct ScrollBudgetResetGuard;
+        impl Drop for ScrollBudgetResetGuard {
+            fn drop(&mut self) {
+                crate::perf::reset_for_test();
+                crate::blockkit::clear_virtual_table_height_cache();
+                crate::blockkit::reset_virtual_table_telemetry();
+                crate::blockkit::reset_table_parse_misses_for_test();
+                BodyCache::reset_stats_for_test();
+                selectable::reset_eager_update_runs_for_test();
+            }
+        }
+        let _reset_guard = ScrollBudgetResetGuard;
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        crate::perf::reset_for_test();
+        crate::blockkit::clear_virtual_table_height_cache();
+        crate::blockkit::reset_virtual_table_telemetry();
+        crate::blockkit::reset_table_parse_misses_for_test();
+        BodyCache::reset_stats_for_test();
+        selectable::reset_eager_update_runs_for_test();
+
+        let fixtures = Arc::new(crate::fixtures::load());
+        let channel = ChannelId::from("C0GENERAL");
+        let slot: Rc<RefCell<Option<Entity<MessageList>>>> = Rc::new(RefCell::new(None));
+        let (_root, vcx) = cx.add_window_view({
+            let channel = channel.clone();
+            let slot = slot.clone();
+            move |window, cx| {
+                let list = MessageList::new(fixtures, channel, window, cx);
+                *slot.borrow_mut() = Some(list.clone());
+                let host = cx.new(|_| SelectionPaneListHost {
+                    pane: SelectionPaneId::new(),
+                    list,
+                });
+                Root::new(host, window, cx)
+            }
+        });
+        let list = slot.borrow().clone().expect("MessageList must mount");
+
+        // 18 messages spanning 3 calendar days (ensuring `date_divider` renders), including a
+        // 44-row Devin Block Kit table (index 12) and a fenced code block (index 13).
+        let mut messages: Vec<Message> = Vec::with_capacity(18);
+        for ix in 0..10u64 {
+            messages.push(Message {
+                ts: Ts::from(format!("{}.000100", 1_700_000_000 + ix * 600)),
+                user: Some(UserId::from(if ix % 2 == 0 { "U0ALICE" } else { "U0BOB" })),
+                text: format!("Day 0 message {ix}"),
+                ..Default::default()
+            });
+        }
+        messages.push(Message {
+            ts: Ts::from("1700090000.000100"),
+            user: Some(UserId::from("U0ALICE")),
+            text: "Day 1 status summary".into(),
+            ..Default::default()
+        });
+        messages.push(Message {
+            ts: Ts::from("1700090600.000100"),
+            user: Some(UserId::from("U0BOB")),
+            text: "Pre-table rollout note".into(),
+            ..Default::default()
+        });
+        messages.push(Message {
+            ts: Ts::from("1700091200.000100"),
+            user: Some(UserId::from("U0ALICE")),
+            blocks: vec![Block::Unknown {
+                r#type: "table".to_owned(),
+                raw: crate::blockkit::build_devin_table_json(44),
+            }],
+            ..Default::default()
+        });
+        messages.push(Message {
+            ts: Ts::from("1700091800.000100"),
+            user: Some(UserId::from("U0BOB")),
+            text: "```rust\nfn scroll_budget() -> usize { 16 }\n```".into(),
+            ..Default::default()
+        });
+        for (offset, secs) in [1_700_092_400u64, 1_700_093_000, 1_700_093_600]
+            .into_iter()
+            .enumerate()
+        {
+            messages.push(Message {
+                ts: Ts::from(format!("{secs}.000100")),
+                user: Some(UserId::from(if offset % 2 == 0 {
+                    "U0ALICE"
+                } else {
+                    "U0BOB"
+                })),
+                text: format!("Post-code follow-up {offset}"),
+                ..Default::default()
+            });
+        }
+        messages.push(Message {
+            ts: Ts::from("1700180000.000100"),
+            user: Some(UserId::from("U0ALICE")),
+            text: "Latest day 2 message".into(),
+            ..Default::default()
+        });
+
+        // Warm up `BodyCache`, `TABLE_BLOCK_CACHE`, and `VIRTUAL_TABLE_HEIGHT_CACHE` across the
+        // transcript, then settle at the live tail with 2 draws.
+        vcx.update(|window, cx| {
+            list.update(cx, |list, cx| {
+                list.set_history(channel, messages, cx);
+                list.scroll_to_item_for_test(0, cx);
+            });
+            let _ = window.draw(cx);
+            list.update(cx, |list, cx| {
+                list.show_latest(cx);
+            });
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+
+        // GPUI 0.3.0 does not expose `Window::painted_shadows()`; verify the Day 2 `date_divider`
+        // rendered cleanly at the tail.
+        assert!(
+            vcx.debug_bounds("day-1700180000.000100").is_some(),
+            "date_divider must render for multi-day transcript"
+        );
+
+        let notifies = Rc::new(std::cell::Cell::new(0usize));
+        let notifies_sub = notifies.clone();
+        vcx.update(|_, cx| {
+            cx.observe(&list, move |_, _| {
+                notifies_sub.set(notifies_sub.get() + 1);
+            })
+            .detach();
+        });
+
+        crate::perf::reset_for_test();
+        crate::blockkit::reset_virtual_table_telemetry();
+        crate::blockkit::reset_table_parse_misses_for_test();
+        BodyCache::reset_stats_for_test();
+        selectable::reset_eager_update_runs_for_test();
+
+        let middle = point(px(450.), px(200.));
+        let mut saw_table_frames = 0usize;
+
+        for step in 0..7usize {
+            crate::blockkit::reset_virtual_table_telemetry();
+            vcx.simulate_event(ScrollEvent {
+                position: middle,
+                delta: ScrollDelta::Pixels(point(px(0.), px(140.))),
+                touch_phase: TouchPhase::Moved,
+                ..Default::default()
+            });
+            assert!(
+                crate::perf::is_actively_scrolling(),
+                "frame {step}: non-zero ScrollEvent must keep perf::is_actively_scrolling() active"
+            );
+            let pending_runs = vcx.update(|window, cx| {
+                // Reset immediately before the single explicit draw so `simulate_event`'s
+                // internal redraw does not double-count `prepainted_rows`.
+                crate::blockkit::reset_virtual_table_telemetry();
+                let _ = window.draw(cx);
+                selectable::pending_pane_run_count_for_test(window, cx)
+            });
+            assert!(
+                pending_runs > 0,
+                "frame {step}: idle selection pane must stage pending runs lazily during scroll"
+            );
+
+            let snap = crate::blockkit::virtual_table_telemetry_snapshot();
+            assert_eq!(
+                snap.measured_rows, 0,
+                "frame {step}: steady-state scroll must never re-measure virtual table rows"
+            );
+            if !snap.prepainted_rows.is_empty() {
+                saw_table_frames += 1;
+                assert!(
+                    snap.prepainted_rows.len() <= 20,
+                    "frame {step}: virtualized 44-row table must prepaint <= 20 visible rows, got {}",
+                    snap.prepainted_rows.len()
+                );
+                assert_eq!(
+                    snap.painted_rows,
+                    snap.prepainted_rows.len(),
+                    "frame {step}: painted row count must match prepainted row count"
+                );
+            }
+
+            if step == 0 {
+                // Mid-scroll pointer movement onto CopyCode and onto a message row must suppress
+                // both `code-tooltip-Copy` and `HoverOverlay` with zero `MessageList` notifies.
+                let copy_bounds = vcx
+                    .debug_bounds("copy-code-1700091800.000100-t0-0")
+                    .expect("fenced code block Copy button must be visible on first scroll frame");
+                assert!(
+                    copy_bounds.center().y > px(0.) && copy_bounds.center().y < px(400.),
+                    "Copy button must lie inside the 400px viewport, got {:?}",
+                    copy_bounds.center()
+                );
+                vcx.simulate_mouse_move(copy_bounds.center(), None, Modifiers::default());
+                vcx.run_until_parked();
+                vcx.update(|window, cx| {
+                    let _ = window.draw(cx);
+                });
+                assert!(
+                    vcx.debug_bounds("code-tooltip-Copy").is_none(),
+                    "mid-scroll hover over CopyCode must not reveal code-tooltip-Copy"
+                );
+                assert!(
+                    vcx.read(|cx| list.read(cx).focused(cx)).is_none(),
+                    "mid-scroll hover over CopyCode must not activate HoverOverlay"
+                );
+
+                vcx.simulate_mouse_move(point(px(120.), px(120.)), None, Modifiers::default());
+                vcx.run_until_parked();
+                vcx.update(|window, cx| {
+                    let _ = window.draw(cx);
+                });
+                assert!(
+                    vcx.read(|cx| list.read(cx).focused(cx)).is_none(),
+                    "mid-scroll hover over a message row must not reveal HoverOverlay"
+                );
+                // Reset notify baseline after the step-0 tail-leave + explicit mouse moves so
+                // steps 1..7 assert strictly bounded scroll-only notifies (<= 1 per scroll tick).
+                notifies.set(0);
+            }
+        }
+
+        assert!(
+            saw_table_frames >= 2,
+            "scroll sweep must intersect the 44-row Devin table on >= 2 frames, saw {saw_table_frames}"
+        );
+        assert_eq!(
+            selectable::eager_update_runs_for_test(),
+            0,
+            "scrolling with no active selection inside a selection pane must run 0 eager update_runs"
+        );
+        let (body_cache_hits, body_cache_misses) = BodyCache::stats_for_test();
+        assert_eq!(
+            body_cache_misses, 0,
+            "warm scroll sweep must incur 0 BodyCache misses"
+        );
+        assert!(
+            body_cache_hits > 0,
+            "warm scroll sweep must serve message bodies from BodyCache"
+        );
+        assert_eq!(
+            crate::blockkit::table_parse_misses_for_test(),
+            0,
+            "warm scroll sweep must incur 0 TABLE_BLOCK_CACHE parse misses"
+        );
+        assert!(
+            notifies.get() <= 6,
+            "6 mid-list scroll ticks must emit at most 1 MessageList notify per tick (ScrollBounce), got {}",
+            notifies.get()
         );
     }
 }

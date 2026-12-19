@@ -12,6 +12,11 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
+use gpui_kit::gpui::{
+    App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId, InspectorElementId,
+    IntoElement, LayoutId, Pixels, Point, ScrollEvent, Window,
+};
+
 /// Renders slower than this (ms) are counted as slow frames (> 60fps 16.6ms budget with margin).
 pub const SLOW_RENDER_MS: f64 = 24.0;
 /// Renders slower than this (ms) log immediately as severe jank (still rate-limited per bucket).
@@ -136,6 +141,91 @@ fn scroll_settle_remaining_at(now: Instant) -> Option<Duration> {
         let last = state.borrow().last_scroll?;
         ACTIVE_SCROLL_WINDOW.checked_sub(now.saturating_duration_since(last))
     })
+}
+
+/// Transparent element wrapper that records scroll activity in [`DispatchPhase::Capture`] before
+/// `child` paints.
+///
+/// Scroll containers such as `MessageScroller` (`gpui_base::ScrollBounce`) register a Capture-phase
+/// [`ScrollEvent`] listener and call `cx.stop_propagation()`. A bubble-phase `.on_scroll(...)`
+/// listener on a parent `div` therefore never fires during scrolling. Registering our Capture
+/// listener before painting `child` guarantees it runs before descendant Capture listeners (GPUI
+/// dispatches Capture listeners in forward registration order), adds zero layout/hitbox overhead,
+/// and never stops propagation.
+pub struct ScrollActivityCapture<E> {
+    child: E,
+}
+
+/// Wrap `child` in a transparent Capture-phase scroll activity observer.
+pub fn capture_scroll_activity<E: IntoElement>(child: E) -> ScrollActivityCapture<E::Element> {
+    ScrollActivityCapture {
+        child: child.into_element(),
+    }
+}
+
+impl<E: Element> Element for ScrollActivityCapture<E> {
+    type RequestLayoutState = E::RequestLayoutState;
+    type PrepaintState = E::PrepaintState;
+
+    fn id(&self) -> Option<ElementId> {
+        self.child.id()
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        self.child.source_location()
+    }
+
+    fn request_layout(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        self.child.request_layout(id, inspector_id, window, cx)
+    }
+
+    fn prepaint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        self.child
+            .prepaint(id, inspector_id, bounds, request_layout, window, cx)
+    }
+
+    fn paint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        window.on_mouse_event(move |event: &ScrollEvent, phase, window, _| {
+            if phase == DispatchPhase::Capture
+                && bounds.contains(&event.position)
+                && event.delta.pixel_delta(window.line_height()) != Point::default()
+            {
+                record_scroll_activity();
+            }
+        });
+        self.child.paint(
+            id,
+            inspector_id,
+            bounds,
+            request_layout,
+            prepaint,
+            window,
+            cx,
+        );
+    }
 }
 
 /// Mark the start of the root window's `render` pass (before `request_layout` and `prepaint`)
@@ -1074,5 +1164,116 @@ mod tests {
         assert!((draw.elapsed_ms - 60.0).abs() < 0.1);
         assert_eq!(draw.detail, "rows=0 row_render_ms=0.0 channel=C0NOPREPAINT");
         assert!(cadence.is_none());
+    }
+
+    #[gpui_kit::gpui::test]
+    fn capture_scroll_activity_records_in_capture_phase_before_child_stops_propagation(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        use gpui::{
+            Context, ParentElement as _, Render, ScrollDelta, Styled as _, TouchPhase, canvas, div,
+            point, px,
+        };
+
+        struct PerfResetGuard;
+        impl Drop for PerfResetGuard {
+            fn drop(&mut self) {
+                reset_for_test();
+            }
+        }
+
+        struct ScrollCaptureHost {
+            child_captured: Rc<Cell<bool>>,
+        }
+
+        impl Render for ScrollCaptureHost {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let child_captured = self.child_captured.clone();
+                div().size_full().child(capture_scroll_activity(
+                    div().w(px(200.)).h(px(200.)).child(
+                        canvas(
+                            |_, _, _| {},
+                            move |_, _, window, _| {
+                                window.on_mouse_event(move |_: &ScrollEvent, phase, _, cx| {
+                                    if phase == DispatchPhase::Capture {
+                                        child_captured.set(true);
+                                        cx.stop_propagation();
+                                    }
+                                });
+                            },
+                        )
+                        .size_full(),
+                    ),
+                ))
+            }
+        }
+
+        reset_for_test();
+        let _guard = PerfResetGuard;
+
+        let child_captured = Rc::new(Cell::new(false));
+        let (_view, vcx) = cx.add_window_view({
+            let child_captured = child_captured.clone();
+            move |_, _| ScrollCaptureHost { child_captured }
+        });
+
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let inside = point(px(100.), px(100.));
+        assert!(!is_actively_scrolling());
+
+        // Non-zero scroll inside bounds records activity before child stops propagation, and
+        // still forwards the event to the child.
+        vcx.simulate_event(ScrollEvent {
+            position: inside,
+            delta: ScrollDelta::Pixels(point(px(0.), px(-40.))),
+            touch_phase: TouchPhase::Moved,
+            ..Default::default()
+        });
+        assert!(
+            is_actively_scrolling(),
+            "capture_scroll_activity must record activity before child stops propagation"
+        );
+        assert!(
+            child_captured.get(),
+            "capture_scroll_activity must not stop propagation to child"
+        );
+
+        // Zero-delta scroll inside bounds does not record scroll activity.
+        reset_for_test();
+        child_captured.set(false);
+        vcx.simulate_event(ScrollEvent {
+            position: inside,
+            delta: ScrollDelta::Pixels(Point::default()),
+            touch_phase: TouchPhase::Ended,
+            ..Default::default()
+        });
+        assert!(
+            !is_actively_scrolling(),
+            "zero-delta scroll event must not record scroll activity"
+        );
+        assert!(child_captured.get());
+
+        // Non-zero scroll outside wrapped bounds does not record scroll activity.
+        reset_for_test();
+        vcx.simulate_event(ScrollEvent {
+            position: point(px(250.), px(250.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-40.))),
+            touch_phase: TouchPhase::Moved,
+            ..Default::default()
+        });
+        assert!(
+            !is_actively_scrolling(),
+            "scroll outside wrapped bounds must not record scroll activity"
+        );
     }
 }

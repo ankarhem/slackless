@@ -1930,19 +1930,31 @@ pub(super) fn citation_element(element: &Json, ix: usize, kcx: &KitCx, cx: &App)
 const VIRTUAL_TABLE_ROW_THRESHOLD: usize = 6;
 
 #[cfg(test)]
-#[derive(Default)]
-pub(super) struct VirtualTableTelemetry {
-    pub(super) measured_rows: usize,
-    pub(super) prepainted_rows: Vec<usize>,
-    pub(super) painted_rows: usize,
-    pub(super) last_bounds: Option<Bounds<Pixels>>,
-    pub(super) row_heights: Vec<Pixels>,
+#[derive(Clone, Default)]
+pub(crate) struct VirtualTableTelemetry {
+    pub(crate) measured_rows: usize,
+    pub(crate) prepainted_rows: Vec<usize>,
+    pub(crate) painted_rows: usize,
+    pub(crate) last_bounds: Option<Bounds<Pixels>>,
+    pub(crate) row_heights: Vec<Pixels>,
 }
 
 #[cfg(test)]
 thread_local! {
     pub(super) static VIRTUAL_TABLE_TELEMETRY: RefCell<VirtualTableTelemetry> =
         RefCell::new(VirtualTableTelemetry::default());
+}
+
+#[cfg(test)]
+pub(crate) fn reset_virtual_table_telemetry() {
+    VIRTUAL_TABLE_TELEMETRY.with(|t| {
+        *t.borrow_mut() = VirtualTableTelemetry::default();
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn virtual_table_telemetry_snapshot() -> VirtualTableTelemetry {
+    VIRTUAL_TABLE_TELEMETRY.with(|t| t.borrow().clone())
 }
 
 fn render_table_row(
@@ -2173,7 +2185,7 @@ thread_local! {
 }
 
 #[cfg(test)]
-pub(super) fn clear_virtual_table_height_cache() {
+pub(crate) fn clear_virtual_table_height_cache() {
     VIRTUAL_TABLE_HEIGHT_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         cache.entries.clear();

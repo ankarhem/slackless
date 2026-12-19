@@ -898,7 +898,36 @@ struct CachedBody {
 /// Entries kept before evicting least-recently-used bodies.
 const MAX_BODIES: usize = 512;
 
+#[cfg(test)]
+thread_local! {
+    static BODY_CACHE_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BODY_CACHE_MISSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_body_cache_stats_for_test() {
+    BODY_CACHE_HITS.with(|c| c.set(0));
+    BODY_CACHE_MISSES.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn body_cache_stats_for_test() -> (usize, usize) {
+    (
+        BODY_CACHE_HITS.with(std::cell::Cell::get),
+        BODY_CACHE_MISSES.with(std::cell::Cell::get),
+    )
+}
+
 impl BodyCache {
+    #[cfg(test)]
+    pub(crate) fn reset_stats_for_test() {
+        reset_body_cache_stats_for_test();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stats_for_test() -> (usize, usize) {
+        body_cache_stats_for_test()
+    }
     /// Drop all cached body models (e.g. when switching threads or clearing a panel).
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
@@ -942,9 +971,13 @@ impl BodyCache {
             && Rc::ptr_eq(&cached.message, message)
             && cached.edited == message.edited
         {
+            #[cfg(test)]
+            BODY_CACHE_HITS.with(|c| c.set(c.get() + 1));
             cached.last_used = now;
             return cached.model.clone();
         }
+        #[cfg(test)]
+        BODY_CACHE_MISSES.with(|c| c.set(c.get() + 1));
         if !self.entries.contains_key(&key) {
             evict_lru(&mut self.entries, MAX_BODIES, |entry| entry.last_used);
         }

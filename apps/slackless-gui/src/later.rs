@@ -18,7 +18,7 @@ use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
+use gpui_kit::component::input::{Enter, Escape, InputEvent, InputState, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _, Size, WindowExt as _, h_flex, v_flex,
@@ -26,7 +26,7 @@ use gpui_kit::component::{
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, Focusable as _, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
 use slackless_core::api::SavedMark;
@@ -289,6 +289,47 @@ enum LaterFilter {
     All,
     Saved,
     Todos,
+}
+
+impl LaterFilter {
+    fn matches(self, item: &LaterItem) -> bool {
+        match self {
+            LaterFilter::All => true,
+            LaterFilter::Saved => !item.is_todo,
+            LaterFilter::Todos => item.is_todo,
+        }
+    }
+}
+
+fn empty_state_copy(
+    tab: LaterState,
+    filter: LaterFilter,
+) -> (IconName, &'static str, Option<&'static str>) {
+    match (tab, filter) {
+        (LaterState::InProgress, LaterFilter::Todos) => (
+            IconName::ListChecks,
+            "No to-dos yet",
+            Some("Create a personal to-do or move a saved item here."),
+        ),
+        (LaterState::Archived, LaterFilter::Todos) => {
+            (IconName::Archive, "Archived to-dos show up here.", None)
+        }
+        (LaterState::Completed, LaterFilter::Todos) => (
+            IconName::CircleCheck,
+            "Completed to-dos show up here.",
+            None,
+        ),
+        // Slack's empty Saved page.
+        (LaterState::InProgress, _) => (
+            IconName::Bookmark,
+            "Nothing saved yet",
+            Some("Save a message to keep it here."),
+        ),
+        (LaterState::Archived, _) => (IconName::Archive, "Archived items show up here.", None),
+        (LaterState::Completed, _) => {
+            (IconName::CircleCheck, "Completed items show up here.", None)
+        }
+    }
 }
 
 /// Sentinel channel id used for standalone personal to-dos created directly in Later (`F-CORE-162`).
@@ -1138,6 +1179,27 @@ impl LaterView {
             .count()
     }
 
+    fn submit_todo_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(input) = self.todo_input.clone() else {
+            return;
+        };
+        let text = input.read(cx).value().to_string();
+        if !text.trim().is_empty() {
+            self.add_todo(text, cx);
+            input.update(cx, |st, cx| {
+                st.set_value(String::new(), window, cx);
+            });
+            self.creating_todo = false;
+            cx.notify();
+        }
+    }
+
+    fn cancel_todo_composer(&mut self, cx: &mut Context<Self>) {
+        self.creating_todo = false;
+        self.todo_input = None;
+        cx.notify();
+    }
+
     /// The reminder dropdown of item `key`: the presets plus "Remove reminder" when one is set.
     fn reminder_button(
         &self,
@@ -1219,7 +1281,7 @@ impl Render for LaterView {
         let mut completed_count = 0usize;
         let mut shown: Vec<(usize, &LaterItem)> = Vec::new();
         for (ix, item) in self.items.iter().enumerate() {
-            if item.workspace != ws {
+            if item.workspace != ws || !filter.matches(item) {
                 continue;
             }
             match item.state {
@@ -1227,13 +1289,7 @@ impl Render for LaterView {
                 LaterState::Archived => archived_count += 1,
                 LaterState::Completed => completed_count += 1,
             }
-            if item.state == tab
-                && match filter {
-                    LaterFilter::All => true,
-                    LaterFilter::Saved => !item.is_todo,
-                    LaterFilter::Todos => item.is_todo,
-                }
-            {
+            if item.state == tab {
                 shown.push((ix, item));
             }
         }
@@ -1271,7 +1327,13 @@ impl Render for LaterView {
                     .hover(|el| el.text_color(foreground))
                     .child(label)
                     .when(count > 0, |tab| {
-                        tab.child(div().text_xs().text_color(muted).child(count.to_string()))
+                        tab.child(
+                            div()
+                                .debug_selector(move || format!("later-tab-count-{label}-{count}"))
+                                .text_xs()
+                                .text_color(muted)
+                                .child(count.to_string()),
+                        )
                     })
                     .on_click(cx.listener(move |this, _, _, cx| this.show(tab_state, cx)))
             }));
@@ -1483,10 +1545,13 @@ impl Render for LaterView {
                                     .gap_0p5()
                                     .child(
                                         h_flex()
+                                            .min_w_0()
                                             .gap_2()
                                             .items_center()
                                             .child(
                                                 div()
+                                                    .min_w_0()
+                                                    .truncate()
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .when(completed && is_file, |el| {
                                                         el.text_color(muted).line_through()
@@ -1494,7 +1559,11 @@ impl Render for LaterView {
                                                     .child(heading),
                                             )
                                             .child(
-                                                div().text_xs().text_color(muted).child(sublabel),
+                                                div()
+                                                    .flex_none()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .child(sublabel),
                                             )
                                             .children(due_chip),
                                     )
@@ -1540,13 +1609,9 @@ impl Render for LaterView {
 
         let show_clear_completed = tab == LaterState::Completed && !rows.is_empty();
         let empty = rows.is_empty().then(|| {
-            let (icon, text) = match tab {
-                // Slack's empty Saved page.
-                LaterState::InProgress => (IconName::Bookmark, "Nothing saved yet"),
-                LaterState::Archived => (IconName::Archive, "Archived items show up here."),
-                LaterState::Completed => (IconName::CircleCheck, "Completed items show up here."),
-            };
+            let (icon, title, subtitle) = empty_state_copy(tab, filter);
             v_flex()
+                .debug_selector(|| "later-empty-state".to_owned())
                 .items_center()
                 .gap_2()
                 .py_10()
@@ -1557,18 +1622,19 @@ impl Render for LaterView {
                     div()
                         .text_color(foreground)
                         .font_weight(FontWeight::BOLD)
-                        .child(text),
+                        .child(title),
                 )
-                .when(tab == LaterState::InProgress, |empty| {
-                    empty.child("Save a message to keep it here.")
-                })
+                .children(subtitle)
         });
 
         let todo_composer = (self.creating_todo)
             .then(|| self.todo_input.clone())
             .flatten()
             .map(|input| {
-                let input_add = input.clone();
+                let input_for_esc_action = input.clone();
+                let input_for_esc_key = input.clone();
+                let input_for_enter_action = input.clone();
+                let input_for_enter_key = input.clone();
                 h_flex()
                     .flex_none()
                     .items_center()
@@ -1577,10 +1643,44 @@ impl Render for LaterView {
                     .py_2()
                     .border_b_1()
                     .border_color(border)
+                    .capture_action(cx.listener(move |this, _: &Escape, _, cx| {
+                        if !input_for_esc_action.read(cx).is_composing() {
+                            this.cancel_todo_composer(cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                        if event.keystroke.key.as_str() == "escape"
+                            && !event.keystroke.modifiers.modified()
+                            && !input_for_esc_key.read(cx).is_composing()
+                        {
+                            this.cancel_todo_composer(cx);
+                            cx.stop_propagation();
+                        }
+                    }))
                     .child(
-                        crate::preferences::text_input_box(&input, true, cx)
+                        div()
                             .flex_1()
-                            .min_w_0(),
+                            .min_w_0()
+                            .capture_action(cx.listener(move |this, action: &Enter, window, cx| {
+                                if !action.shift && !input_for_enter_action.read(cx).is_composing()
+                                {
+                                    this.submit_todo_composer(window, cx);
+                                    cx.stop_propagation();
+                                }
+                            }))
+                            .capture_key_down(cx.listener(
+                                move |this, event: &KeyDownEvent, window, cx| {
+                                    if event.keystroke.key.as_str() == "enter"
+                                        && !event.keystroke.modifiers.modified()
+                                        && !input_for_enter_key.read(cx).is_composing()
+                                    {
+                                        this.submit_todo_composer(window, cx);
+                                        cx.stop_propagation();
+                                    }
+                                },
+                            ))
+                            .child(crate::preferences::text_input_box(&input, true, cx)),
                     )
                     .child(
                         crate::preferences::form_button(
@@ -1590,18 +1690,9 @@ impl Render for LaterView {
                                 .label("Add"),
                             cx,
                         )
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                let text = input_add.read(cx).value().to_string();
-                                if !text.trim().is_empty() {
-                                    this.add_todo(text, cx);
-                                    input_add.update(cx, |st, cx| {
-                                        st.set_value(String::new(), window, cx);
-                                    });
-                                    this.creating_todo = false;
-                                }
-                            },
-                        )),
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.submit_todo_composer(window, cx);
+                        })),
                     )
                     .child(
                         crate::preferences::form_button(
@@ -1612,9 +1703,7 @@ impl Render for LaterView {
                             cx,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.creating_todo = false;
-                            this.todo_input = None;
-                            cx.notify();
+                            this.cancel_todo_composer(cx);
                         })),
                     )
             });
@@ -3125,5 +3214,208 @@ mod tests {
             1,
             "PressEnter in Date input must invoke on_confirm"
         );
+    }
+
+    #[gpui::test]
+    fn later_view_filtered_tab_counts_todo_empty_copy_and_composer_enter_escape(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::Modifiers;
+        use gpui_kit::VisualTestContext;
+        use std::cell::RefCell;
+
+        assert_eq!(
+            empty_state_copy(LaterState::InProgress, LaterFilter::All).1,
+            "Nothing saved yet"
+        );
+        assert_eq!(
+            empty_state_copy(LaterState::InProgress, LaterFilter::Saved).1,
+            "Nothing saved yet"
+        );
+        assert_eq!(
+            empty_state_copy(LaterState::InProgress, LaterFilter::Todos).1,
+            "No to-dos yet"
+        );
+        assert_eq!(
+            empty_state_copy(LaterState::Archived, LaterFilter::Todos).1,
+            "Archived to-dos show up here."
+        );
+        assert_eq!(
+            empty_state_copy(LaterState::Completed, LaterFilter::Todos).1,
+            "Completed to-dos show up here."
+        );
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let slot: Rc<RefCell<Option<Entity<LaterView>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let win = cx.open_window(gpui::size(px(800.), px(640.)), move |window, cx| {
+            let view = LaterView::new(cx);
+            *slot_in.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let view = slot.borrow_mut().take().expect("mounted LaterView");
+        let mut vcx = VisualTestContext::from_window(win.into(), cx);
+
+        let ch = ChannelId::from("C0LATER");
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                // 2 saved messages (1 InProgress, 1 Completed) + 2 personal to-dos (1 InProgress, 1 Archived).
+                v.save(
+                    SaveRequest {
+                        channel: ch.clone(),
+                        ts: Ts::from("100.1"),
+                        author: "Ada".into(),
+                        text: "Active saved".into(),
+                        saved: true,
+                        due: None,
+                    },
+                    0,
+                    "# general".into(),
+                    cx,
+                );
+                v.save(
+                    SaveRequest {
+                        channel: ch.clone(),
+                        ts: Ts::from("100.2"),
+                        author: "Lin".into(),
+                        text: "Done saved".into(),
+                        saved: true,
+                        due: None,
+                    },
+                    0,
+                    "# general".into(),
+                    cx,
+                );
+                let done_key = LaterKey {
+                    workspace: 0,
+                    channel: ch.clone(),
+                    ts: Ts::from("100.2"),
+                };
+                v.set_state(&done_key, LaterState::Completed, cx);
+                v.add_todo("Active todo".into(), cx);
+                v.add_todo("Archived todo".into(), cx);
+                let archived_key = v.items[0].key();
+                v.set_state(&archived_key, LaterState::Archived, cx);
+            });
+            let _ = window.draw(cx);
+        });
+
+        // Under All: In progress=2, Archived=1, Completed=1.
+        assert!(vcx.debug_bounds("later-tab-count-In progress-2").is_some());
+        assert!(vcx.debug_bounds("later-tab-count-Archived-1").is_some());
+        assert!(vcx.debug_bounds("later-tab-count-Completed-1").is_some());
+
+        // Under Saved: In progress=1, Archived=0 (hidden), Completed=1.
+        let saved_pt = vcx
+            .debug_bounds("later-filter-Saved")
+            .expect("Saved filter pill")
+            .center();
+        vcx.simulate_click(saved_pt, Modifiers::default());
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(vcx.debug_bounds("later-tab-count-In progress-1").is_some());
+        assert!(vcx.debug_bounds("later-tab-count-Archived-1").is_none());
+        assert!(vcx.debug_bounds("later-tab-count-Completed-1").is_some());
+
+        // Under To-dos: In progress=1, Archived=1, Completed=0 (hidden).
+        let todos_pt = vcx
+            .debug_bounds("later-filter-To-dos")
+            .expect("To-dos filter pill")
+            .center();
+        vcx.simulate_click(todos_pt, Modifiers::default());
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(vcx.debug_bounds("later-tab-count-In progress-1").is_some());
+        assert!(vcx.debug_bounds("later-tab-count-Archived-1").is_some());
+        assert!(vcx.debug_bounds("later-tab-count-Completed-1").is_none());
+
+        // Completed tab under To-dos filter renders empty state.
+        let completed_pt = vcx
+            .debug_bounds("later-tab-Completed")
+            .expect("Completed tab")
+            .center();
+        vcx.simulate_click(completed_pt, Modifiers::default());
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(vcx.debug_bounds("later-empty-state").is_some());
+
+        // Personal to-do composer: Shift+Enter inserts newline without submitting,
+        // Enter submits and closes composer, Escape cancels and discards draft.
+        let new_pt = vcx
+            .debug_bounds("later-new-todo")
+            .expect("New to-do button")
+            .center();
+        vcx.simulate_click(new_pt, Modifiers::default());
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        vcx.simulate_input("First line");
+        vcx.simulate_keystrokes("shift-enter");
+        vcx.simulate_input("Second line");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(
+                view.read(cx).creating_todo,
+                "Shift+Enter must keep the personal to-do composer open"
+            );
+            let val = view
+                .read(cx)
+                .todo_input
+                .as_ref()
+                .expect("todo_input")
+                .read(cx)
+                .value();
+            assert!(
+                val.contains('\n'),
+                "Shift+Enter must insert a newline in the to-do composer; got {val:?}"
+            );
+        });
+
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let v = view.read(cx);
+            assert!(
+                !v.creating_todo,
+                "Enter without Shift must submit and close the to-do composer"
+            );
+            assert!(
+                v.items
+                    .iter()
+                    .any(|it| it.is_personal_todo() && it.text == "First line\nSecond line"),
+                "Enter must add the personal to-do"
+            );
+        });
+
+        // Reopen composer, type draft, press Escape -> cancels and clears todo_input without adding.
+        vcx.simulate_click(new_pt, Modifiers::default());
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        vcx.simulate_input("Abandoned todo");
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let v = view.read(cx);
+            assert!(!v.creating_todo, "Escape must dismiss the to-do composer");
+            assert!(
+                v.todo_input.is_none(),
+                "Escape must discard todo_input draft state"
+            );
+            assert!(
+                !v.items.iter().any(|it| it.text == "Abandoned todo"),
+                "Escape must not submit the abandoned to-do"
+            );
+        });
     }
 }

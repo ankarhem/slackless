@@ -2600,6 +2600,12 @@ impl App {
                 canvas_search,
                 list_search,
             } = feature_views;
+            let app_handle = cx.entity();
+            let top_bar = TopBarView::new(&app_handle, &search, &preferences, cx);
+            let workspace_switcher = WorkspaceSwitcherView::new(sidebar.clone(), cx);
+            let tab_rail = TabRailView::new(sidebar.clone(), cx);
+            let channel_chrome = ChannelChromeView::new(&app_handle, sidebar.clone(), cx);
+            subscriptions.push(cx.observe_self(|this, cx| this.sync_chrome_sidebar(cx)));
             App {
                 fixtures,
                 bridge,
@@ -2619,6 +2625,10 @@ impl App {
                 .with_self(crate::bridge::SELF_STATE.read(&local)),
                 channel,
                 sidebar,
+                top_bar,
+                workspace_switcher,
+                tab_rail,
+                channel_chrome,
                 messages,
                 composer,
                 thread,
