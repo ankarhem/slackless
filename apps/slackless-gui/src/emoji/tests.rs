@@ -330,29 +330,53 @@ fn resolve_covers_standard_custom_aliases_tones_and_unknown() {
 fn search_ranking_query_normalization_and_frequent_tracking() {
     assert_eq!(normalize_emoji_query("  Thumbs Up  "), "thumbs_up");
 
-    // Catalog results come before custom emoji, and tone applies only to skin-capable matches.
-    let custom = ["wave_custom", "shipit"];
-    let results = search_emoji_choices("wave", 4, custom.iter().copied());
+    // Standard results come before custom emoji, and tone applies only to skin-capable matches.
+    let mut fixtures = crate::fixtures::load();
+    fixtures.custom_emoji.insert(
+        "wave_custom".into(),
+        crate::fixtures::EmojiImage::Url("https://example.com/wave_custom.png".into()),
+    );
+    let results = search_emoji_choices("wave", 4, &fixtures);
     assert!(results.len() >= 2);
     assert_eq!(results[0].name, "wave::skin-tone-4");
     assert_eq!(results[0].glyph.as_deref(), Some("👋\u{1F3FD}"));
-    let last = results.last().unwrap();
+    let last = results.last().expect("custom wave emoji");
     assert_eq!(last.name, "wave_custom");
     assert_eq!(last.glyph, None);
 
-    assert!(search_emoji_choices("zzz_no_match_zzz", 1, custom.iter().copied()).is_empty());
+    assert!(search_emoji_choices("zzz_no_match_zzz", 1, &fixtures).is_empty());
 
     // The crate's other names for an emoji find it too, after every shortcode match: its CLDR
     // name (`party popper`) or a GitHub shortcode (`facepalm`).
+    let mut empty_fx = crate::fixtures::load();
+    empty_fx.custom_emoji.clear();
+    empty_fx.custom_emoji_aliases.clear();
     let names = |query: &str| -> Vec<String> {
-        search_emoji_choices(query, 1, std::iter::empty())
+        search_emoji_choices(query, 1, &empty_fx)
             .into_iter()
             .map(|choice| choice.name)
             .collect()
     };
-    assert_eq!(names("party"), ["tada"]);
-    assert_eq!(names("facepalm"), ["face_palm"]);
-    assert_eq!(names("face")[0], "slightly_smiling_face");
+    let party = names("party");
+    let partying_ix = party
+        .iter()
+        .position(|n| n == "partying_face")
+        .expect("partying_face matches by shortcode");
+    let tada_ix = party
+        .iter()
+        .position(|n| n == "tada")
+        .expect("tada matches via CLDR party popper");
+    assert!(
+        partying_ix < tada_ix,
+        "direct shortcode match must rank before CLDR alias match: {party:?}"
+    );
+    assert!(names("facepalm").iter().any(|n| n == "face_palm"));
+    let face = names("face");
+    assert!(
+        face[0].starts_with("face"),
+        "prefix shortcode match must lead `face` search: {face:?}"
+    );
+    assert!(face.iter().any(|n| n == "slightly_smiling_face"));
 
     // `record_frequent` deduplicates toned names by base, moves to front, and caps at FREQUENT_MAX.
     let mut freq: Vec<String> = (0..FREQUENT_MAX).map(|i| format!("e{i}")).collect();
@@ -858,4 +882,219 @@ fn gif_picker_live_results_debounce_eviction_and_preset_filtering_work(
     assert_eq!(matches.len(), 1);
     assert_eq!(matches[0].0, "Dancing");
     assert_eq!(super::gifs::filter_gif_presets("").len(), 12);
+}
+
+#[test]
+fn search_emoji_choices_searches_full_slack_table_with_skin_tones() {
+    let mut fixtures = crate::fixtures::load();
+    fixtures.custom_emoji.clear();
+    fixtures.custom_emoji_aliases.clear();
+
+    // Non-catalog Slack standard emojis must all be searchable.
+    for (query, expected_glyph) in [
+        ("rotating_light", "🚨"),
+        ("heavy_plus_sign", "➕"),
+        ("one", "1\u{FE0F}\u{20E3}"),
+        ("melting_face", "🫠"),
+    ] {
+        let found = search_emoji_choices(query, 4, &fixtures);
+        let first = found
+            .first()
+            .unwrap_or_else(|| panic!("expected search match for {query:?}"));
+        assert_eq!(first.name, query, "non-skin-tone {query:?} keeps base name");
+        assert_eq!(first.glyph.as_deref(), Some(expected_glyph), "{query:?}");
+    }
+
+    // Skin-tone-capable non-catalog standard emoji receive the active tone.
+    let hand = search_emoji_choices("raised_back_of_hand", 4, &fixtures);
+    assert_eq!(
+        hand.first().map(|c| (c.name.as_str(), c.glyph.as_deref())),
+        Some(("raised_back_of_hand::skin-tone-4", Some("🤚🏽")))
+    );
+    let mage = search_emoji_choices("male_mage", 4, &fixtures);
+    assert_eq!(
+        mage.first().map(|c| (c.name.as_str(), c.glyph.as_deref())),
+        Some(("male_mage::skin-tone-4", Some("🧙🏽‍♂️")))
+    );
+}
+
+#[gpui::test]
+fn custom_emoji_aliases_preserve_glyph_and_skin_tone_in_search_and_custom_tab(
+    cx: &mut gpui::TestAppContext,
+) {
+    use std::sync::Arc;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let mut fixtures = crate::fixtures::load();
+    fixtures.skin_tone = 4;
+    fixtures
+        .custom_emoji_aliases
+        .insert("yes_hand".into(), "thumbsup".into());
+
+    // Search resolves custom alias of standard emoji with glyph & active skin tone.
+    let results = search_emoji_choices("yes_hand", 4, &fixtures);
+    assert_eq!(
+        results,
+        vec![EmojiChoice {
+            name: "yes_hand::skin-tone-4".into(),
+            glyph: Some("👍🏽".into()),
+        }]
+    );
+    assert_eq!(
+        search_emoji_choices("yes_hand", 1, &fixtures),
+        vec![EmojiChoice {
+            name: "yes_hand".into(),
+            glyph: Some("👍".into()),
+        }]
+    );
+
+    // Picker's Custom tab (`custom_choices`) also resolves custom aliases with glyph & skin tone.
+    let fx = Arc::new(fixtures);
+    let (_root, vcx) = cx.add_window_view(move |window, cx| {
+        let picker = EmojiPicker::new(fx, window, cx);
+        let custom: Vec<EmojiChoice> = picker.read(cx).custom_choices().collect();
+        assert!(
+            custom.contains(&EmojiChoice {
+                name: "yes_hand::skin-tone-4".into(),
+                glyph: Some("👍🏽".into()),
+            }),
+            "Custom tab must resolve custom alias with glyph and tone, got {custom:?}"
+        );
+        gpui_kit::base::Root::new(picker, window, cx)
+    });
+    vcx.run_until_parked();
+}
+
+#[gpui_kit::gpui::test]
+fn live_gif_picker_enter_ignores_stale_results_while_loading_and_never_runs_giphy(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use slackless_core::api::GifItem;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+    let mut fx = crate::fixtures::load();
+    fx.sample = false;
+    let fx = Arc::new(fx);
+
+    let events: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let ev_sub = events.clone();
+    let picker_slot: Rc<RefCell<Option<gpui_kit::Entity<EmojiPicker>>>> =
+        Rc::new(RefCell::new(None));
+    let picker_slot_in = picker_slot.clone();
+    let (_root, vcx) = cx.add_window_view(move |window, cx| {
+        let picker = EmojiPicker::new(fx, window, cx);
+        cx.subscribe(&picker, move |_, _, ev: &EmojiPickerEvent, _| {
+            let tag = match ev {
+                EmojiPickerEvent::Pick(c) => format!("pick:{}", c.name),
+                EmojiPickerEvent::PickGif(g) => format!("gif:{}", g.id),
+                EmojiPickerEvent::SearchGifs(q) => format!("search_gif:{q}"),
+                EmojiPickerEvent::RunGiphy(q) => format!("giphy:{q}"),
+                EmojiPickerEvent::ToneChanged(t) => format!("tone:{t}"),
+            };
+            ev_sub.borrow_mut().push(tag);
+        })
+        .detach();
+        *picker_slot_in.borrow_mut() = Some(picker.clone());
+        gpui_kit::base::Root::new(picker, window, cx)
+    });
+    let picker = picker_slot
+        .borrow_mut()
+        .take()
+        .expect("mounted EmojiPicker");
+
+    // Open live GIFs tab and load featured results for "".
+    vcx.update(|window, cx| {
+        picker.update(cx, |p, cx| p.open_tab(PickerTab::Gifs, true, window, cx));
+        picker.update(cx, |p, cx| {
+            p.set_gif_results(
+                "",
+                vec![GifItem {
+                    id: "featured_1".into(),
+                    title: "Featured".into(),
+                    url: "https://media.example/f.gif".into(),
+                    preview_url: "https://media.example/f_p.gif".into(),
+                    still_url: "https://media.example/f_s.gif".into(),
+                }],
+                cx,
+            );
+        });
+        let _ = window.draw(cx);
+    });
+    events.borrow_mut().clear();
+
+    // Type "cats": gif_loading becomes true while stale featured results are still in gif_results.
+    vcx.simulate_input("cats");
+    vcx.update(|_, cx| {
+        assert!(
+            picker.read(cx).gif_loading,
+            "typing a new query must enter gif_loading"
+        );
+    });
+
+    // Pressing Enter while loading flushes debounce (SearchGifs) once, cancels the pending timer,
+    // and MUST NOT pick stale featured GIF or RunGiphy.
+    vcx.simulate_keystrokes("enter");
+    vcx.executor().advance_clock(Duration::from_millis(250));
+    vcx.run_until_parked();
+    assert_eq!(
+        *events.borrow(),
+        vec!["search_gif:cats"],
+        "Enter while loading must flush SearchGifs once and never pick stale GIF or RunGiphy"
+    );
+    events.borrow_mut().clear();
+
+    // Pressing Enter again while still awaiting response (debounce already flushed) emits nothing.
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    assert!(
+        events.borrow().is_empty(),
+        "Enter while request already in flight must emit nothing, got {:?}",
+        events.borrow()
+    );
+
+    // After empty results arrive for "cats", Enter MUST NOT trigger offline RunGiphy fallback.
+    vcx.update(|window, cx| {
+        picker.update(cx, |p, cx| p.set_gif_results("cats", vec![], cx));
+        let _ = window.draw(cx);
+    });
+    events.borrow_mut().clear();
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    assert!(
+        events.borrow().is_empty(),
+        "Enter on empty live GIF results must emit no RunGiphy or PickGif, got {:?}",
+        events.borrow()
+    );
+
+    // When the 200ms debounce timer fires on its own, `gif_debounce` is cleared so pressing Enter
+    // while the request is still in flight does not emit a duplicate SearchGifs.
+    vcx.simulate_input("2");
+    vcx.executor().advance_clock(Duration::from_millis(250));
+    vcx.run_until_parked();
+    assert_eq!(
+        *events.borrow(),
+        vec!["search_gif:cats2"],
+        "debounce timer must emit SearchGifs once for updated query"
+    );
+    events.borrow_mut().clear();
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    assert!(
+        events.borrow().is_empty(),
+        "Enter after debounce timer has fired must not emit duplicate SearchGifs, got {:?}",
+        events.borrow()
+    );
 }

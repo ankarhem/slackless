@@ -464,6 +464,8 @@ pub(super) struct WorkspaceState {
     pub(super) marked_threads: HashMap<(ChannelId, Ts), Ts>,
     /// Live archive backfill progress snapshot for this workspace (`Event::BackfillProgress`).
     pub(super) backfill_progress: Option<slackless_core::WorkspaceBackfillProgress>,
+    /// Live mode: whether SQLite compaction (`VACUUM`) is currently running for this workspace.
+    pub(super) compacting_storage: bool,
     /// The notification levels its prefs set, read once for the messages that arrive while
     /// another workspace is shown (a shown snapshot carries its own); dropped on a sidebar or
     /// conversations update, which a changed level brings.

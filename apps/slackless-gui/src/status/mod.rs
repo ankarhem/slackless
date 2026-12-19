@@ -246,7 +246,9 @@ impl UserStatus {
             .unwrap_or_default()
             .trim()
             .trim_matches(':');
-        if text.is_empty() && emoji.is_empty() {
+        let expiration = profile.status_expiration.filter(|&ts| ts > 0);
+        let custom_expired = expiration.is_some_and(|ts| ts <= now_secs());
+        if (text.is_empty() && emoji.is_empty()) || custom_expired {
             if profile.huddle_state.as_deref() == Some("in_a_huddle") {
                 let exp = profile.huddle_state_expiration_ts.filter(|&ts| ts > 0);
                 if exp.is_none_or(|ts| ts > now_secs()) {
@@ -260,10 +262,6 @@ impl UserStatus {
                     });
                 }
             }
-            return None;
-        }
-        let expiration = profile.status_expiration.filter(|&ts| ts > 0);
-        if expiration.is_some_and(|ts| ts <= now_secs()) {
             return None;
         }
         let resolved_emoji = if emoji.is_empty() {

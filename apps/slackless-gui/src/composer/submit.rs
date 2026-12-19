@@ -48,6 +48,12 @@ pub(super) fn custom_schedule_text(doc: &Doc) -> Option<String> {
 }
 
 impl Composer {
+    fn clear_upload_warning(&mut self) {
+        if self.upload_warning.take().is_some() {
+            self.invalidate_layout_measure();
+        }
+    }
+
     /// Take the draft for sending: trimmed, and cleared from the composer. `None` when there
     /// is nothing to send.
     pub(super) fn take(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Doc> {
@@ -55,6 +61,7 @@ impl Composer {
         if doc.is_blank() {
             return None;
         }
+        self.clear_upload_warning();
         self.editor.load(Doc::default());
         self.reset(window, cx);
         self.changed(cx);
@@ -66,6 +73,9 @@ impl Composer {
             let files = std::mem::take(&mut self.attachments);
             let gif = self.pending_gif.take();
             let doc = self.take(window, cx);
+            self.clear_upload_warning();
+            self.selected_slash_target = None;
+            self.invalidate_layout_measure();
             let msg = compose_payload(doc.as_ref(), gif);
             cx.emit(ComposerEvent::SubmitWithFiles {
                 content: msg,
@@ -78,6 +88,9 @@ impl Composer {
             && let Some(gif) = self.pending_gif.take()
         {
             let doc = self.take(window, cx);
+            self.clear_upload_warning();
+            self.selected_slash_target = None;
+            self.invalidate_layout_measure();
             let msg = compose_payload(doc.as_ref(), Some(gif)).unwrap_or_default();
             cx.emit(ComposerEvent::Submit(msg));
             cx.notify();
@@ -87,6 +100,7 @@ impl Composer {
             return;
         };
         if self.edit_mode {
+            self.selected_slash_target = None;
             cx.emit(ComposerEvent::Submit(content(&doc)));
             return;
         }
@@ -116,6 +130,7 @@ impl Composer {
         cx: &mut Context<Self>,
     ) {
         if let Some(doc) = self.take(window, cx) {
+            self.selected_slash_target = None;
             let text = doc.to_mrkdwn();
             cx.emit(ComposerEvent::Schedule { text, when });
         }
@@ -127,5 +142,99 @@ impl Composer {
         if let Some(text) = custom_schedule_text(self.editor.doc()) {
             cx.emit(ComposerEvent::ScheduleCustom(text));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    use slackless_core::api::GifItem;
+
+    use super::super::{Composer, PendingAttachment, SelectedSlashTarget};
+
+    fn dummy_slash_target() -> SelectedSlashTarget {
+        SelectedSlashTarget {
+            name: "deploy".into(),
+            app_id: Some("A1".into()),
+            app_name: Some("DeployBot".into()),
+            is_builtin: false,
+        }
+    }
+
+    #[::gpui::test]
+    fn submit_clears_upload_warning_and_selected_slash_target_across_all_paths(
+        cx: &mut ::gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let fx = Arc::new(crate::fixtures::load());
+        let slot: Rc<RefCell<Option<::gpui::Entity<Composer>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let composer = Composer::new("Message #general".into(), fx, window, &mut *cx);
+            *slot_in.borrow_mut() = Some(composer.clone());
+            gpui_kit::base::Root::new(composer, window, cx)
+        });
+        let composer = slot.borrow_mut().take().expect("mounted Composer");
+
+        // 1. Plain draft send clears upload_warning (invalidating layout measure) and selected_slash_target.
+        vcx.update(|window, cx| {
+            composer.update(cx, |c, cx| {
+                c.editor.replace_all("hello team");
+                c.upload_warning = Some("Skipped huge.mov".into());
+                c.selected_slash_target = Some(dummy_slash_target());
+                c.needs_measure.set(false);
+                c.submit(window, cx);
+            });
+            let c = composer.read(cx);
+            assert!(c.upload_warning.is_none());
+            assert!(c.selected_slash_target.is_none());
+            assert!(c.needs_measure.get());
+        });
+
+        // 2. Attachment-only send (blank draft) clears upload_warning and selected_slash_target.
+        vcx.update(|window, cx| {
+            composer.update(cx, |c, cx| {
+                c.attachments.push(PendingAttachment::new(
+                    "note.txt".into(),
+                    b"hi".to_vec(),
+                    None,
+                ));
+                c.upload_warning = Some("Skipped huge.mov".into());
+                c.selected_slash_target = Some(dummy_slash_target());
+                c.needs_measure.set(false);
+                c.submit(window, cx);
+            });
+            let c = composer.read(cx);
+            assert!(c.upload_warning.is_none());
+            assert!(c.selected_slash_target.is_none());
+            assert!(c.needs_measure.get());
+        });
+
+        // 3. GIF-only send (blank draft) clears upload_warning and selected_slash_target.
+        vcx.update(|window, cx| {
+            composer.update(cx, |c, cx| {
+                c.pending_gif = Some(GifItem {
+                    id: "g1".into(),
+                    title: "Party".into(),
+                    still_url: "https://media.example/g1_s.gif".into(),
+                    preview_url: "https://media.example/g1_p.gif".into(),
+                    url: "https://media.example/g1.gif".into(),
+                });
+                c.upload_warning = Some("Skipped huge.mov".into());
+                c.selected_slash_target = Some(dummy_slash_target());
+                c.needs_measure.set(false);
+                c.submit(window, cx);
+            });
+            let c = composer.read(cx);
+            assert!(c.upload_warning.is_none());
+            assert!(c.selected_slash_target.is_none());
+            assert!(c.needs_measure.get());
+        });
     }
 }

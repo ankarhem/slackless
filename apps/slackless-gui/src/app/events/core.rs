@@ -1537,6 +1537,12 @@ impl App {
                     })
                     .collect();
                 crate::lists::set_record_comments(list_id, record_id, items, cx);
+                crate::lists::set_record_comment_target(
+                    list_id,
+                    record_id,
+                    crate::lists::derive_record_comment_target(list_id, messages),
+                    cx,
+                );
                 if !messages.is_empty() {
                     let (list_title, item_title) = self
                         .ws
@@ -2092,5 +2098,112 @@ mod tests {
         for &(label, conv, users, expected) in cases {
             assert_eq!(is_dm_with(&fx, conv, users), expected, "{label}");
         }
+    }
+
+    #[gpui_kit::gpui::test]
+    fn list_record_comments_event_populates_real_thread_target(cx: &mut gpui::TestAppContext) {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+        use std::rc::Rc;
+        use std::sync::{Arc, Mutex};
+
+        use gpui_kit::base::Root;
+        use slackless_core::auth::Session;
+        use slackless_core::store::Store;
+        use slackless_core::types::{ChannelId, Conversation, Message, Team, TeamId, Ts, UserId};
+        use slackless_core::{Event, SharedStore};
+
+        use super::{App, CoreBridge};
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+            crate::lists::clear_ui_store(cx);
+        });
+
+        let (bridge, handle) = cx.update(|cx| {
+            let mut store = Store::open_in_memory().expect("in-memory store");
+            let team_id = TeamId::from("T0TEST");
+            store
+                .upsert_team(
+                    &team_id,
+                    &Team {
+                        id: team_id.clone(),
+                        name: "Test".into(),
+                        domain: "test".into(),
+                        ..Default::default()
+                    },
+                )
+                .expect("upsert team");
+            store
+                .upsert_conversation(
+                    &team_id,
+                    &Conversation {
+                        id: ChannelId::from("C0GEN"),
+                        name: Some("general".into()),
+                        is_channel: true,
+                        is_member: true,
+                        ..Default::default()
+                    },
+                )
+                .expect("upsert channel");
+            let shared: SharedStore = Arc::new(Mutex::new(store));
+            let session = Session {
+                team_id,
+                user_id: UserId::from("U0ME"),
+                workspace_url: "https://test.slack.com".into(),
+                xoxc_token: "xoxc-test".into(),
+                d_cookie: "xoxd-test".into(),
+            };
+            CoreBridge::test_harness(session, shared, cx)
+        });
+
+        let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new_multi(Arc::new(fx), vec![bridge], window, cx);
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let _app = mounted.borrow_mut().take().expect("mounted App");
+        vcx.run_until_parked();
+
+        // Before Event::ListRecordComments, posting falls back to synthetic target.
+        vcx.update(|_, cx| {
+            assert_eq!(
+                crate::lists::resolve_record_comment_target("F0LIST9", "Rec42", cx),
+                (
+                    slackless_core::api::list_comment_channel_id("F0LIST9"),
+                    Ts::from("F0LIST9-Rec42"),
+                )
+            );
+        });
+
+        // After Event::ListRecordComments loads a real root, target resolves to (C_REAL, 1700.1).
+        vcx.update(|_, cx| {
+            handle.emit(
+                Event::ListRecordComments {
+                    list_id: "F0LIST9".into(),
+                    record_id: "Rec42".into(),
+                    messages: vec![Message {
+                        channel: Some(ChannelId::from("C_REAL")),
+                        ts: Ts::from("1700.1"),
+                        text: "Existing list comment".into(),
+                        ..Default::default()
+                    }],
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+
+        vcx.update(|_, cx| {
+            assert_eq!(
+                crate::lists::resolve_record_comment_target("F0LIST9", "Rec42", cx),
+                (ChannelId::from("C_REAL"), Ts::from("1700.1"))
+            );
+        });
     }
 }

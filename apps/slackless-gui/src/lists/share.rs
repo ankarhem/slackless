@@ -8,7 +8,9 @@ use std::rc::Rc;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::TextareaState;
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, Size, h_flex, v_flex,
+};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     App, AppContext as _, ClipboardItem, Div, Focusable as _, FontWeight, InteractiveElement as _,
@@ -192,7 +194,7 @@ pub(super) fn render_list_share_panel(
             cx,
         ),
         ListShareTab::Settings => {
-            render_settings_tab(list_key, meta.as_ref(), row_count, state, cx)
+            render_settings_tab(list_key, meta.as_ref(), row_count, state, is_fixture, cx)
         }
     };
 
@@ -564,6 +566,12 @@ fn render_share_tab(
                                     mutate_panel(
                                         &k_submit,
                                         |s| {
+                                            if !channels_added.is_empty() {
+                                                s.share_channels_seeded = true;
+                                            }
+                                            if !users_added.is_empty() {
+                                                s.share_editors_seeded = true;
+                                            }
                                             for ch in channels_added {
                                                 if !s.share_local_channels.contains(&ch) {
                                                     s.share_local_channels.push(ch);
@@ -619,7 +627,14 @@ fn render_access_tab(
             .when(!active, |b| b.outline())
             .with_size(Size::XSmall)
             .label(label)
+            .disabled(!is_fixture)
+            .when(!is_fixture, |b| {
+                b.tooltip("Change workspace-wide general access in Slack (Open in browser)")
+            })
             .on_click(move |_, window, cx| {
+                if !is_fixture {
+                    return;
+                }
                 mutate_panel(
                     &k,
                     |s| {
@@ -643,6 +658,7 @@ fn render_access_tab(
     }
     if editors.is_empty()
         && is_fixture
+        && !state.share_editors_seeded
         && let Some(u) = fixtures
             .people()
             .find(|u| !u.deleted && !u.is_bot && u.id != fixtures.self_user)
@@ -658,6 +674,7 @@ fn render_access_tab(
     }
     if channels.is_empty()
         && is_fixture
+        && !state.share_channels_seeded
         && let Some(ch) = fixtures.channels.first()
     {
         channels.push(ch.id.clone());
@@ -778,6 +795,7 @@ fn render_access_tab(
                             mutate_panel(
                                 &k_del,
                                 |s| {
+                                    s.share_editors_seeded = true;
                                     s.share_local_editors.retain(|u| u != &target);
                                     s.share_status = Some((
                                         false,
@@ -851,6 +869,7 @@ fn render_access_tab(
                                 mutate_panel(
                                     &k_del,
                                     |s| {
+                                        s.share_channels_seeded = true;
                                         s.share_local_channels.retain(|c| c != &target);
                                         s.share_status = Some((
                                             false,
@@ -903,6 +922,13 @@ fn render_access_tab(
                         .text_color(theme.muted_foreground)
                         .child(gen_desc),
                 )
+                .when(!is_fixture, |col| {
+                    col.child(
+                        div().text_xs().text_color(theme.muted_foreground).child(
+                            "Change workspace-wide general access in Slack (Open in browser).",
+                        ),
+                    )
+                })
                 .child(
                     h_flex()
                         .flex_wrap()
@@ -921,6 +947,7 @@ fn render_settings_tab(
     meta: Option<&ListMeta>,
     row_count: usize,
     state: &ListPanelState,
+    is_fixture: bool,
     cx: &App,
 ) -> Div {
     let theme = cx.theme();
@@ -954,24 +981,27 @@ fn render_settings_tab(
                         .debug_selector(|| format!("list-limit-share-{list_key}"))
                         .items_center()
                         .gap_1p5()
-                        .cursor_pointer()
+                        .when(is_fixture, |row| row.cursor_pointer())
+                        .when(!is_fixture, |row| row.opacity(0.55))
                         .text_xs()
                         .text_color(theme.foreground)
-                        .on_click(move |_, window, cx| {
-                            mutate_panel(
-                                &k_limit,
-                                |s| {
-                                    s.share_limit_sharing = !s.share_limit_sharing;
-                                    let msg = if s.share_limit_sharing {
-                                        "Sharing limited to list owners only.".to_owned()
-                                    } else {
-                                        "Editors can share this list with others.".to_owned()
-                                    };
-                                    s.share_status = Some((false, msg));
-                                },
-                                window,
-                                cx,
-                            );
+                        .when(is_fixture, |row| {
+                            row.on_click(move |_, window, cx| {
+                                mutate_panel(
+                                    &k_limit,
+                                    |s| {
+                                        s.share_limit_sharing = !s.share_limit_sharing;
+                                        let msg = if s.share_limit_sharing {
+                                            "Sharing limited to list owners only.".to_owned()
+                                        } else {
+                                            "Editors can share this list with others.".to_owned()
+                                        };
+                                        s.share_status = Some((false, msg));
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            })
                         })
                         .child(
                             Icon::new(if state.share_limit_sharing {
@@ -990,6 +1020,14 @@ fn render_settings_tab(
                         )
                         .child("Limit sharing (owners only)"),
                 )
+                .when(!is_fixture, |col| {
+                    col.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("Change in Slack (Open in browser)."),
+                    )
+                })
                 .child(div().text_xs().text_color(theme.muted_foreground).child(
                     if state.share_limit_sharing {
                         "Only list owners can change permissions or invite new channels and people."

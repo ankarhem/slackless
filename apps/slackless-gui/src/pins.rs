@@ -14,15 +14,16 @@ use std::sync::Arc;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_flex};
+use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
-    App, Div, FontWeight, InteractiveElement as _, ParentElement as _,
+    App, Div, FontWeight, InteractiveElement as _, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use slackless_core::types::{ChannelId, Message};
 
 use crate::actions::{ActionHandler, MessageAction};
 use crate::fixtures::Fixtures;
-use crate::messages::{LinkHandler, message_row_in_thread};
+use crate::messages::{LinkHandler, LinkTarget, message_row_in_thread};
 use crate::tab_views::{Loaded, state_line};
 
 /// At most this many fixture pins per conversation.
@@ -60,10 +61,45 @@ pub fn pinned<'a>(fixtures: &'a Fixtures, channel: &ChannelId) -> Vec<&'a Messag
 /// pinned message row.
 pub type PinActionHandler = Rc<dyn Fn(Message, MessageAction, &mut Window, &mut App)>;
 
-/// The pinned-messages panel titled `label`: the pinned messages (oldest first) once
+fn pin_jump_url(fixtures: &Fixtures, channel: &ChannelId, message: &Message) -> Option<String> {
+    if let Some(url) = message
+        .permalink
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+    {
+        return Some(url.to_owned());
+    }
+    let channel = if !channel.as_str().is_empty() {
+        channel
+    } else if let Some(ch) = message.channel.as_ref().filter(|c| !c.as_str().is_empty()) {
+        ch
+    } else {
+        message.pinned_to.iter().find(|c| !c.as_str().is_empty())?
+    };
+    if message.is_thread_reply()
+        && let Some(thread_ts) = message.thread_ts.as_ref()
+    {
+        if let Some(team) = fixtures.own_team() {
+            return Some(crate::actions::thread_permalink(
+                team,
+                channel,
+                thread_ts,
+                &message.ts,
+            ));
+        }
+        let base = crate::actions::permalink(fixtures, channel, &message.ts);
+        return Some(format!("{base}?thread_ts={thread_ts}&cid={channel}"));
+    }
+    Some(crate::actions::permalink(fixtures, channel, &message.ts))
+}
+
+/// The pinned-messages panel for `channel` titled `label`: the pinned messages (oldest first) once
 /// loaded, else a loading or error line; `on_close` closes it.
+#[allow(clippy::too_many_arguments)]
 pub fn pins_panel(
     fixtures: &Arc<Fixtures>,
+    channel: &ChannelId,
     pins: Option<&Loaded<Message>>,
     label: &str,
     on_close: impl Fn(&mut Window, &mut App) + 'static,
@@ -84,7 +120,43 @@ pub fn pins_panel(
                 },
             ) as ActionHandler
         });
-        let card_selector = format!("pin-card-{}", message.ts.as_str());
+        let ts_str = message.ts.as_str();
+        let jump_btn = on_link
+            .as_ref()
+            .zip(pin_jump_url(fixtures, channel, message))
+            .map(|(link_cb, url)| {
+                let link_cb = Rc::clone(link_cb);
+                let jump_id = SharedString::from(format!("pins-jump-{ts_str}"));
+                let jump_sel = jump_id.clone();
+                Button::new(jump_id)
+                    .debug_selector(move || jump_sel.to_string())
+                    .ghost()
+                    .with_size(Size::XSmall)
+                    .label("Jump")
+                    .tooltip("Jump to message")
+                    .on_click(move |_, window, cx| {
+                        link_cb(LinkTarget::Url(url.clone().into()), window, cx);
+                    })
+            });
+        let unpin_btn = on_action.as_ref().map(|action_cb| {
+            let action_cb = Rc::clone(action_cb);
+            let mut unpin_msg = message.clone();
+            if !channel.as_str().is_empty() && !unpin_msg.pinned_to.contains(channel) {
+                unpin_msg.pinned_to.push(channel.clone());
+            }
+            let unpin_id = SharedString::from(format!("pins-unpin-{ts_str}"));
+            let unpin_sel = unpin_id.clone();
+            Button::new(unpin_id)
+                .debug_selector(move || unpin_sel.to_string())
+                .ghost()
+                .with_size(Size::XSmall)
+                .label("Unpin")
+                .tooltip("Remove from pinned items")
+                .on_click(move |_, window, cx| {
+                    action_cb(unpin_msg.clone(), MessageAction::TogglePin, window, cx);
+                })
+        });
+        let card_selector = format!("pin-card-{ts_str}");
         v_flex()
             .debug_selector(move || card_selector.clone())
             .mx_3()
@@ -95,12 +167,28 @@ pub fn pins_panel(
             .child(
                 h_flex()
                     .px_3()
-                    .gap_1()
                     .items_center()
-                    .text_xs()
-                    .text_color(muted)
-                    .child(Icon::new(IconName::Pin).text_color(muted).size(px(12.)))
-                    .child("Pinned"),
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(Icon::new(IconName::Pin).text_color(muted).size(px(12.)))
+                            .child("Pinned"),
+                    )
+                    .when(jump_btn.is_some() || unpin_btn.is_some(), |bar| {
+                        bar.child(
+                            h_flex()
+                                .flex_none()
+                                .items_center()
+                                .gap_1()
+                                .children(jump_btn)
+                                .children(unpin_btn),
+                        )
+                    }),
             )
             .child(message_row_in_thread(
                 fixtures,
@@ -200,6 +288,7 @@ mod tests {
             fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
                 pins_panel(
                     &self.fixtures,
+                    &ChannelId::from("C0OPS"),
                     Some(&self.pins),
                     "#ops",
                     |_, _| {},
@@ -237,8 +326,6 @@ mod tests {
     ) {
         use gpui::{AppContext as _, Context, IntoElement, Modifiers, Render, point};
         use slackless_core::types::UserId;
-
-        use crate::messages::LinkTarget;
 
         cx.update(gpui_kit::init);
         let fixtures = Arc::new(crate::fixtures::load());
@@ -278,6 +365,7 @@ mod tests {
             fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
                 pins_panel(
                     &self.fixtures,
+                    &ChannelId::from("C0OPS"),
                     Some(&self.pins),
                     "#ops",
                     |_, _| {},
@@ -330,6 +418,252 @@ mod tests {
                 LinkTarget::Channel(ChannelId::from("C0ENG")),
                 LinkTarget::Url("https://example.com/runbook".into()),
             ]
+        );
+    }
+
+    #[gpui_kit::gpui::test]
+    fn pins_panel_unpin_and_jump_actions_fire_callbacks(cx: &mut gpui::TestAppContext) {
+        use gpui::{AppContext as _, Context, IntoElement, Modifiers, Render};
+
+        cx.update(gpui_kit::init);
+        let fixtures = Arc::new(crate::fixtures::load());
+        let ch = fixtures.channels[0].id.clone();
+        let label = format!(
+            "#{}",
+            fixtures.channels[0].name.as_deref().unwrap_or("general")
+        );
+        let root_msg: Message = serde_json::from_str(
+            r#"{
+              "ts": "1700000300.000100",
+              "user": "U0ALICE",
+              "text": "Important release checklist"
+            }"#,
+        )
+        .expect("parse pinned root message");
+        let mut reply_msg: Message = serde_json::from_str(
+            r#"{
+              "ts": "1700000300.000200",
+              "thread_ts": "1700000300.000100",
+              "user": "U0ALICE",
+              "text": "Follow-up note"
+            }"#,
+        )
+        .expect("parse pinned reply message");
+        reply_msg.channel = Some(ch.clone());
+
+        let actions: Rc<RefCell<Vec<(Message, MessageAction)>>> = Rc::new(RefCell::new(Vec::new()));
+        let actions_in = Rc::clone(&actions);
+        let on_action: PinActionHandler = Rc::new(move |msg, act, _, _| {
+            actions_in.borrow_mut().push((msg, act));
+        });
+
+        let links: Rc<RefCell<Vec<LinkTarget>>> = Rc::new(RefCell::new(Vec::new()));
+        let links_in = Rc::clone(&links);
+        let on_link: LinkHandler = Rc::new(move |target, _, _| {
+            links_in.borrow_mut().push(target);
+        });
+
+        struct Host {
+            fixtures: Arc<Fixtures>,
+            channel: ChannelId,
+            pins: Loaded<Message>,
+            label: String,
+            on_action: PinActionHandler,
+            on_link: LinkHandler,
+        }
+        impl Render for Host {
+            fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                pins_panel(
+                    &self.fixtures,
+                    &self.channel,
+                    Some(&self.pins),
+                    &self.label,
+                    |_, _| {},
+                    Some(Rc::clone(&self.on_action)),
+                    Some(Rc::clone(&self.on_link)),
+                    cx,
+                )
+            }
+        }
+
+        let fx_in = fixtures.clone();
+        let ch_in = ch.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let host = cx.new(|_| Host {
+                fixtures: fx_in,
+                channel: ch_in,
+                pins: Ok(vec![root_msg, reply_msg]),
+                label,
+                on_action,
+                on_link,
+            });
+            gpui_kit::base::Root::new(host, window, cx)
+        });
+        vcx.run_until_parked();
+
+        // Clicking Unpin dispatches MessageAction::TogglePin with the channel marked in pinned_to.
+        let unpin_pt = vcx
+            .debug_bounds("pins-unpin-1700000300.000100")
+            .expect("Unpin button rendered")
+            .center();
+        vcx.simulate_click(unpin_pt, Modifiers::default());
+        vcx.run_until_parked();
+        {
+            let fired = actions.borrow();
+            assert_eq!(fired.len(), 1, "Unpin must dispatch exactly one action");
+            assert_eq!(fired[0].0.ts.as_str(), "1700000300.000100");
+            assert!(
+                fired[0].0.pinned_to.contains(&ch),
+                "Unpin must carry the pinned channel so TogglePin unpins instead of re-pinning"
+            );
+            assert!(matches!(fired[0].1, MessageAction::TogglePin));
+        }
+
+        // Clicking Jump dispatches LinkTarget::Url with the Slack permalink for both root & reply.
+        let jump_root_pt = vcx
+            .debug_bounds("pins-jump-1700000300.000100")
+            .expect("Root Jump button rendered")
+            .center();
+        vcx.simulate_click(jump_root_pt, Modifiers::default());
+        let jump_reply_pt = vcx
+            .debug_bounds("pins-jump-1700000300.000200")
+            .expect("Reply Jump button rendered")
+            .center();
+        vcx.simulate_click(jump_reply_pt, Modifiers::default());
+        vcx.run_until_parked();
+
+        let jumped = links.borrow();
+        assert_eq!(
+            jumped.len(),
+            2,
+            "Jump buttons must dispatch navigation links"
+        );
+        let expected_root_suffix = format!("/archives/{ch}/p1700000300000100");
+        let expected_reply_suffix =
+            format!("/archives/{ch}/p1700000300000200?thread_ts=1700000300.000100&cid={ch}");
+        assert!(
+            matches!(&jumped[0], LinkTarget::Url(url) if url.ends_with(&expected_root_suffix)),
+            "expected root permalink ending with {expected_root_suffix:?}, got {:?}",
+            jumped[0]
+        );
+        assert!(
+            matches!(&jumped[1], LinkTarget::Url(url) if url.ends_with(&expected_reply_suffix)),
+            "expected thread reply permalink ending with {expected_reply_suffix:?}, got {:?}",
+            jumped[1]
+        );
+    }
+
+    #[gpui_kit::gpui::test]
+    fn pins_panel_scopes_jump_and_unpin_to_exact_channel_on_label_collision(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{AppContext as _, Context, IntoElement, Modifiers, Render};
+
+        cx.update(gpui_kit::init);
+        let fixtures = Arc::new(crate::fixtures::load());
+        // Public channel exists with this name, while the open Pins panel belongs to a distinct DM
+        // whose display label collides with that channel name.
+        let colliding_public_ch = fixtures.channels[0].id.clone();
+        let colliding_label = fixtures.channels[0]
+            .name
+            .clone()
+            .unwrap_or_else(|| "general".to_owned());
+        let dm_ch = ChannelId::from("D0COLLIDE");
+        assert_ne!(dm_ch, colliding_public_ch);
+
+        let pin_msg: Message = serde_json::from_str(
+            r#"{
+              "ts": "1700000400.000100",
+              "user": "U0ALICE",
+              "text": "DM pin without message.channel or pinned_to"
+            }"#,
+        )
+        .expect("parse dm pin");
+        assert!(pin_msg.channel.is_none());
+        assert!(pin_msg.pinned_to.is_empty());
+
+        let actions: Rc<RefCell<Vec<(Message, MessageAction)>>> = Rc::new(RefCell::new(Vec::new()));
+        let actions_in = Rc::clone(&actions);
+        let on_action: PinActionHandler = Rc::new(move |msg, act, _, _| {
+            actions_in.borrow_mut().push((msg, act));
+        });
+
+        let links: Rc<RefCell<Vec<LinkTarget>>> = Rc::new(RefCell::new(Vec::new()));
+        let links_in = Rc::clone(&links);
+        let on_link: LinkHandler = Rc::new(move |target, _, _| {
+            links_in.borrow_mut().push(target);
+        });
+
+        struct Host {
+            fixtures: Arc<Fixtures>,
+            channel: ChannelId,
+            pins: Loaded<Message>,
+            label: String,
+            on_action: PinActionHandler,
+            on_link: LinkHandler,
+        }
+        impl Render for Host {
+            fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                pins_panel(
+                    &self.fixtures,
+                    &self.channel,
+                    Some(&self.pins),
+                    &self.label,
+                    |_, _| {},
+                    Some(Rc::clone(&self.on_action)),
+                    Some(Rc::clone(&self.on_link)),
+                    cx,
+                )
+            }
+        }
+
+        let fx_in = fixtures.clone();
+        let dm_in = dm_ch.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let host = cx.new(|_| Host {
+                fixtures: fx_in,
+                channel: dm_in,
+                pins: Ok(vec![pin_msg]),
+                label: colliding_label,
+                on_action,
+                on_link,
+            });
+            gpui_kit::base::Root::new(host, window, cx)
+        });
+        vcx.run_until_parked();
+
+        let jump_pt = vcx
+            .debug_bounds("pins-jump-1700000400.000100")
+            .expect("Jump button rendered")
+            .center();
+        vcx.simulate_click(jump_pt, Modifiers::default());
+        let unpin_pt = vcx
+            .debug_bounds("pins-unpin-1700000400.000100")
+            .expect("Unpin button rendered")
+            .center();
+        vcx.simulate_click(unpin_pt, Modifiers::default());
+        vcx.run_until_parked();
+
+        let expected_suffix = format!("/archives/{dm_ch}/p1700000400000100");
+        assert!(
+            matches!(
+                links.borrow().as_slice(),
+                [LinkTarget::Url(url)] if url.ends_with(&expected_suffix)
+            ),
+            "Jump must target exact channel {dm_ch}, not colliding {colliding_public_ch}; got {:?}",
+            links.borrow()
+        );
+        let fired = actions.borrow();
+        assert_eq!(fired.len(), 1);
+        assert!(matches!(fired[0].1, MessageAction::TogglePin));
+        assert!(
+            fired[0].0.pinned_to.contains(&dm_ch),
+            "Unpin must carry exact channel {dm_ch}, got {:?}",
+            fired[0].0.pinned_to
+        );
+        assert!(
+            !fired[0].0.pinned_to.contains(&colliding_public_ch),
+            "Unpin must not guess colliding public channel {colliding_public_ch}"
         );
     }
 }

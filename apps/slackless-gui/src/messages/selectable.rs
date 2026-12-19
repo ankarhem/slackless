@@ -46,12 +46,24 @@ struct PaneParagraphEntry {
     alive: Weak<()>,
 }
 
+struct PaneHitboxEntry {
+    depth: usize,
+    hitbox: Hitbox,
+    last_seen_gen: u64,
+}
+
 const INITIAL_PRUNE_THRESHOLD: usize = 256;
 
 struct WindowPaneSelection {
     active_pane: SelectionPaneId,
     inactive_scope: TextSelectionScopeId,
     entries: HashMap<EntityId, PaneParagraphEntry>,
+    /// Per-pane `(nesting_depth, hitbox, last_seen_gen)` recorded during prepaint so a nested
+    /// [`with_selection_pane`] never lets its outer ancestor steal activation on capture, and
+    /// closed ephemeral panes (e.g. `ImageViewer`) are pruned once they stop prepainting.
+    pane_hitboxes: HashMap<SelectionPaneId, PaneHitboxEntry>,
+    prepaint_gen: u64,
+    in_prepaint: bool,
     next_prune_at: usize,
 }
 
@@ -61,6 +73,9 @@ impl WindowPaneSelection {
             active_pane: SelectionPaneId::default(),
             inactive_scope: TextSelectionScopeId::new(),
             entries: HashMap::new(),
+            pane_hitboxes: HashMap::new(),
+            prepaint_gen: 0,
+            in_prepaint: false,
             next_prune_at: INITIAL_PRUNE_THRESHOLD,
         }
     }
@@ -73,9 +88,18 @@ impl WindowPaneSelection {
         false
     }
 
+    fn prune_stale_pane_hitboxes(&mut self) {
+        let current_gen = self.prepaint_gen;
+        self.pane_hitboxes
+            .retain(|_, entry| entry.last_seen_gen == current_gen);
+    }
+
     fn prune_now(&mut self) {
         self.entries
             .retain(|_, entry| entry.alive.upgrade().is_some());
+        if !self.in_prepaint {
+            self.prune_stale_pane_hitboxes();
+        }
         self.next_prune_at = (self.entries.len().saturating_mul(2)).max(INITIAL_PRUNE_THRESHOLD);
     }
 }
@@ -131,6 +155,64 @@ fn with_pane_stack<T>(
     }
 }
 
+fn ensure_window_selection(window_id: WindowId, cx: &mut App) {
+    if !cx.has_global::<PaneSelectionRegistry>() {
+        cx.set_global(PaneSelectionRegistry::default());
+    }
+    let is_new = !cx
+        .global::<PaneSelectionRegistry>()
+        .windows
+        .contains_key(&window_id);
+    if is_new {
+        let live: Vec<WindowId> = cx.windows().into_iter().map(|w| w.window_id()).collect();
+        let registry = cx.global_mut::<PaneSelectionRegistry>();
+        registry
+            .windows
+            .retain(|id, _| *id == window_id || live.contains(id));
+        registry
+            .stacks
+            .retain(|id, _| *id == window_id || live.contains(id));
+        registry
+            .windows
+            .entry(window_id)
+            .or_insert_with(WindowPaneSelection::new);
+    }
+}
+
+fn record_pane_hitbox(window_id: WindowId, pane: SelectionPaneId, hitbox: Hitbox, cx: &mut App) {
+    ensure_window_selection(window_id, cx);
+    let registry = cx.global_mut::<PaneSelectionRegistry>();
+    let depth = registry.stacks.get(&window_id).map_or(0, Vec::len);
+    if let Some(win) = registry.windows.get_mut(&window_id) {
+        if !win.in_prepaint {
+            win.in_prepaint = true;
+            win.prepaint_gen = win.prepaint_gen.wrapping_add(1);
+        }
+        let last_seen_gen = win.prepaint_gen;
+        win.pane_hitboxes.insert(
+            pane,
+            PaneHitboxEntry {
+                depth,
+                hitbox,
+                last_seen_gen,
+            },
+        );
+    }
+}
+
+fn finish_pane_prepaint(window_id: WindowId, cx: &mut App) {
+    if cx.has_global::<PaneSelectionRegistry>()
+        && let Some(win) = cx
+            .global_mut::<PaneSelectionRegistry>()
+            .windows
+            .get_mut(&window_id)
+        && win.in_prepaint
+    {
+        win.in_prepaint = false;
+        win.prune_stale_pane_hitboxes();
+    }
+}
+
 fn register_pane_paragraph(
     handle: &TextSelectionHandle,
     hitbox: &Hitbox,
@@ -144,11 +226,13 @@ fn register_pane_paragraph(
         return None;
     }
     let window_id = window.window_handle().window_id();
-    let registry = cx.global_mut::<PaneSelectionRegistry>();
-    let pane = registry
+    let pane = cx
+        .global::<PaneSelectionRegistry>()
         .stacks
         .get(&window_id)
         .and_then(|stack| stack.last().copied())?;
+    ensure_window_selection(window_id, cx);
+    let registry = cx.global_mut::<PaneSelectionRegistry>();
     let win = registry
         .windows
         .entry(window_id)
@@ -173,16 +257,25 @@ fn register_pane_paragraph(
 }
 
 fn activate_selection_pane(pane: SelectionPaneId, window: &mut Window, cx: &mut App) {
-    if !cx.has_global::<PaneSelectionRegistry>() {
-        cx.set_global(PaneSelectionRegistry::default());
-    }
     let window_id = window.window_handle().window_id();
+    ensure_window_selection(window_id, cx);
     let updates = {
         let registry = cx.global_mut::<PaneSelectionRegistry>();
         let win = registry
             .windows
             .entry(window_id)
             .or_insert_with(WindowPaneSelection::new);
+        // When selection panes are nested, capture-phase fires outer-to-inner; let the innermost
+        // hovered pane own activation so an outer ancestor never clears the inner pane's selection.
+        if let Some(my_depth) = win.pane_hitboxes.get(&pane).map(|entry| entry.depth)
+            && win.pane_hitboxes.iter().any(|(&other, other_entry)| {
+                other != pane
+                    && other_entry.depth > my_depth
+                    && other_entry.hitbox.is_hovered(window)
+            })
+        {
+            return;
+        }
         if win.active_pane == pane {
             return;
         }
@@ -260,7 +353,9 @@ impl<E: Element> Element for SelectionPaneMarker<E> {
         cx: &mut App,
     ) -> Self::PrepaintState {
         let window_id = window.window_handle().window_id();
+        let pane_hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         with_pane_stack(window_id, self.pane, cx, |cx| {
+            record_pane_hitbox(window_id, self.pane, pane_hitbox, cx);
             self.element
                 .prepaint(id, inspector_id, bounds, request_layout, window, cx)
         })
@@ -277,6 +372,7 @@ impl<E: Element> Element for SelectionPaneMarker<E> {
         cx: &mut App,
     ) {
         let window_id = window.window_handle().window_id();
+        finish_pane_prepaint(window_id, cx);
         with_pane_stack(window_id, self.pane, cx, |cx| {
             self.element.paint(
                 id,
@@ -337,7 +433,8 @@ pub(super) struct SelectableParagraph {
     pub(super) code_border: Hsla,
     /// App chips' icon slots ([`APP_ICON_SLOT`]): text offsets the icons are painted at.
     pub(super) icons: Vec<usize>,
-    /// Visual-only placeholder byte ranges (e.g. unresolved-mention pills) omitted from copied text.
+    /// Visual-only placeholder byte ranges (e.g. app-chip icon slots and unresolved-mention pills)
+    /// omitted from copied text.
     pub(super) omitted: Vec<Range<usize>>,
 }
 
@@ -386,8 +483,8 @@ impl SelectableParagraph {
             };
             if wash == theme.link_wash && text.get(span.clone()) == Some(APP_ICON_SLOT) {
                 icons.push(span.start);
-            }
-            if wash == theme.unresolved_mention_wash
+                omitted.push(span.clone());
+            } else if wash == theme.unresolved_mention_wash
                 && text.get(span.clone()) == Some(UNRESOLVED_MENTION_PLACEHOLDER)
             {
                 omitted.push(span.clone());
@@ -597,14 +694,7 @@ impl SelectableParagraph {
         color: Hsla,
         window: &mut Window,
     ) {
-        let (Some(start), Some(end)) = (
-            layout.position_for_index(range.start),
-            layout.position_for_index(range.end),
-        ) else {
-            return;
-        };
-        let line_height = layout.line_height();
-        for bounds in Self::span_quads(start, end, layout.bounds(), line_height) {
+        for bounds in self.range_quads(layout, range) {
             let underline = Bounds::new(
                 Point::new(bounds.origin.x, bounds.bottom() - px(4.)),
                 gpui_kit::gpui::Size::new(bounds.size.width, px(1.)),
@@ -1085,7 +1175,10 @@ impl Element for SelectableParagraph {
     ) {
         let layout = self.styled.layout().clone();
         #[cfg(test)]
-        super::tests::record_painted_paragraph(&self.text, &layout);
+        {
+            super::tests::record_painted_paragraph(&self.text, &layout);
+            word_bounds_tests::record_local_layout(&self.text, &layout);
+        }
         let projection = handle.update_runs(
             &[
                 TextSelectionRun::new(self.text.clone(), layout.clone(), bounds)
@@ -1154,14 +1247,15 @@ impl Element for SelectableParagraph {
         // Guard `index_for_position` behind `!self.links.is_empty()` and a fast `bounds.contains`
         // check, and compute the hovered link index once for both cursor style and `paint_links`.
         let mouse_pos = window.mouse_position();
-        let hovered_link = if !self.links.is_empty() && bounds.contains(&mouse_pos) {
-            layout
-                .index_for_position(mouse_pos)
-                .ok()
-                .and_then(|ix| self.links.iter().position(|(range, _)| range.contains(&ix)))
-        } else {
-            None
-        };
+        let hovered_link =
+            if !self.links.is_empty() && bounds.contains(&mouse_pos) && hitbox.is_hovered(window) {
+                layout
+                    .index_for_position(mouse_pos)
+                    .ok()
+                    .and_then(|ix| self.links.iter().position(|(range, _)| range.contains(&ix)))
+            } else {
+                None
+            };
         if hovered_link.is_none() {
             window.set_cursor_style(CursorStyle::IBeam, hitbox);
         }
@@ -1218,6 +1312,15 @@ mod word_bounds_tests {
     use gpui_kit::gpui;
 
     use super::{extract_copied_text, word_range_bounded};
+
+    thread_local! {
+        static LOCAL_LAYOUTS: std::cell::RefCell<Vec<(gpui::SharedString, gpui::TextLayout)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn record_local_layout(text: &gpui::SharedString, layout: &gpui::TextLayout) {
+        LOCAL_LAYOUTS.with(|layouts| layouts.borrow_mut().push((text.clone(), layout.clone())));
+    }
 
     #[test]
     fn extract_copied_text_omits_unresolved_mention_placeholder() {
@@ -1410,5 +1513,377 @@ mod word_bounds_tests {
         let (_view, vcx) = cx.add_window_view(move |_, _| Probe(ran_in_prepaint));
         vcx.run_until_parked();
         assert!(ran.get(), "prepaint probe must have executed");
+    }
+
+    #[gpui::test]
+    fn extract_copied_text_omits_app_icon_slot_spaces(cx: &mut gpui::TestAppContext) {
+        use gpui::{ElementId, SharedString, TextRun};
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let slot = super::APP_ICON_SLOT;
+        let prefix = "See ";
+        let label = "PROJ-42";
+        let full = format!("{prefix}{slot}{label}");
+
+        let (omitted, icons) = cx.update(|cx| {
+            let theme = super::RunTheme::body(cx, "app-chip-test".into(), 0, None);
+            let run = |len: usize, bg| TextRun {
+                len,
+                font: theme.base_font.clone(),
+                color: theme.foreground,
+                background_color: bg,
+                underline: None,
+                strikethrough: None,
+            };
+            let runs = vec![
+                run(prefix.len(), None),
+                run(slot.len(), Some(theme.link_wash)),
+                run(label.len(), Some(theme.link_wash)),
+            ];
+            let para = super::SelectableParagraph::new(
+                ElementId::Name("app-chip-para".into()),
+                SharedString::from(full.clone()),
+                runs,
+                Vec::new(),
+                0,
+                &theme,
+            );
+            (para.omitted, para.icons)
+        });
+
+        assert_eq!(icons, vec![prefix.len()]);
+        assert_eq!(omitted, vec![prefix.len()..prefix.len() + slot.len()]);
+        assert_eq!(
+            extract_copied_text(&full, 0..full.len(), &omitted),
+            "See PROJ-42",
+            "copying an app link chip must omit the five invisible APP_ICON_SLOT spaces"
+        );
+        assert!(
+            !extract_copied_text(&full, 0..full.len(), &omitted).contains('\u{a0}'),
+            "copied text must not leak any non-breaking space from APP_ICON_SLOT"
+        );
+    }
+
+    #[gpui::test]
+    fn closed_windows_are_pruned_from_pane_selection_registry(cx: &mut gpui::TestAppContext) {
+        use gpui::{Context, IntoElement, Render, Styled as _, Window, div, px};
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        struct PaneWindow(super::SelectionPaneId);
+        impl Render for PaneWindow {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                super::with_selection_pane(self.0, div().w(px(80.)).h(px(40.)))
+            }
+        }
+
+        let pane1 = super::SelectionPaneId::new();
+        let (_v1, vcx1) = cx.add_window_view(move |_, _| PaneWindow(pane1));
+        vcx1.run_until_parked();
+        let (win1_id, has_win1) = vcx1.update(|window, cx| {
+            let _ = window.draw(cx);
+            let id = window.window_handle().window_id();
+            let tracked = cx
+                .global::<super::PaneSelectionRegistry>()
+                .windows
+                .contains_key(&id);
+            (id, tracked)
+        });
+        assert!(has_win1, "window 1 must be tracked after prepaint");
+
+        // Close window 1 (last use of `vcx1` releases the mutable borrow on `cx`).
+        vcx1.update(|window, _| window.remove_window());
+        cx.run_until_parked();
+
+        // Opening and drawing window 2 triggers insertion of a new WindowId and prunes window 1.
+        let pane2 = super::SelectionPaneId::new();
+        let (_v2, vcx2) = cx.add_window_view(move |_, _| PaneWindow(pane2));
+        vcx2.run_until_parked();
+        let (still_has_win1, has_win2) = vcx2.update(|window, cx| {
+            let _ = window.draw(cx);
+            let win2_id = window.window_handle().window_id();
+            let registry = cx.global::<super::PaneSelectionRegistry>();
+            (
+                registry.windows.contains_key(&win1_id),
+                registry.windows.contains_key(&win2_id),
+            )
+        });
+        assert!(
+            !still_has_win1,
+            "closed window entry must be pruned from PaneSelectionRegistry"
+        );
+        assert!(has_win2, "new live window must be present in registry");
+    }
+
+    #[gpui::test]
+    fn nested_selection_pane_preserves_selection_and_shift_click_extension(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{
+            AppContext as _, Context, IntoElement, Modifiers, MouseButton, MouseDownEvent,
+            MouseMoveEvent, MouseUpEvent, ParentElement as _, Render, Styled as _, Window, div,
+            point, px,
+        };
+        use gpui_kit::base::{Root, TextSelection};
+        use gpui_kit::component::v_flex;
+
+        const OUTER_TEXT: &str = "Outer pane feed line";
+        const INNER_TEXT: &str = "Alpha beta gamma delta";
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        struct NestedHost {
+            outer: super::SelectionPaneId,
+            inner: super::SelectionPaneId,
+        }
+
+        impl Render for NestedHost {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                super::with_selection_pane(
+                    self.outer,
+                    v_flex()
+                        .size_full()
+                        .gap(px(16.))
+                        .p(px(12.))
+                        .child(super::super::selectable_text(
+                            "nested-outer-line",
+                            0,
+                            OUTER_TEXT.to_owned(),
+                            None,
+                            100,
+                            cx,
+                        ))
+                        .child(super::with_selection_pane(
+                            self.inner,
+                            div().w(px(300.)).h(px(120.)).p(px(8.)).child(
+                                super::super::selectable_text(
+                                    "nested-inner-line",
+                                    1,
+                                    INNER_TEXT.to_owned(),
+                                    None,
+                                    200,
+                                    cx,
+                                ),
+                            ),
+                        )),
+                )
+            }
+        }
+
+        let (_root, vcx) = cx.add_window_view(|window, cx| {
+            let host = cx.new(|_| NestedHost {
+                outer: super::SelectionPaneId::default(),
+                inner: super::SelectionPaneId::new(),
+            });
+            Root::new(host, window, cx)
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+        });
+
+        let char_pos = |needle: &str, byte_ix: usize| {
+            LOCAL_LAYOUTS.with(|layouts| {
+                let layout = layouts
+                    .borrow()
+                    .iter()
+                    .rev()
+                    .find(|(t, _)| t.as_ref() == needle)
+                    .map(|(_, l)| l.clone())
+                    .expect("paragraph layout recorded");
+                let pos = layout
+                    .position_for_index(byte_ix)
+                    .expect("character position in layout");
+                point(pos.x + px(1.), pos.y + layout.line_height() / 2.)
+            })
+        };
+
+        // 1. Drag across "Alpha" inside the nested inner pane.
+        let p_start = char_pos(INNER_TEXT, 0);
+        let p_after_alpha = char_pos(INNER_TEXT, 5);
+        vcx.simulate_event(MouseDownEvent {
+            position: p_start,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+            first_mouse: false,
+        });
+        vcx.simulate_event(MouseMoveEvent {
+            position: p_after_alpha,
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Modifiers::default(),
+        });
+        vcx.simulate_event(MouseUpEvent {
+            position: p_after_alpha,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 1,
+        });
+        let initial = vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            TextSelection::selected_text(window, cx)
+        });
+        assert!(
+            initial.contains("Alpha"),
+            "drag in inner pane must select 'Alpha', got {initial:?}"
+        );
+
+        // 2. Shift+click further right in the inner pane: must extend selection instead of clearing!
+        let gamma_end = INNER_TEXT.find(" delta").expect("delta offset");
+        let p_gamma_end = char_pos(INNER_TEXT, gamma_end);
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        vcx.simulate_event(MouseDownEvent {
+            position: p_gamma_end,
+            modifiers: shift,
+            button: MouseButton::Left,
+            click_count: 1,
+            first_mouse: false,
+        });
+        vcx.simulate_event(MouseUpEvent {
+            position: p_gamma_end,
+            modifiers: shift,
+            button: MouseButton::Left,
+            click_count: 1,
+        });
+        let extended = vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            TextSelection::selected_text(window, cx)
+        });
+        assert!(
+            extended.contains("Alpha") && extended.contains("gamma"),
+            "Shift+click in inner pane must extend selection from 'Alpha' through 'gamma', got {extended:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn closed_pane_hitboxes_are_pruned_while_live_panes_remain(cx: &mut gpui::TestAppContext) {
+        use gpui::prelude::FluentBuilder as _;
+        use gpui::{
+            Context, IntoElement, ParentElement as _, Render, Styled as _, Window, div, px,
+        };
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        struct OverlayHost {
+            main_pane: super::SelectionPaneId,
+            overlay_pane: Option<super::SelectionPaneId>,
+        }
+
+        impl Render for OverlayHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                super::with_selection_pane(
+                    self.main_pane,
+                    div()
+                        .w(px(200.))
+                        .h(px(120.))
+                        .when_some(self.overlay_pane, |el, overlay| {
+                            el.child(super::with_selection_pane(
+                                overlay,
+                                div().w(px(100.)).h(px(60.)),
+                            ))
+                        }),
+                )
+            }
+        }
+
+        let main_pane = super::SelectionPaneId::default();
+        let first_overlay = super::SelectionPaneId::new();
+        let (view, vcx) = cx.add_window_view(move |_, _| OverlayHost {
+            main_pane,
+            overlay_pane: Some(first_overlay),
+        });
+        vcx.run_until_parked();
+
+        // 1. While overlay is open, both main and overlay hitboxes are tracked.
+        let (has_main, has_first, count) = vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let win_id = window.window_handle().window_id();
+            let win = cx
+                .global::<super::PaneSelectionRegistry>()
+                .windows
+                .get(&win_id)
+                .expect("window selection tracked");
+            (
+                win.pane_hitboxes.contains_key(&main_pane),
+                win.pane_hitboxes.contains_key(&first_overlay),
+                win.pane_hitboxes.len(),
+            )
+        });
+        assert!(has_main, "main pane hitbox must be present");
+        assert!(has_first, "open overlay pane hitbox must be present");
+        assert_eq!(count, 2);
+
+        // 2. Closing the overlay prunes its stale hitbox while retaining the live main pane.
+        let (has_main, has_first, count) = vcx.update(|window, cx| {
+            view.update(cx, |host, cx| {
+                host.overlay_pane = None;
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+            let win_id = window.window_handle().window_id();
+            let win = cx
+                .global::<super::PaneSelectionRegistry>()
+                .windows
+                .get(&win_id)
+                .expect("window selection tracked");
+            (
+                win.pane_hitboxes.contains_key(&main_pane),
+                win.pane_hitboxes.contains_key(&first_overlay),
+                win.pane_hitboxes.len(),
+            )
+        });
+        assert!(has_main, "live main pane hitbox must remain intact");
+        assert!(
+            !has_first,
+            "closed ephemeral overlay hitbox must be pruned from pane_hitboxes"
+        );
+        assert_eq!(count, 1);
+
+        // 3. Repeatedly opening and closing ephemeral overlays never grows pane_hitboxes.
+        for _ in 0..5 {
+            let ephemeral = super::SelectionPaneId::new();
+            vcx.update(|window, cx| {
+                view.update(cx, |host, cx| {
+                    host.overlay_pane = Some(ephemeral);
+                    cx.notify();
+                });
+                let _ = window.draw(cx);
+                view.update(cx, |host, cx| {
+                    host.overlay_pane = None;
+                    cx.notify();
+                });
+                let _ = window.draw(cx);
+            });
+        }
+        let final_count = vcx.update(|window, cx| {
+            let win_id = window.window_handle().window_id();
+            cx.global::<super::PaneSelectionRegistry>()
+                .windows
+                .get(&win_id)
+                .expect("window selection tracked")
+                .pane_hitboxes
+                .len()
+        });
+        assert_eq!(
+            final_count, 1,
+            "pane_hitboxes must stay bounded to live panes after closing ephemeral overlays"
+        );
     }
 }

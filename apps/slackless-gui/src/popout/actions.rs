@@ -777,24 +777,17 @@ impl PopoutWindow {
                         );
                     }
                     PopoutKind::Huddle { .. } => {
-                        if let Some((ch, Some(thread_ts))) = self.huddle_thread_target(cx) {
-                            (self.send)(
-                                MessagingCommand::MarkThreadRead {
-                                    channel: ch,
-                                    thread_ts,
-                                    ts: cursor,
-                                }
-                                .into(),
-                            );
-                        } else {
-                            (self.send)(
-                                MessagingCommand::MarkRead {
-                                    channel,
-                                    ts: cursor,
-                                }
-                                .into(),
-                            );
-                        }
+                        let Some((ch, Some(thread_ts))) = self.huddle_thread_target(cx) else {
+                            return;
+                        };
+                        (self.send)(
+                            MessagingCommand::MarkThreadRead {
+                                channel: ch,
+                                thread_ts,
+                                ts: cursor,
+                            }
+                            .into(),
+                        );
                     }
                     _ => {
                         (self.send)(
@@ -933,7 +926,7 @@ impl PopoutWindow {
     ) {
         composer::apply_outgoing_transforms(&mut outgoing.content, &self.fixtures, cx);
         let Some(window) = window else {
-            self.deliver(outgoing, cx);
+            self.deliver(outgoing, None, cx);
             return;
         };
         if composer::outgoing_guard_prefs(cx).warn_before_sending_secrets {
@@ -955,7 +948,7 @@ impl PopoutWindow {
                     move |window, cx| {
                         if let Some(outgoing) = pending.take() {
                             let _ = this_cancel.update(cx, |win, cx| {
-                                win.restore_outgoing_draft(outgoing, window, cx)
+                                win.restore_outgoing_draft(outgoing, Some(window), cx)
                             });
                         }
                     },
@@ -972,7 +965,7 @@ impl PopoutWindow {
     fn restore_outgoing_draft(
         &mut self,
         outgoing: Outgoing,
-        window: &mut Window,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
         if outgoing.broadcast {
@@ -991,11 +984,35 @@ impl PopoutWindow {
                 if !files.is_empty() {
                     composer.restore_attachments(files, cx);
                 }
-                if let Some(gif) = staged_gif {
+                if let (Some(gif), Some(window)) = (staged_gif, window) {
                     composer.stage_gif(gif, window, cx);
                 }
             });
         }
+    }
+
+    /// Restore an unsent huddle-thread draft when the huddle's `thread_root_ts` has not arrived
+    /// yet, refresh the thread root asynchronously, and inform the user instead of posting to the
+    /// parent channel.
+    fn defer_huddle_send_until_thread(
+        &mut self,
+        outgoing: Outgoing,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(window) = window {
+            self.restore_outgoing_draft(outgoing, Some(window), cx);
+            actions::notify(
+                "Waiting for huddle thread…",
+                "Try again in a moment once Slack creates the huddle thread.",
+                window,
+                cx,
+            );
+        } else {
+            self.restore_outgoing_draft(outgoing, None, cx);
+        }
+        self.refresh_huddle_thread_async(cx);
+        cx.notify();
     }
 
     /// [`Self::send_guarded`] once the text holds no secret: ask before a broadcast goes out, as
@@ -1013,7 +1030,7 @@ impl PopoutWindow {
             )
         });
         let Some(guard) = guard else {
-            self.deliver(outgoing, cx);
+            self.deliver(outgoing, Some(window), cx);
             return;
         };
         let (this_send, this_cancel) = (cx.entity().downgrade(), cx.entity().downgrade());
@@ -1022,15 +1039,15 @@ impl PopoutWindow {
         let pending_send = Rc::clone(&pending);
         crate::app::confirm_broadcast(
             guard,
-            move |_, cx| {
+            move |window, cx| {
                 if let Some(outgoing) = pending_send.take() {
-                    let _ = this_send.update(cx, |win, cx| win.deliver(outgoing, cx));
+                    let _ = this_send.update(cx, |win, cx| win.deliver(outgoing, Some(window), cx));
                 }
             },
             move |window, cx| {
                 if let Some(outgoing) = pending.take() {
                     let _ = this_cancel.update(cx, |win, cx| {
-                        win.restore_outgoing_draft(outgoing, window, cx)
+                        win.restore_outgoing_draft(outgoing, Some(window), cx)
                     });
                 }
             },
@@ -1039,19 +1056,18 @@ impl PopoutWindow {
         );
     }
 
-    fn deliver(&mut self, outgoing: Outgoing, cx: &mut Context<Self>) {
-        self.last_staged_gif = None;
+    fn deliver(&mut self, outgoing: Outgoing, window: Option<&mut Window>, cx: &mut Context<Self>) {
         if outgoing.files.is_empty() {
-            self.deliver_content(outgoing.content, outgoing.broadcast, cx);
+            self.deliver_content(outgoing.content, outgoing.broadcast, window, cx);
         } else {
-            self.upload(outgoing, cx);
+            self.upload(outgoing, window, cx);
         }
     }
 
     #[cfg(test)]
     pub(super) fn send_content(&mut self, mut content: MessageContent, cx: &mut Context<Self>) {
         composer::apply_outgoing_transforms(&mut content, &self.fixtures, cx);
-        self.deliver_content(content, false, cx);
+        self.deliver_content(content, false, None, cx);
     }
 
     /// Post `content` where this window sends; `broadcast` posts a thread reply to its channel too.
@@ -1059,26 +1075,43 @@ impl PopoutWindow {
         &mut self,
         content: MessageContent,
         broadcast: bool,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
         if matches!(&self.kind, PopoutKind::Huddle { .. }) {
             let Some((channel, thread_ts)) = self.huddle_thread_target(cx) else {
                 return;
             };
+            let Some(thread_ts) = thread_ts else {
+                self.defer_huddle_send_until_thread(
+                    Outgoing {
+                        content,
+                        files: Vec::new(),
+                        broadcast,
+                    },
+                    window,
+                    cx,
+                );
+                return;
+            };
+            self.last_staged_gif = None;
             let broadcast = broadcast
                 || (self.composer.as_ref())
                     .is_some_and(|c| c.update(cx, |composer, cx| composer.take_also_send(cx)));
-            let mut local =
-                self.fixtures
-                    .local_message(&channel, content.text.clone(), thread_ts.clone());
+            let mut local = self.fixtures.local_message(
+                &channel,
+                content.text.clone(),
+                Some(thread_ts.clone()),
+            );
             local.blocks = content.blocks.clone();
             local.attachments = content.attachments.clone();
             self.huddle_thread_local.push(local);
+            self.huddle_thread_scroll.scroll_to_bottom();
             (self.send)(
                 MessagingCommand::SendMessage {
                     channel,
                     content,
-                    thread_ts,
+                    thread_ts: Some(thread_ts),
                     broadcast,
                 }
                 .into(),
@@ -1086,6 +1119,7 @@ impl PopoutWindow {
             cx.notify();
             return;
         }
+        self.last_staged_gif = None;
         let (channel, thread_ts) = match &self.kind {
             PopoutKind::Conversation { channel, .. } => (channel.clone(), None),
             PopoutKind::Thread {
@@ -1150,10 +1184,15 @@ impl PopoutWindow {
     }
 
     /// Upload `outgoing`'s files with its text (if any).
-    fn upload(&mut self, outgoing: Outgoing, cx: &mut Context<Self>) {
+    fn upload(&mut self, outgoing: Outgoing, window: Option<&mut Window>, cx: &mut Context<Self>) {
         let Some((channel, thread_ts)) = self.send_target(cx) else {
             return;
         };
+        if matches!(self.kind, PopoutKind::Huddle { .. }) && thread_ts.is_none() {
+            self.defer_huddle_send_until_thread(outgoing, window, cx);
+            return;
+        }
+        self.last_staged_gif = None;
         let Outgoing { content, files, .. } = outgoing;
         (self.send)(
             CollabCommand::UploadFiles {

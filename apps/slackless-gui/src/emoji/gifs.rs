@@ -117,6 +117,7 @@ impl EmojiPicker {
                 .await;
             let _ = this.update(cx, |picker, cx| {
                 if picker.gif_query.trim() == query {
+                    picker.gif_debounce = None;
                     cx.emit(EmojiPickerEvent::SearchGifs(query));
                 }
             });

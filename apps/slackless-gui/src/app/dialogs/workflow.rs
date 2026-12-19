@@ -399,7 +399,11 @@ impl Render for CallingAppLauncher {
         let mode = self.mode;
         let app_run = self.app.clone();
         let app_logout = self.app.clone();
-        let logout_cmd = selected.as_ref().and_then(|a| a.logout_command.clone());
+        let logout_action = selected.as_ref().and_then(|a| {
+            a.logout_command
+                .as_ref()
+                .map(|cmd| (cmd.clone(), a.app_id.clone()))
+        });
 
         v_flex()
             .gap_3()
@@ -547,16 +551,18 @@ impl Render for CallingAppLauncher {
                     .flex_wrap()
                     .gap_2()
                     .pt_2()
-                    .child(div().when_some(logout_cmd, |slot, cmd| {
+                    .child(div().when_some(logout_action, |slot, (cmd, app_id)| {
                         slot.child(
                             Button::new("call-app-logout")
+                                .debug_selector(|| "call-app-logout".to_owned())
                                 .ghost()
                                 .with_size(Size::XSmall)
                                 .label("Disconnect account")
                                 .on_click(move |_, window, cx| {
                                     window.close_dialog(cx);
                                     let _ = app_logout.update(cx, |app, cx| {
-                                        if let Some(inv) = crate::slash::parse(&cmd) {
+                                        if let Some(mut inv) = crate::slash::parse(&cmd) {
+                                            inv.app_id = app_id.clone();
                                             app.run_slash(&inv, None, window, cx);
                                         }
                                     });
@@ -664,7 +670,7 @@ impl App {
             command: command_str,
             args,
             thread_ts: None,
-            app_id: None,
+            app_id: calling_app.app_id.clone(),
         });
         notify(
             calling_app.name.as_str(),

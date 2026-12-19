@@ -117,18 +117,66 @@ pub(super) fn is_catchup_notification_tag(tag: &str) -> bool {
         .is_some_and(|rest| !rest.trim().is_empty())
 }
 
-/// Decode a system notification tag (`msg:<channel>:<ts>`, `later:<channel>:<ts>`, or
-/// `bg:<workspace_index>:<channel>:<ts>`) into `(optional_workspace_index, channel, ts)` (`F-SHELL-171`).
-pub(super) fn parse_notification_target(tag: &str) -> Option<(Option<usize>, ChannelId, Ts)> {
+/// Decoded target of a clicked OS system notification (`F-SHELL-171`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum NotificationTarget {
+    Message {
+        workspace: Option<usize>,
+        channel: ChannelId,
+        ts: Ts,
+    },
+    HuddleInvite {
+        workspace: Option<usize>,
+        channel: ChannelId,
+        #[allow(dead_code)]
+        call_id: String,
+    },
+}
+
+/// Decode a system notification tag (`msg:<channel>:<ts>`, `later:<channel>:<ts>`,
+/// `bg:<workspace_index>:<channel>:<ts>`, `huddle-invite:<workspace_index>:<channel>:<call_id>`,
+/// or legacy `huddle-invite:<channel>:<call_id>`) (`F-SHELL-171`).
+pub(super) fn parse_notification_target(tag: &str) -> Option<NotificationTarget> {
+    if let Some(rest) = tag.strip_prefix("huddle-invite:") {
+        let mut parts = rest.splitn(3, ':');
+        let first = parts.next()?;
+        let second = parts.next()?;
+        return match parts.next() {
+            Some(third) => {
+                let ws: usize = first.parse().ok()?;
+                (!second.is_empty() && !third.is_empty()).then(|| {
+                    NotificationTarget::HuddleInvite {
+                        workspace: Some(ws),
+                        channel: ChannelId::from(second),
+                        call_id: third.to_owned(),
+                    }
+                })
+            }
+            None => (!first.is_empty() && !second.is_empty()).then(|| {
+                NotificationTarget::HuddleInvite {
+                    workspace: None,
+                    channel: ChannelId::from(first),
+                    call_id: second.to_owned(),
+                }
+            }),
+        };
+    }
     if let Some(rest) = tag.strip_prefix("bg:") {
         let (ws_str, tail) = rest.split_once(':')?;
         let ws: usize = ws_str.parse().ok()?;
         let (channel, ts) = tail.split_once(':')?;
-        return (!channel.is_empty() && !ts.is_empty())
-            .then(|| (Some(ws), ChannelId::from(channel), Ts::from(ts)));
+        return (!channel.is_empty() && !ts.is_empty()).then(|| NotificationTarget::Message {
+            workspace: Some(ws),
+            channel: ChannelId::from(channel),
+            ts: Ts::from(ts),
+        });
     }
     let (channel, ts) = parse_notification_tag(tag)?;
-    Some((None, channel, ts))
+    Some(NotificationTarget::Message {
+        workspace: None,
+        channel,
+        ts,
+    })
 }
 
 /// Decode a system notification tag (`msg:<channel>:<ts>` or `later:<channel>:<ts>`).
@@ -235,9 +283,111 @@ pub(super) fn mentions_me(text: &str, me: &UserId, keywords: &str) -> bool {
 }
 
 #[cfg(test)]
+#[derive(Clone, Default)]
+pub(in crate::app) struct TestRecordingPlatform {
+    pub(in crate::app) announced: Arc<std::sync::Mutex<Vec<String>>>,
+    pub(in crate::app) notified: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+}
+
+#[cfg(test)]
+impl platform::Notifier for TestRecordingPlatform {
+    fn notify(&self, title: &str, body: &str) {
+        self.notified
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((title.to_owned(), body.to_owned()));
+    }
+}
+
+#[cfg(test)]
+impl platform::BadgeSetter for TestRecordingPlatform {
+    fn set_badge(&self, _label: Option<&str>) {}
+}
+
+#[cfg(test)]
+impl platform::IconSetter for TestRecordingPlatform {
+    fn set_icon(&self, _png: &[u8]) {}
+}
+
+#[cfg(test)]
+impl platform::AboutPanel for TestRecordingPlatform {
+    fn show_about(&self) {}
+}
+
+#[cfg(test)]
+impl platform::FullScreenItem for TestRecordingPlatform {
+    fn drop_system_full_screen_item(&self) {}
+}
+
+#[cfg(test)]
+impl platform::SoundPlayer for TestRecordingPlatform {
+    fn play_sound(&self, _data: &[u8]) {}
+}
+
+#[cfg(test)]
+impl platform::StatusBarItem for TestRecordingPlatform {
+    fn update_status_bar(&self, _icon_png: Option<&[u8]>, _state: &platform::StatusBarState) {}
+    fn take_status_bar_action(&self) -> Option<platform::StatusBarAction> {
+        None
+    }
+}
+
+#[cfg(test)]
+impl platform::AttentionRequester for TestRecordingPlatform {
+    fn request_attention(&self, _critical: bool) {}
+}
+
+#[cfg(test)]
+impl platform::SpellChecker for TestRecordingPlatform {
+    fn check_spelling(&self, _text: &str, _language: Option<&str>) -> Vec<platform::Misspelling> {
+        Vec::new()
+    }
+    fn spelling_guesses(&self, _word: &str, _language: Option<&str>) -> Vec<String> {
+        Vec::new()
+    }
+    fn learn_word(&self, _word: &str) {}
+}
+
+#[cfg(test)]
+impl platform::ShellOpener for TestRecordingPlatform {
+    fn open_file(&self, _path: &std::path::Path) -> Result<(), String> {
+        Ok(())
+    }
+    fn reveal_in_file_manager(&self, _path: &std::path::Path) -> Result<(), String> {
+        Ok(())
+    }
+    fn open_url_in_browser(&self, _url: &str, _browser: platform::BrowserApp) -> bool {
+        false
+    }
+}
+
+#[cfg(test)]
+impl platform::LaunchAtLogin for TestRecordingPlatform {
+    fn set_launch_at_login(&self, _enabled: bool) {}
+}
+
+#[cfg(test)]
+impl platform::CalendarProvider for TestRecordingPlatform {
+    fn is_calendar_busy(&self) -> Option<bool> {
+        None
+    }
+}
+
+#[cfg(test)]
+impl platform::SpeechAnnouncer for TestRecordingPlatform {
+    fn announce(&self, text: &str) {
+        self.announced
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(text.to_owned());
+    }
+}
+
+#[cfg(test)]
 mod notification_tag_tests {
     use super::{
-        civil_from_days, is_catchup_notification_tag, is_suspicious_url, parse_notification_target,
+        NotificationTarget, civil_from_days, is_catchup_notification_tag, is_suspicious_url,
+        parse_notification_target,
     };
     use crate::composer::convert_emoticons;
     use crate::messages::parse_local_schedule;
@@ -247,28 +397,52 @@ mod notification_tag_tests {
     fn parses_foreground_and_background_workspace_notification_tags() {
         assert_eq!(
             parse_notification_target("bg:2:C0ABC:1700000001.000100"),
-            Some((
-                Some(2),
-                ChannelId::from("C0ABC"),
-                Ts::from("1700000001.000100")
-            ))
+            Some(NotificationTarget::Message {
+                workspace: Some(2),
+                channel: ChannelId::from("C0ABC"),
+                ts: Ts::from("1700000001.000100"),
+            })
         );
         assert_eq!(
             parse_notification_target("msg:D0XYZ:1700000002.000200"),
-            Some((
-                None,
-                ChannelId::from("D0XYZ"),
-                Ts::from("1700000002.000200")
-            ))
+            Some(NotificationTarget::Message {
+                workspace: None,
+                channel: ChannelId::from("D0XYZ"),
+                ts: Ts::from("1700000002.000200"),
+            })
         );
         assert_eq!(
             parse_notification_target("later:C0ENG:1700000003.000300"),
-            Some((
-                None,
-                ChannelId::from("C0ENG"),
-                Ts::from("1700000003.000300")
-            ))
+            Some(NotificationTarget::Message {
+                workspace: None,
+                channel: ChannelId::from("C0ENG"),
+                ts: Ts::from("1700000003.000300"),
+            })
         );
+        assert_eq!(
+            parse_notification_target("huddle-invite:1:C0ENG:R0CALL1"),
+            Some(NotificationTarget::HuddleInvite {
+                workspace: Some(1),
+                channel: ChannelId::from("C0ENG"),
+                call_id: "R0CALL1".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_notification_target("huddle-invite:C0ENG:R0CALL1"),
+            Some(NotificationTarget::HuddleInvite {
+                workspace: None,
+                channel: ChannelId::from("C0ENG"),
+                call_id: "R0CALL1".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_notification_target("huddle-invite:bad:C0ENG:R0CALL1"),
+            None
+        );
+        assert_eq!(parse_notification_target("huddle-invite:1::R0CALL1"), None);
+        assert_eq!(parse_notification_target("huddle-invite:1:C0ENG:"), None);
+        assert_eq!(parse_notification_target("huddle-invite:C0ENG:"), None);
+        assert_eq!(parse_notification_target("huddle-invite:onlyone"), None);
         assert_eq!(parse_notification_target("bg:bad:C0:1.0"), None);
         assert!(is_catchup_notification_tag("catchup:2026-11-26"));
         assert!(!is_catchup_notification_tag("catchup:"));

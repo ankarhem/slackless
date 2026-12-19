@@ -34,6 +34,27 @@ pub(crate) struct HuddleBackgroundsRequested;
 
 impl gpui_kit::gpui::Global for HuddleBackgroundsRequested {}
 
+/// Weak handle to the currently active [`HuddleState`] so secondary pop-out windows
+/// (Conversation, Thread, Activity, etc.) can handle global huddle shortcuts such as
+/// `Cmd+Shift+Space` (`ToggleHuddleMute`).
+struct ActiveHuddleGlobal(Option<gpui_kit::gpui::WeakEntity<HuddleState>>);
+
+impl gpui_kit::gpui::Global for ActiveHuddleGlobal {}
+
+/// Ask the active huddle (if any) to toggle microphone mute. Returns `true` when an active
+/// [`HuddleState`] received the request.
+pub fn request_toggle_active_huddle_mute(cx: &mut App) -> bool {
+    let Some(state) = cx
+        .try_global::<ActiveHuddleGlobal>()
+        .and_then(|g| g.0.as_ref())
+        .and_then(gpui_kit::gpui::WeakEntity::upgrade)
+    else {
+        return false;
+    };
+    state.update(cx, |s, cx| s.request_toggle_mute(cx));
+    true
+}
+
 pub use crate::huddle_video::{
     DisplayVideoFrame, DrawCursorEntry, DrawStrokeEntry, HuddlePopoutGuard, HuddleVideoStore,
     ReactionEntry, format_elapsed, frame_to_render_image, make_catmull_rom_segment,
@@ -154,6 +175,9 @@ pub struct HuddleState {
     desktop_pen_active: bool,
     desktop_pen_source: Option<String>,
     desktop_pen_task: Option<gpui_kit::gpui::Task<()>>,
+    /// Low-frequency (~250ms) poll keeping `"window:*"` pen overlays tracking moves/closes while
+    /// idle (when no strokes/cursors are animating via `overlay_fade_task`).
+    desktop_pen_track_task: Option<gpui_kit::gpui::Task<()>>,
     desktop_draw_down: bool,
     desktop_draw_pts: Vec<(f64, f64)>,
     desktop_draw_segs: Vec<HuddleDrawSegment>,
@@ -186,7 +210,7 @@ impl HuddleState {
         cx: &mut App,
     ) -> Entity<Self> {
         let video_store = HuddleVideoStore::new(cx);
-        cx.new(|cx| {
+        let entity = cx.new(|cx| {
             // 1-second timer to advance the elapsed duration clock & expire floating reactions.
             cx.spawn(async move |this, cx| {
                 loop {
@@ -279,12 +303,15 @@ impl HuddleState {
                 desktop_pen_active: false,
                 desktop_pen_source: None,
                 desktop_pen_task: None,
+                desktop_pen_track_task: None,
                 desktop_draw_down: false,
                 desktop_draw_pts: Vec::new(),
                 desktop_draw_segs: Vec::new(),
                 desktop_draw_last_cursor_ms: 0,
             }
-        })
+        });
+        cx.set_global(ActiveHuddleGlobal(Some(entity.downgrade())));
+        entity
     }
 
     pub fn fixtures(&self) -> &Arc<Fixtures> {
@@ -458,6 +485,7 @@ impl HuddleState {
             }
             self.desktop_pen_active = false;
             self.desktop_pen_task = None;
+            self.desktop_pen_track_task = None;
             self.desktop_pen_source = None;
             self.set_draw_mode(false, cx);
             return;
@@ -571,6 +599,7 @@ impl HuddleState {
                 self.finish_desktop_draw_stroke(cx);
             }
             self.desktop_pen_task = None;
+            self.desktop_pen_track_task = None;
             self.desktop_pen_source = None;
             if self.desktop_pen_active {
                 self.desktop_pen_active = false;
@@ -580,6 +609,7 @@ impl HuddleState {
         };
 
         if self.desktop_pen_active && self.desktop_pen_source.as_deref() == Some(src.as_str()) {
+            self.ensure_desktop_pen_track_task(cx);
             return;
         }
 
@@ -607,6 +637,51 @@ impl HuddleState {
                 }
             }
         }));
+        self.ensure_desktop_pen_track_task(cx);
+    }
+
+    fn ensure_desktop_pen_track_task(&mut self, cx: &mut Context<Self>) {
+        let needs_track = self.desktop_pen_active
+            && !self.overlay_visible
+            && self
+                .desktop_pen_source
+                .as_deref()
+                .is_some_and(|s| s.starts_with("window:"));
+        if !needs_track {
+            self.desktop_pen_track_task = None;
+            return;
+        }
+        if self.desktop_pen_track_task.is_some() {
+            return;
+        }
+        self.desktop_pen_track_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let keep = this
+                    .update(cx, |state: &mut HuddleState, _| {
+                        if !state.desktop_pen_active || state.overlay_visible {
+                            state.desktop_pen_track_task = None;
+                            return false;
+                        }
+                        let Some(src) = state
+                            .desktop_pen_source
+                            .as_deref()
+                            .filter(|s| s.starts_with("window:"))
+                        else {
+                            state.desktop_pen_track_task = None;
+                            return false;
+                        };
+                        DesktopDrawOverlay::update(src, &[], &[]);
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        }));
     }
 
     fn sync_desktop_draw_overlay(&mut self, cx: &mut Context<Self>) {
@@ -621,6 +696,7 @@ impl HuddleState {
             .filter(|s| !s.is_empty())
         else {
             self.overlay_fade_task = None;
+            self.desktop_pen_track_task = None;
             if self.overlay_visible {
                 DesktopDrawOverlay::hide();
                 self.overlay_visible = false;
@@ -691,16 +767,22 @@ impl HuddleState {
         if segs.is_empty() && cursors.is_empty() {
             self.overlay_fade_task = None;
             if self.desktop_pen_active {
-                // Keep the interactive pen overlay open; just clear any faded strokes.
+                // Keep the interactive pen overlay open; just clear any faded strokes and keep
+                // tracking window moves/closes on `"window:*"` targets while idle.
                 DesktopDrawOverlay::update(source_id, &[], &[]);
                 self.overlay_visible = false;
-            } else if self.overlay_visible {
-                DesktopDrawOverlay::hide();
-                self.overlay_visible = false;
+                self.ensure_desktop_pen_track_task(cx);
+            } else {
+                self.desktop_pen_track_task = None;
+                if self.overlay_visible {
+                    DesktopDrawOverlay::hide();
+                    self.overlay_visible = false;
+                }
             }
             return;
         }
 
+        self.desktop_pen_track_task = None;
         DesktopDrawOverlay::update(source_id, &segs, &cursors);
         self.overlay_visible = true;
 
@@ -838,9 +920,17 @@ impl HuddleState {
         self.video_store.update(cx, |vs, cx| {
             vs.clear(cx);
         });
+        if cx
+            .try_global::<ActiveHuddleGlobal>()
+            .and_then(|g| g.0.as_ref())
+            .is_some_and(|w| w.entity_id() == cx.entity_id())
+        {
+            cx.set_global(ActiveHuddleGlobal(None));
+        }
         self.draw_mode = false;
         {
             self.desktop_pen_task = None;
+            self.desktop_pen_track_task = None;
             self.desktop_pen_source = None;
             self.desktop_draw_down = false;
             self.desktop_draw_pts.clear();
@@ -1795,6 +1885,71 @@ mod tests {
                 );
                 assert!(s.draw_cursors().contains_key(&alice));
                 assert_eq!(s.user_hues.get(&alice), Some(&180));
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn desktop_pen_window_tracking_stays_active_while_idle_and_escape_resets_state(
+        cx: &mut TestAppContext,
+    ) {
+        let (state, _events) = make_state(cx);
+        cx.update(|cx| {
+            state.update(cx, |s, cx| {
+                let mut sharing = s.session().clone();
+                sharing.sharing = true;
+                sharing.share_source_id = Some("window:12345".into());
+                s.update_session(sharing, cx);
+
+                s.set_draw_mode(true, cx);
+                assert!(s.draw_mode());
+                assert!(s.draw_strokes().is_empty());
+                assert!(s.draw_cursors().is_empty());
+
+                if DesktopDrawOverlay::is_supported() {
+                    assert!(
+                        s.desktop_pen_active,
+                        "pen mode must activate for a shared window target"
+                    );
+                    assert!(
+                        s.desktop_pen_track_task.is_some(),
+                        "window tracking poll must stay active while desktop_pen_active on window:12345 with zero strokes"
+                    );
+                } else {
+                    // Exercise the same tracking state machine on non-macOS test targets.
+                    s.desktop_pen_active = true;
+                    s.desktop_pen_source = Some("window:12345".into());
+                    s.ensure_desktop_pen_track_task(cx);
+                    assert!(s.desktop_pen_track_task.is_some());
+                }
+
+                // Monitor targets do not need a window-move tracking task.
+                s.desktop_pen_source = Some("monitor:1".into());
+                s.ensure_desktop_pen_track_task(cx);
+                assert!(
+                    s.desktop_pen_track_task.is_none(),
+                    "monitor targets must not run a window-move poll"
+                );
+
+                // Re-arm for window target, then verify Escape (or failed pen attach) resets everything.
+                s.desktop_pen_source = Some("window:12345".into());
+                s.ensure_desktop_pen_track_task(cx);
+                assert!(s.desktop_pen_track_task.is_some());
+
+                s.handle_desktop_pen_event(OverlayPenEvent::Escape, cx);
+                assert!(
+                    !s.draw_mode(),
+                    "OverlayPenEvent::Escape must reset draw_mode"
+                );
+                assert!(
+                    !s.desktop_pen_active,
+                    "OverlayPenEvent::Escape must reset desktop_pen_active"
+                );
+                assert!(
+                    s.desktop_pen_track_task.is_none(),
+                    "OverlayPenEvent::Escape must cancel the window-tracking poll"
+                );
+                assert!(s.desktop_pen_source.is_none());
             });
         });
     }

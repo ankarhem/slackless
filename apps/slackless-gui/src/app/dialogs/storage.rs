@@ -303,7 +303,7 @@ impl App {
 
     /// Run `PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA optimize;` on the active workspace
     /// store off the UI thread, then refresh storage metrics and show a toast notification.
-    pub(in crate::app) fn compact_storage(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::app) fn compact_storage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((store, team)) = self
             .bridge
             .store()
@@ -318,6 +318,12 @@ impl App {
             );
             return;
         };
+        if self.ws.compacting_storage {
+            return;
+        }
+        self.ws.compacting_storage = true;
+        window.refresh();
+        let team_for_bg = team.clone();
         cx.spawn_in(window, async move |this, cx| {
             let outcome: Result<u64, String> = cx
                 .background_executor()
@@ -326,7 +332,11 @@ impl App {
                         .lock()
                         .map_err(|_| "Could not acquire database lock.".to_owned())?;
                     let total_bytes = |s: &slackless_core::store::Store| -> u64 {
-                        let db = s.stats(&team).ok().map(|st| st.db_bytes()).unwrap_or(0);
+                        let db = s
+                            .stats(&team_for_bg)
+                            .ok()
+                            .map(|st| st.db_bytes())
+                            .unwrap_or(0);
                         let wal = s.file_info().map(|f| f.wal_bytes).unwrap_or(0);
                         db.saturating_add(wal)
                     };
@@ -336,9 +346,37 @@ impl App {
                     Ok(before.saturating_sub(after))
                 })
                 .await;
-            let _ = this.update_in(cx, |app, window, cx| match outcome {
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.finish_compact_storage(&team, outcome, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Complete an in-flight SQLite compaction for `team`: clear the in-flight flag for `team`
+    /// (whether still active or parked after a workspace switch) and only refresh metrics / toast
+    /// if `team` is still the active workspace.
+    pub(in crate::app) fn finish_compact_storage(
+        &mut self,
+        team: &slackless_core::types::TeamId,
+        outcome: Result<u64, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let still_active = self.bridge.team_id() == Some(team);
+        if still_active {
+            self.ws.compacting_storage = false;
+        } else {
+            for slot in &mut self.slots {
+                if slot.bridge.as_ref().and_then(CoreBridge::team_id) == Some(team) {
+                    slot.state.compacting_storage = false;
+                }
+            }
+        }
+        if still_active {
+            match outcome {
                 Ok(saved) => {
-                    app.refresh_storage_stats_in(window, cx);
+                    self.refresh_storage_stats_in(window, cx);
                     let msg = if saved > 0 {
                         format!(
                             "Reclaimed {} KiB and optimized FTS5 indexes.",
@@ -350,9 +388,9 @@ impl App {
                     notify("Database compacted", msg, window, cx);
                 }
                 Err(err) => notify("Compact failed", err, window, cx),
-            });
-        })
-        .detach();
+            }
+        }
+        window.refresh();
     }
 
     /// Empty every re-fetchable media cache (`slackless_core::maintenance::default_media_cache_dirs`)
@@ -1661,6 +1699,7 @@ impl App {
                 let active_channel = a.channel.clone();
                 let active_label = a.label(&active_channel);
                 let sample = a.fixtures.sample;
+                let compact_running = a.ws.compacting_storage;
                 (
                     stats,
                     sem_snapshot,
@@ -1668,6 +1707,7 @@ impl App {
                     active_channel,
                     active_label,
                     sample,
+                    compact_running,
                     integrity,
                     policy,
                 )
@@ -1679,6 +1719,7 @@ impl App {
                 active_channel,
                 active_label,
                 sample,
+                compact_running,
                 (integrity_report, integrity_running),
                 (cache_max_mb, cache_max_days),
             )) = snapshot
@@ -2127,7 +2168,12 @@ impl App {
                                 Button::new("storage-dlg-compact")
                                     .debug_selector(|| "storage-dlg-compact".to_owned())
                                     .outline()
-                                    .label("Compact SQLite"),
+                                    .disabled(compact_running)
+                                    .label(if compact_running {
+                                        "Compacting…"
+                                    } else {
+                                        "Compact SQLite"
+                                    }),
                                 cx,
                             )
                             .on_click(move |_, window, cx| {

@@ -230,6 +230,9 @@ impl App {
                 let _ = app.update(cx, |app, cx| {
                     if let Some(ws) = workspace {
                         app.switch_workspace(ws, window, cx);
+                        if app.workspace != ws {
+                            return;
+                        }
                     }
                     app.select(channel.clone(), cx);
                     if let Some(ts) = ts.clone() {
@@ -428,6 +431,12 @@ impl App {
 
     /// Activate the `index`-th tab in the current conversation's header (`Ctrl+1..9`, `F-SHELL-280`).
     pub(in crate::app) fn select_conversation_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        if !self.showing_transcript()
+            || (self.page == MainPage::Channel
+                && self.sidebar.read(cx).active_nav() == NavItem::Files)
+        {
+            return;
+        }
         let Some(conv) = self.fixtures.conversation(&self.channel) else {
             return;
         };
@@ -456,6 +465,7 @@ impl App {
         cx: &mut Context<Self>,
     ) -> String {
         let summary = self.cross_workspace_summary_text(cx);
+        self.os.announce(&summary);
         notify("Workspace summary", summary.clone(), window, cx);
         summary
     }
@@ -491,7 +501,175 @@ impl App {
             msg.edited.is_some(),
             settings.message_verbosity,
         );
+        self.os.announce(&announcement);
         notify("Message replay", announcement.clone(), window, cx);
         Some(announcement)
+    }
+}
+
+#[cfg(test)]
+mod tab_regression_tests {
+    use super::*;
+    use gpui_kit::base::Root;
+    use std::cell::RefCell;
+
+    fn mount_app(
+        cx: &mut gpui::TestAppContext,
+    ) -> (Entity<Root>, Entity<App>, &mut gpui::VisualTestContext) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new(
+                Arc::new(fixtures::load()),
+                CoreBridge::offline(),
+                window,
+                cx,
+            );
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted app");
+        vcx.run_until_parked();
+        (root, app, vcx)
+    }
+
+    #[::gpui::test]
+    fn announce_summary_and_replay_message_invoke_speech_announcer(cx: &mut gpui::TestAppContext) {
+        let (_root, app, vcx) = mount_app(cx);
+        let recorder = helpers::TestRecordingPlatform::default();
+        let announced = recorder.announced.clone();
+
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.os = Rc::new(recorder);
+
+                let summary = app.announce_cross_workspace_summary(window, cx);
+                let own_ts = app
+                    .messages
+                    .read(cx)
+                    .own_message_ts_for_test()
+                    .expect("fixture channel has a message");
+                app.messages
+                    .update(cx, |list, cx| list.set_focused_for_test(&own_ts, cx));
+                let replayed = app
+                    .replay_focused_message(window, cx)
+                    .expect("focused message replays");
+
+                let spoken = announced
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                assert_eq!(
+                    spoken,
+                    vec![summary, replayed],
+                    "Ctrl+Shift+U and Ctrl+Shift+R must speak via SpeechAnnouncer::announce"
+                );
+            });
+        });
+    }
+
+    #[::gpui::test]
+    fn select_conversation_tab_ignores_non_channel_pages(cx: &mut gpui::TestAppContext) {
+        let (_root, app, vcx) = mount_app(cx);
+
+        vcx.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                app.select(ChannelId::from("C0ENG"), cx);
+                assert_eq!(app.tab, ConversationTab::Messages);
+
+                // Off-channel pages must ignore Ctrl+1..9 conversation tab switches.
+                app.page = MainPage::Search;
+                app.select_conversation_tab(1, cx);
+                assert_eq!(
+                    app.tab,
+                    ConversationTab::Messages,
+                    "Search page must ignore select_conversation_tab"
+                );
+
+                app.page = MainPage::Activity;
+                app.activity_split = ActivitySplit::Closed;
+                app.select_conversation_tab(1, cx);
+                assert_eq!(
+                    app.tab,
+                    ConversationTab::Messages,
+                    "Closed Activity page must ignore select_conversation_tab"
+                );
+
+                app.activity_split = ActivitySplit::Thread;
+                app.select_conversation_tab(1, cx);
+                assert_eq!(
+                    app.tab,
+                    ConversationTab::Messages,
+                    "ActivitySplit::Thread must ignore select_conversation_tab"
+                );
+
+                // ActivitySplit::Channel and MainPage::Channel allow conversation tab switches.
+                app.activity_split = ActivitySplit::Channel;
+                app.select_conversation_tab(1, cx);
+                assert_ne!(
+                    app.tab,
+                    ConversationTab::Messages,
+                    "ActivitySplit::Channel must allow select_conversation_tab"
+                );
+
+                app.tab = ConversationTab::Messages;
+                app.page = MainPage::Channel;
+                app.activity_split = ActivitySplit::Closed;
+                app.select_conversation_tab(1, cx);
+                assert_ne!(
+                    app.tab,
+                    ConversationTab::Messages,
+                    "MainPage::Channel must allow select_conversation_tab"
+                );
+            });
+        });
+    }
+
+    #[::gpui::test]
+    fn popout_jump_ignores_signed_out_workspace(cx: &mut gpui::TestAppContext) {
+        let (_root, app, vcx) = mount_app(cx);
+
+        let before = vcx.update(|_window, cx| app.read(cx).channel.clone());
+        let (bad_jump, good_jump) = vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                (
+                    app.popout_jump_handler(99, window, cx),
+                    app.popout_jump_handler(app.workspace, window, cx),
+                )
+            })
+        });
+
+        // Invoke outside `vcx.update` so `main_win.update(cx, ...)` is not re-entrant.
+        // 1. Jump pinned to a signed-out / missing workspace must not touch the active channel.
+        cx.update(|cx| {
+            bad_jump(
+                ChannelId::from("C_FOREIGN_SIGNED_OUT"),
+                Some(Ts::from("1700000001.000100")),
+                false,
+                cx,
+            );
+        });
+        let after_bad = cx.update(|cx| app.read(cx).channel.clone());
+        assert_eq!(
+            after_bad, before,
+            "popout jump for a signed-out workspace must not corrupt the active workspace channel"
+        );
+
+        // 2. Jump pinned to the live workspace succeeds (proving `main_win.update` executed).
+        let target = if before == ChannelId::from("C0DESIGN") {
+            ChannelId::from("C0ENG")
+        } else {
+            ChannelId::from("C0DESIGN")
+        };
+        cx.update(|cx| {
+            good_jump(target.clone(), None, false, cx);
+        });
+        let after_good = cx.update(|cx| app.read(cx).channel.clone());
+        assert_eq!(after_good, target);
     }
 }

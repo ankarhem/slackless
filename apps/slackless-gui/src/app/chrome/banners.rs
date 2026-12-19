@@ -2,14 +2,86 @@
 
 use super::super::*;
 
+/// Monotonic generation counter guarding asynchronous update checks against racing with newer
+/// manual checks or in-flight downloads.
+#[derive(Default)]
+struct UpdateCheckGen(u64);
+
+impl gpui::Global for UpdateCheckGen {}
+
 impl App {
-    fn sync_update_ui(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::app) fn sync_update_ui(&mut self, cx: &mut Context<Self>) {
         let state = self.update_state.clone();
         let available = self.available_update.clone();
         self.preferences
             .update(cx, |p, cx| p.set_update_state(state, available, cx));
         self.update_menus(cx);
         cx.notify();
+    }
+
+    pub(in crate::app) fn next_update_check_gen(&mut self, cx: &mut Context<Self>) -> u64 {
+        let state = cx.default_global::<UpdateCheckGen>();
+        state.0 = state.0.wrapping_add(1);
+        state.0
+    }
+
+    /// Apply the outcome of an asynchronous update check only if `generation` is still current
+    /// and no update download is already in progress. Returns `true` when applied.
+    pub(in crate::app) fn apply_update_check_outcome(
+        &mut self,
+        generation: u64,
+        manual: bool,
+        result: Result<Option<crate::updater::ReleaseInfo>, String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use crate::updater::UpdateState;
+        if cx.default_global::<UpdateCheckGen>().0 != generation
+            || matches!(self.update_state, UpdateState::Downloading(_))
+        {
+            return false;
+        }
+        match result {
+            Ok(Some(release)) => {
+                self.available_update = Some(release.clone());
+                if !manual && self.update_dismissed.as_deref() == Some(&release.version) {
+                    self.sync_update_ui(cx);
+                    return true;
+                }
+                self.update_state = UpdateState::Available(release);
+            }
+            Ok(None) => {
+                self.available_update = None;
+                self.update_state = if manual {
+                    UpdateState::UpToDate
+                } else {
+                    UpdateState::Idle
+                };
+                if manual {
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(Duration::from_secs(5)).await;
+                        let _ = this.update(cx, |app, cx| {
+                            if cx.default_global::<UpdateCheckGen>().0 == generation
+                                && matches!(app.update_state, UpdateState::UpToDate)
+                            {
+                                app.update_state = UpdateState::Idle;
+                                app.sync_update_ui(cx);
+                            }
+                        });
+                    })
+                    .detach();
+                }
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "auto-update check failed");
+                if manual {
+                    self.update_state = UpdateState::Error(err);
+                } else if !matches!(self.update_state, UpdateState::Available(_)) {
+                    self.update_state = UpdateState::Idle;
+                }
+            }
+        }
+        self.sync_update_ui(cx);
+        true
     }
 
     /// Check GitHub Releases (`ankarhem/slackless`) for a newer `YYYY.MM.DD-xx` macOS build.
@@ -23,6 +95,7 @@ impl App {
         ) {
             return;
         }
+        let generation = self.next_update_check_gen(cx);
         if manual {
             self.update_dismissed = None;
             self.update_state = UpdateState::Checking;
@@ -35,45 +108,7 @@ impl App {
                 .spawn(async move { crate::updater::check_for_update_on(channel) })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                match result {
-                    Ok(Some(release)) => {
-                        app.available_update = Some(release.clone());
-                        if !manual && app.update_dismissed.as_deref() == Some(&release.version) {
-                            app.sync_update_ui(cx);
-                            return;
-                        }
-                        app.update_state = UpdateState::Available(release);
-                    }
-                    Ok(None) => {
-                        app.available_update = None;
-                        app.update_state = if manual {
-                            UpdateState::UpToDate
-                        } else {
-                            UpdateState::Idle
-                        };
-                        if manual {
-                            cx.spawn(async move |this, cx| {
-                                cx.background_executor().timer(Duration::from_secs(5)).await;
-                                let _ = this.update(cx, |app, cx| {
-                                    if matches!(app.update_state, UpdateState::UpToDate) {
-                                        app.update_state = UpdateState::Idle;
-                                        app.sync_update_ui(cx);
-                                    }
-                                });
-                            })
-                            .detach();
-                        }
-                    }
-                    Err(err) => {
-                        tracing::debug!(error = %err, "auto-update check failed");
-                        if manual {
-                            app.update_state = UpdateState::Error(err);
-                        } else if !matches!(app.update_state, UpdateState::Available(_)) {
-                            app.update_state = UpdateState::Idle;
-                        }
-                    }
-                }
-                app.sync_update_ui(cx);
+                app.apply_update_check_outcome(generation, manual, result, cx);
             });
         })
         .detach();
@@ -92,6 +127,7 @@ impl App {
         }) else {
             return;
         };
+        let _ = self.next_update_check_gen(cx);
         let version = release.version.clone();
         self.update_state = UpdateState::Downloading(version);
         self.sync_update_ui(cx);
@@ -178,7 +214,7 @@ impl App {
                             .icon(IconName::Close)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.update_state = UpdateState::Idle;
-                                cx.notify();
+                                this.sync_update_ui(cx);
                             })),
                     ),
             ),
@@ -273,7 +309,7 @@ impl App {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.update_dismissed = Some(dismiss_ver.clone());
                                     this.update_state = UpdateState::Idle;
-                                    cx.notify();
+                                    this.sync_update_ui(cx);
                                 })),
                         ),
                 )
@@ -318,7 +354,7 @@ impl App {
                             .icon(IconName::Close)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.update_state = UpdateState::Idle;
-                                cx.notify();
+                                this.sync_update_ui(cx);
                             })),
                     )
                     .child(div().text_xs().text_color(muted)),

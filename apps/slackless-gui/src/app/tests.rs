@@ -5883,3 +5883,720 @@ fn unreads_modified_shortcuts_and_search_drafts_thread_routing(cx: &mut gpui::Te
         );
     });
 }
+
+#[gpui::test]
+fn hidden_channel_notifies_and_visible_channel_suppresses_plain_and_thread_broadcast(
+    cx: &mut gpui::TestAppContext,
+) {
+    let mut fx = fixtures::load();
+    let me = fx.self_user.clone();
+    let peer = fx
+        .people()
+        .find(|u| u.id != me && !u.is_bot)
+        .expect("peer user")
+        .id
+        .clone();
+    let eng = ChannelId::from("C0ENG");
+    fx.notify_levels
+        .insert(eng.clone(), NotifyLevel::Everything);
+
+    let (root, app, cx) = mount_test_app(fx, cx);
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.preferences.update(cx, |p, cx| {
+                let mut s = p.settings().clone();
+                s.desktop_notifications = true;
+                s.schedule_enabled = false;
+                s.notify_level = 0;
+                s.thread_replies = true;
+                p.load_settings(s, window, cx);
+            });
+            app.select(eng.clone(), cx);
+
+            let plain = Message {
+                ts: Ts::from("1700000200.000100"),
+                user: Some(peer.clone()),
+                text: "hello channel".to_owned(),
+                ..Default::default()
+            };
+            let broadcast_reply = Message {
+                ts: Ts::from("1700000201.000100"),
+                thread_ts: Some(Ts::from("1700000100.000100")),
+                parent_user_id: Some(me.clone()),
+                subtype: Some(slackless_core::types::MessageSubtype::ThreadBroadcast),
+                user: Some(peer.clone()),
+                text: "broadcast to channel".to_owned(),
+                ..Default::default()
+            };
+
+            // 1. Viewing MainPage::Channel on C0ENG with an active window suppresses both
+            //    plain messages and ThreadBroadcast replies.
+            assert_eq!(app.page, MainPage::Channel);
+            assert_eq!(app.channel, eng);
+            assert!(
+                !app.should_notify_with_window_active(&eng, &plain, true, cx),
+                "visible active channel must suppress plain message"
+            );
+            assert!(
+                !app.should_notify_with_window_active(&eng, &broadcast_reply, true, cx),
+                "visible active channel must suppress ThreadBroadcast reply"
+            );
+
+            // 2. When the window is inactive, even the open MainPage::Channel notifies.
+            assert!(
+                app.should_notify_with_window_active(&eng, &plain, false, cx),
+                "inactive window must notify for plain message in open channel"
+            );
+            assert!(
+                app.should_notify_with_window_active(&eng, &broadcast_reply, false, cx),
+                "inactive window must notify for ThreadBroadcast in open channel"
+            );
+
+            // 3. Navigating to full-column pages leaves self.channel == C0ENG hidden behind
+            //    another page: active-window notifications must NOT be suppressed.
+            for page in [
+                MainPage::CatchUp,
+                MainPage::Threads,
+                MainPage::Later,
+                MainPage::Search,
+            ] {
+                app.page = page;
+                assert_eq!(app.channel, eng);
+                assert!(
+                    app.should_notify_with_window_active(&eng, &plain, true, cx),
+                    "hidden channel behind {page:?} must still notify"
+                );
+                assert!(
+                    app.should_notify_with_window_active(&eng, &broadcast_reply, true, cx),
+                    "ThreadBroadcast for hidden channel behind {page:?} must still notify"
+                );
+            }
+
+            // 4. Returning to MainPage::Channel restores active-window suppression for both.
+            app.page = MainPage::Channel;
+            assert!(!app.should_notify_with_window_active(&eng, &plain, true, cx));
+            assert!(!app.should_notify_with_window_active(&eng, &broadcast_reply, true, cx));
+        });
+    });
+    drop(root);
+}
+
+#[gpui::test]
+fn active_workspace_file_only_message_notification_falls_back_to_file_title_name_or_default(
+    cx: &mut gpui::TestAppContext,
+) {
+    use std::sync::Mutex;
+
+    struct NotifyRecorder {
+        delivered: Arc<Mutex<Vec<(String, String)>>>,
+    }
+    impl slackless_platform::Notifier for NotifyRecorder {
+        fn notify(&self, title: &str, body: &str) {
+            self.delivered
+                .lock()
+                .expect("recorder lock")
+                .push((title.to_owned(), body.to_owned()));
+        }
+    }
+    impl slackless_platform::BadgeSetter for NotifyRecorder {
+        fn set_badge(&self, _label: Option<&str>) {}
+    }
+    impl slackless_platform::IconSetter for NotifyRecorder {
+        fn set_icon(&self, _png: &[u8]) {}
+    }
+    impl slackless_platform::AboutPanel for NotifyRecorder {
+        fn show_about(&self) {}
+    }
+    impl slackless_platform::FullScreenItem for NotifyRecorder {
+        fn drop_system_full_screen_item(&self) {}
+    }
+    impl slackless_platform::SoundPlayer for NotifyRecorder {
+        fn play_sound(&self, _data: &[u8]) {}
+    }
+    impl slackless_platform::StatusBarItem for NotifyRecorder {
+        fn update_status_bar(
+            &self,
+            _icon_png: Option<&[u8]>,
+            _state: &slackless_platform::StatusBarState,
+        ) {
+        }
+        fn take_status_bar_action(&self) -> Option<slackless_platform::StatusBarAction> {
+            None
+        }
+    }
+    impl slackless_platform::AttentionRequester for NotifyRecorder {
+        fn request_attention(&self, _critical: bool) {}
+    }
+    impl slackless_platform::SpellChecker for NotifyRecorder {
+        fn check_spelling(
+            &self,
+            _text: &str,
+            _language: Option<&str>,
+        ) -> Vec<slackless_platform::Misspelling> {
+            Vec::new()
+        }
+        fn spelling_guesses(&self, _word: &str, _language: Option<&str>) -> Vec<String> {
+            Vec::new()
+        }
+        fn learn_word(&self, _word: &str) {}
+    }
+    impl slackless_platform::ShellOpener for NotifyRecorder {
+        fn open_file(&self, _path: &std::path::Path) -> Result<(), String> {
+            Ok(())
+        }
+        fn reveal_in_file_manager(&self, _path: &std::path::Path) -> Result<(), String> {
+            Ok(())
+        }
+        fn open_url_in_browser(
+            &self,
+            _url: &str,
+            _browser: slackless_platform::BrowserApp,
+        ) -> bool {
+            false
+        }
+    }
+    impl slackless_platform::LaunchAtLogin for NotifyRecorder {
+        fn set_launch_at_login(&self, _enabled: bool) {}
+    }
+    impl slackless_platform::CalendarProvider for NotifyRecorder {
+        fn is_calendar_busy(&self) -> Option<bool> {
+            None
+        }
+    }
+    impl slackless_platform::SpeechAnnouncer for NotifyRecorder {
+        fn announce(&self, _text: &str) {}
+    }
+
+    let mut fx = fixtures::load();
+    let me = fx.self_user.clone();
+    let peer = fx
+        .people()
+        .find(|u| u.id != me && !u.is_bot)
+        .expect("peer user")
+        .id
+        .clone();
+    let eng = ChannelId::from("C0ENG");
+    fx.notify_levels
+        .insert(eng.clone(), NotifyLevel::Everything);
+
+    let delivered = Arc::new(Mutex::new(Vec::new()));
+    let (root, app, cx) = mount_test_app(fx, cx);
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.os = Rc::new(NotifyRecorder {
+                delivered: Arc::clone(&delivered),
+            });
+            app.preferences.update(cx, |p, cx| {
+                let mut s = p.settings().clone();
+                s.desktop_notifications = true;
+                s.show_preview = true;
+                s.schedule_enabled = false;
+                s.notify_level = 0;
+                p.load_settings(s, window, cx);
+            });
+            app.select(ChannelId::from("C0DESIGN"), cx);
+
+            let msg_with_title = Message {
+                ts: Ts::from("1700000300.000100"),
+                user: Some(peer.clone()),
+                text: String::new(),
+                files: vec![File {
+                    id: slackless_core::types::FileId::from("F0Q4"),
+                    title: Some("Q4.pdf".to_owned()),
+                    name: Some("q4_raw.pdf".to_owned()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            app.message_posted(&eng, &msg_with_title, window, cx);
+
+            let msg_with_name = Message {
+                ts: Ts::from("1700000301.000100"),
+                user: Some(peer.clone()),
+                text: "   ".to_owned(),
+                files: vec![File {
+                    id: slackless_core::types::FileId::from("F0NAME"),
+                    title: None,
+                    name: Some("notes.txt".to_owned()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            app.message_posted(&eng, &msg_with_name, window, cx);
+
+            let msg_unnamed_file = Message {
+                ts: Ts::from("1700000302.000100"),
+                user: Some(peer.clone()),
+                text: String::new(),
+                files: vec![File {
+                    id: slackless_core::types::FileId::from("F0ANON"),
+                    title: None,
+                    name: None,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            app.message_posted(&eng, &msg_unnamed_file, window, cx);
+
+            let msg_empty = Message {
+                ts: Ts::from("1700000303.000100"),
+                user: Some(peer.clone()),
+                text: String::new(),
+                files: Vec::new(),
+                ..Default::default()
+            };
+            app.message_posted(&eng, &msg_empty, window, cx);
+        });
+    });
+
+    let records = delivered.lock().expect("recorder lock");
+    assert_eq!(records.len(), 4);
+    assert!(
+        records[0].1.contains("Q4.pdf"),
+        "file-only notification must include file title, got {:?}",
+        records[0].1
+    );
+    assert!(
+        records[1].1.contains("notes.txt"),
+        "file-only notification must fall back to file name, got {:?}",
+        records[1].1
+    );
+    assert!(
+        records[2].1.contains("Shared a file"),
+        "unnamed file-only notification must fall back to 'Shared a file', got {:?}",
+        records[2].1
+    );
+    assert!(
+        records[3].1.contains("New message"),
+        "empty text + no files notification must fall back to 'New message', got {:?}",
+        records[3].1
+    );
+    drop(root);
+}
+
+#[gpui::test]
+fn update_check_guards_stale_gen_and_downloading_and_dismiss_syncs_preferences(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::updater::{ReleaseInfo, UpdateState};
+
+    let sample_release = |ver: &str| ReleaseInfo {
+        version: ver.to_owned(),
+        html_url: format!("https://github.com/ankarhem/slackless/releases/tag/v{ver}"),
+        asset_name: "slackless.tar.gz".to_owned(),
+        download_url: "https://example.com/slackless.tar.gz".to_owned(),
+        sha256_url: None,
+        notes: vec!["Fix bugs".to_owned()],
+        is_prerelease: false,
+    };
+
+    let (root, app, cx) = mount_test_app(fixtures::load(), cx);
+
+    // 1. Stale generation and Downloading state both reject incoming check outcomes.
+    cx.update(|_, cx| {
+        app.update(cx, |app, cx| {
+            let gen1 = app.next_update_check_gen(cx);
+            let gen2 = app.next_update_check_gen(cx);
+            app.update_state = UpdateState::Checking;
+            app.sync_update_ui(cx);
+
+            assert!(
+                !app.apply_update_check_outcome(gen1, false, Ok(None), cx),
+                "stale generation must not overwrite newer manual check"
+            );
+            assert!(matches!(app.update_state, UpdateState::Checking));
+
+            assert!(
+                app.apply_update_check_outcome(gen2, true, Ok(Some(sample_release("9.9.9"))), cx),
+                "current generation must apply Available release"
+            );
+            assert!(matches!(app.update_state, UpdateState::Available(_)));
+
+            let gen3 = app.next_update_check_gen(cx);
+            app.update_state = UpdateState::Downloading("9.9.9".to_owned());
+            app.sync_update_ui(cx);
+            assert!(
+                !app.apply_update_check_outcome(gen3, false, Ok(None), cx),
+                "check outcome arriving during Downloading must be ignored"
+            );
+            assert!(
+                !app.apply_update_check_outcome(gen3, true, Err("network".to_owned()), cx),
+                "error outcome arriving during Downloading must be ignored"
+            );
+            assert!(matches!(app.update_state, UpdateState::Downloading(_)));
+        });
+    });
+
+    // 2. Dismissing Error banner syncs Preferences to Idle (adv-upd-check, not adv-upd-retry).
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.available_update = None;
+            app.update_state = UpdateState::Error("offline".to_owned());
+            app.sync_update_ui(cx);
+        });
+        let _ = window.draw(cx);
+    });
+    let close_err = cx
+        .debug_bounds("update-banner-close-err")
+        .expect("error banner close button")
+        .center();
+    cx.simulate_click(close_err, gpui::Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert!(matches!(app.read(cx).update_state, UpdateState::Idle));
+        let prefs = app.read(cx).preferences.clone();
+        prefs.update(cx, |p, cx| p.show(Section::Advanced, cx));
+        window.open_dialog(cx, move |dialog, _, _| {
+            dialog.w(px(720.)).child(prefs.clone())
+        });
+        let _ = window.draw(cx);
+    });
+    assert!(
+        cx.debug_bounds("adv-upd-retry").is_none(),
+        "Preferences must no longer render Error state after dismissing error banner"
+    );
+    assert!(
+        cx.debug_bounds("adv-upd-check").is_some(),
+        "Preferences must sync to Idle after dismissing error banner"
+    );
+    cx.update(|window, cx| window.close_dialog(cx));
+
+    // 3. Dismissing Available banner syncs Preferences to Idle with cached available_update
+    //    (renders adv-upd-download-cached instead of adv-upd-download).
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            let rel = sample_release("9.9.9");
+            app.available_update = Some(rel.clone());
+            app.update_state = UpdateState::Available(rel);
+            app.sync_update_ui(cx);
+        });
+        let _ = window.draw(cx);
+    });
+    let dismiss_avail = cx
+        .debug_bounds("update-banner-dismiss")
+        .expect("available banner dismiss button")
+        .center();
+    cx.simulate_click(dismiss_avail, gpui::Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert!(matches!(app.read(cx).update_state, UpdateState::Idle));
+        assert_eq!(app.read(cx).update_dismissed.as_deref(), Some("9.9.9"));
+        let prefs = app.read(cx).preferences.clone();
+        prefs.update(cx, |p, cx| p.show(Section::Advanced, cx));
+        window.open_dialog(cx, move |dialog, _, _| {
+            dialog.w(px(720.)).child(prefs.clone())
+        });
+        let _ = window.draw(cx);
+    });
+    assert!(
+        cx.debug_bounds("adv-upd-download").is_none(),
+        "Preferences must leave Available state after dismissing available banner"
+    );
+    assert!(
+        cx.debug_bounds("adv-upd-download-cached").is_some(),
+        "Preferences must sync to Idle (with cached release) after dismissing available banner"
+    );
+    drop(root);
+}
+
+#[gpui::test]
+fn calling_app_launch_and_disconnect_preserve_app_id(cx: &mut gpui::TestAppContext) {
+    use slackless_core::domain::calling::{CallMode, CallingApp};
+    use std::sync::Mutex;
+
+    let team_id = slackless_core::types::TeamId::from("T0CALL");
+    let mut store = slackless_core::store::Store::open_in_memory().expect("in-memory store");
+    store
+        .upsert_team(
+            &team_id,
+            &Team {
+                id: team_id.clone(),
+                name: "CallCo".to_owned(),
+                ..Default::default()
+            },
+        )
+        .expect("upsert team");
+    store
+        .upsert_conversation(
+            &team_id,
+            &Conversation {
+                id: ChannelId::from("C0ENG"),
+                name: Some("eng".to_owned()),
+                is_channel: true,
+                is_member: true,
+                ..Default::default()
+            },
+        )
+        .expect("upsert channel");
+    let shared: SharedStore = Arc::new(Mutex::new(store));
+    let session = slackless_core::auth::Session {
+        team_id,
+        user_id: UserId::from("U0ME"),
+        workspace_url: "https://callco.slack.com".to_owned(),
+        xoxc_token: "xoxc-test".to_owned(),
+        d_cookie: "xoxd-test".to_owned(),
+    };
+    let (bridge, core) = cx.update(|cx| CoreBridge::test_harness(session, shared, cx));
+    let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+    let (root, app, cx) = mount_app(fx, vec![bridge], cx);
+    let _ = core.drain_commands();
+
+    // 1. launch_calling_app preserves app_id on MessagingCommand::RunCommand.
+    let zoom = CallingApp {
+        id: "zoom".to_owned(),
+        name: "Zoom".to_owned(),
+        command: "/zoom".to_owned(),
+        app_id: Some("A0ZOOMAPP".to_owned()),
+        supports_audio_only: true,
+        logout_command: None,
+    };
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.launch_calling_app(&zoom, CallMode::Video, "Sprint", window, cx);
+        });
+    });
+    let cmds = core.drain_commands();
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::Messaging(MessagingCommand::RunCommand {
+                command,
+                args,
+                app_id,
+                ..
+            }) if command == "/zoom" && args == "Sprint" && app_id.as_deref() == Some("A0ZOOMAPP")
+        )),
+        "launch_calling_app must forward app_id Some(\"A0ZOOMAPP\"), got: {cmds:?}"
+    );
+
+    // 2. CallingAppLauncher disconnect button preserves selected.app_id through run_slash.
+    let teams = CallingApp {
+        id: "teams".to_owned(),
+        name: "Microsoft Teams".to_owned(),
+        command: "/teams-calls".to_owned(),
+        app_id: Some("A0TEAMSAPP".to_owned()),
+        supports_audio_only: true,
+        logout_command: Some("/teams-calls logout".to_owned()),
+    };
+    cx.update(|window, cx| {
+        let launcher =
+            dialogs::workflow::CallingAppLauncher::new(app.downgrade(), vec![teams], window, cx);
+        window.open_dialog(cx, move |dialog, _, _| {
+            dialog
+                .title("Start a call")
+                .w(px(460.))
+                .child(launcher.clone())
+        });
+        let _ = window.draw(cx);
+    });
+    let logout_pt = cx
+        .debug_bounds("call-app-logout")
+        .expect("call-app-logout button")
+        .center();
+    cx.simulate_click(logout_pt, gpui::Modifiers::default());
+    cx.run_until_parked();
+    let cmds = core.drain_commands();
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::Messaging(MessagingCommand::RunCommand {
+                command,
+                args,
+                app_id,
+                ..
+            }) if command == "/teams-calls"
+                && args == "logout"
+                && app_id.as_deref() == Some("A0TEAMSAPP")
+        )),
+        "CallingAppLauncher disconnect must forward app_id Some(\"A0TEAMSAPP\"), got: {cmds:?}"
+    );
+    drop(root);
+}
+
+#[gpui::test]
+fn compact_storage_guards_duplicate_runs_and_suppresses_stale_workspace_toast(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (bridge_a, _store_a) = memory_workspace("T0ALPHA", &["C0A"], &[]);
+    let (bridge_b, _store_b) = memory_workspace("T0BETA", &["C0B"], &[]);
+    let mut fx = bridge_a.snapshot(&HashMap::new()).expect("snapshot A");
+    fx.set_rail_workspaces(vec![
+        bridge_a.team_summary().expect("team A"),
+        bridge_b.team_summary().expect("team B"),
+    ]);
+    let (root, app, cx) = mount_app(fx, vec![bridge_a, bridge_b], cx);
+
+    // 1. Duplicate compact_storage calls while in flight are ignored: only one toast fires,
+    //    and the in-flight flag clears once compaction completes.
+    let before_toasts = cx.update(|window, cx| window.notifications(cx).len());
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.compact_storage(window, cx);
+            assert!(
+                app.ws.compacting_storage,
+                "first compact_storage call must mark compaction in flight"
+            );
+            app.compact_storage(window, cx);
+            assert!(app.ws.compacting_storage);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert!(
+            !app.read(cx).ws.compacting_storage,
+            "compacting_storage must clear after completion"
+        );
+        assert_eq!(
+            window.notifications(cx).len(),
+            before_toasts + 1,
+            "duplicate compact_storage call must not run a second VACUUM or toast twice"
+        );
+    });
+
+    // 2. Completing a compaction for a workspace that is no longer active clears that workspace's
+    //    parked in-flight flag and suppresses the toast on the newly active workspace.
+    let toasts_before_switch = cx.update(|window, cx| window.notifications(cx).len());
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.ws.compacting_storage = true;
+            app.switch_workspace(1, window, cx);
+            assert_eq!(
+                app.bridge.team_id(),
+                Some(&slackless_core::types::TeamId::from("T0BETA"))
+            );
+            assert!(
+                app.slots[0].state.compacting_storage,
+                "T0ALPHA in-flight flag must be preserved while parked"
+            );
+            assert!(
+                !app.ws.compacting_storage,
+                "T0BETA must not inherit T0ALPHA's in-flight flag"
+            );
+
+            // Stale Ok completion for T0ALPHA clears T0ALPHA's flag and suppresses toast.
+            app.finish_compact_storage(
+                &slackless_core::types::TeamId::from("T0ALPHA"),
+                Ok(4096),
+                window,
+                cx,
+            );
+            assert!(
+                !app.slots[0].state.compacting_storage,
+                "stale Ok completion must still clear T0ALPHA's parked in-flight flag"
+            );
+
+            // Stale Err completion for T0ALPHA also clears flag and suppresses toast.
+            app.slots[0].state.compacting_storage = true;
+            app.finish_compact_storage(
+                &slackless_core::types::TeamId::from("T0ALPHA"),
+                Err("locked".to_owned()),
+                window,
+                cx,
+            );
+            assert!(
+                !app.slots[0].state.compacting_storage,
+                "stale Err completion must still clear T0ALPHA's parked in-flight flag"
+            );
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|window, cx| window.notifications(cx).len()),
+        toasts_before_switch,
+        "stale workspace compaction completion must not toast on the active workspace"
+    );
+    drop(root);
+}
+
+#[gpui::test]
+fn huddle_invite_notification_routes_newly_seen_active_huddle_channel(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (bridge_a, _store_a) = memory_workspace("T0ALPHA", &["C0A"], &[]);
+    let (bridge_b, _store_b) = memory_workspace("T0BETA", &["C0B"], &[]);
+    let mut fx = bridge_a.snapshot(&HashMap::new()).expect("snapshot A");
+    fx.set_rail_workspaces(vec![
+        bridge_a.team_summary().expect("team A"),
+        bridge_b.team_summary().expect("team B"),
+    ]);
+    let (root, app, cx) = mount_app(fx, vec![bridge_a, bridge_b], cx);
+
+    let new_dm_b = ChannelId::from("D0NEWB");
+    let unseen_dm_b = ChannelId::from("D0UNSEEN");
+    let new_dm_a = ChannelId::from("D0NEWA");
+    let ghost_dm = ChannelId::from("D0GHOST");
+
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            // Populate active_huddles on background workspace 1 for a newly seen DM absent
+            // from fixtures and counts.
+            app.slots[1]
+                .state
+                .active_huddles
+                .insert(new_dm_b.clone(), vec![UserId::from("U0ALICE")]);
+
+            // 1. Workspace-scoped tag switches to workspace 1 and selects the new active-huddle DM.
+            let scoped_active =
+                parse_notification_target("huddle-invite:1:D0NEWB:R0CALL1").expect("scoped tag");
+            app.route_notification_target(scoped_active, window, cx);
+            assert_eq!(app.workspace, 1);
+            assert_eq!(
+                app.channel, new_dm_b,
+                "workspace-scoped HuddleInvite must select newly seen active_huddles channel"
+            );
+
+            // 2. Workspace-scoped tag also selects a brand-new DM not yet in fixtures/counts/active_huddles.
+            let scoped_unseen =
+                parse_notification_target("huddle-invite:1:D0UNSEEN:R0CALL2").expect("unseen tag");
+            app.route_notification_target(scoped_unseen, window, cx);
+            assert_eq!(app.workspace, 1);
+            assert_eq!(
+                app.channel, unseen_dm_b,
+                "workspace-scoped HuddleInvite must navigate directly after switching workspace"
+            );
+
+            // 3. Switch back to workspace 0; legacy tag (workspace: None) locates D0NEWB via
+            //    slot.state.active_huddles and selects it via ws.active_huddles.
+            app.switch_workspace(0, window, cx);
+            assert_eq!(app.workspace, 0);
+            assert!(app.slots[1].state.active_huddles.contains_key(&new_dm_b));
+            let legacy_bg =
+                parse_notification_target("huddle-invite:D0NEWB:R0CALL1").expect("legacy bg tag");
+            app.route_notification_target(legacy_bg, window, cx);
+            assert_eq!(
+                app.workspace, 1,
+                "legacy HuddleInvite must find owner workspace via slot.state.active_huddles"
+            );
+            assert_eq!(
+                app.channel, new_dm_b,
+                "legacy HuddleInvite must select channel present in ws.active_huddles"
+            );
+
+            // 4. Legacy tag for a newly seen active_huddles channel on the active workspace selects it.
+            app.switch_workspace(0, window, cx);
+            app.ws
+                .active_huddles
+                .insert(new_dm_a.clone(), vec![UserId::from("U0BOB")]);
+            let legacy_active =
+                parse_notification_target("huddle-invite:D0NEWA:R0CALL3").expect("legacy fg tag");
+            app.route_notification_target(legacy_active, window, cx);
+            assert_eq!(app.workspace, 0);
+            assert_eq!(
+                app.channel, new_dm_a,
+                "legacy HuddleInvite must select active workspace channel present only in active_huddles"
+            );
+
+            // 5. Legacy tag for an unknown channel not in any workspace's fixtures/counts/active_huddles
+            //    must not switch workspace or clobber the open channel.
+            let legacy_ghost =
+                parse_notification_target("huddle-invite:D0GHOST:R0CALL4").expect("ghost tag");
+            app.route_notification_target(legacy_ghost, window, cx);
+            assert_eq!(app.workspace, 0);
+            assert_eq!(
+                app.channel, new_dm_a,
+                "legacy HuddleInvite for unknown channel {ghost_dm} must not navigate"
+            );
+        });
+    });
+    drop(root);
+}

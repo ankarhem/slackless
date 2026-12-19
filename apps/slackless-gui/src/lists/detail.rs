@@ -592,6 +592,7 @@ pub(super) fn render_live_detail_drawer(
                 state,
                 fixtures,
                 actions.on_open_in_threads.as_ref(),
+                actions.on_post_comment.as_ref(),
                 actions.on_update_cell.is_none(),
                 cx,
             ));

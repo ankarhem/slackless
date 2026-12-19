@@ -657,6 +657,9 @@ impl App {
         if self.huddle_owner == Some(index) {
             self.clear_huddle_dock(cx);
         }
+        if self.huddle_invite_owner == Some(index) {
+            self.dismiss_huddle_invite(cx);
+        }
         let retired_bridge = self.slots.get_mut(index).and_then(|slot| {
             slot.team = Team::default();
             slot.parked = None;
@@ -1417,6 +1420,85 @@ mod tests {
                 .iter()
                 .any(|c| matches!(c, Command::Collab(CollabCommand::QuickSwitchSearch { .. }))),
             "overlay dismiss must cancel pending remote search debounce timer: {cmds:?}"
+        );
+    }
+
+    #[::gpui::test]
+    fn evict_signed_out_slot_dismisses_ringing_huddle_invite_and_accept_cannot_join_wrong_workspace(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+        let (b0, c0) = cx.update(|cx| make_live_ws("T0ALPHA_HI", "Alpha", "C0ALPHA", cx));
+        let (b1, _c1) = cx.update(|cx| make_live_ws("T0BETA_HI", "Beta", "C0BETA", cx));
+        let mut fx = b0.snapshot(&HashMap::new()).expect("snapshot");
+        fx.set_rail_workspaces(vec![
+            Team {
+                id: TeamId::from("T0ALPHA_HI"),
+                name: "Alpha".into(),
+                domain: "t0alpha_hi".into(),
+                ..Default::default()
+            },
+            Team {
+                id: TeamId::from("T0BETA_HI"),
+                name: "Beta".into(),
+                domain: "t0beta_hi".into(),
+                ..Default::default()
+            },
+        ]);
+        let slot: Rc<RefCell<Option<Entity<App>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new_multi(Arc::new(fx), vec![b0, b1], window, cx);
+            *slot_in.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = slot.borrow_mut().take().expect("App");
+        let _ = c0.drain_commands();
+
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                // Ring an invite owned by background workspace 1.
+                app.show_huddle_invite(
+                    1,
+                    crate::huddle_invite::PendingHuddleInvite {
+                        channel: ChannelId::from("C0BETA"),
+                        inviter: UserId::from("U0ALICE"),
+                        call_id: "R0INV".to_owned(),
+                    },
+                    window,
+                    cx,
+                );
+                assert!(app.huddle_invite.is_some());
+                assert_eq!(app.huddle_invite_owner, Some(1));
+
+                // Evicting signed-out workspace 1 must dismiss its ringing invite.
+                app.evict_signed_out_slot(1, cx);
+                assert!(
+                    app.huddle_invite.is_none(),
+                    "evicting a signed-out workspace must dismiss its ringing huddle invite"
+                );
+                assert_eq!(app.huddle_invite_owner, None);
+
+                // Even if an accept arrives for evicted workspace 1, it must never join on workspace 0.
+                app.accept_huddle_invite(1, ChannelId::from("C0BETA"), window, cx);
+                assert_eq!(app.workspace, 0);
+                assert!(
+                    app.huddle_session.is_none(),
+                    "accepting an invite for an evicted workspace must not join on the wrong workspace"
+                );
+            });
+        });
+
+        let cmds0 = c0.drain_commands();
+        assert!(
+            !cmds0
+                .iter()
+                .any(|c| matches!(c, Command::Huddle(HuddleCommand::Join { .. }))),
+            "workspace 0 must not receive HuddleCommand::Join for evicted workspace 1: {cmds0:?}"
         );
     }
 }

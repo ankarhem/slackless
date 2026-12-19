@@ -630,6 +630,29 @@ impl App {
                 });
             }) as crate::lists::DeleteListItemFn
         });
+        let on_post_comment = file_id.as_ref().map(|id| {
+            let lid = id.clone();
+            let this = cx.weak_entity();
+            Rc::new(
+                move |record_id: String, text: String, _: &mut Window, cx: &mut gpui::App| {
+                    let trimmed = text.trim();
+                    if lid.is_empty() || record_id.is_empty() || trimmed.is_empty() {
+                        return;
+                    }
+                    let (channel, thread_ts) =
+                        crate::lists::resolve_record_comment_target(&lid, &record_id, cx);
+                    let content = MessageContent::plain(trimmed.to_owned());
+                    let _ = this.update(cx, |app, _| {
+                        app.bridge.send(MessagingCommand::SendMessage {
+                            channel,
+                            content,
+                            thread_ts: Some(thread_ts),
+                            broadcast: false,
+                        });
+                    });
+                },
+            ) as crate::lists::ListPostCommentFn
+        });
         let on_open_in_threads = file_id.as_ref().map(|id| {
             let lid = id.clone();
             let this = cx.weak_entity();
@@ -697,6 +720,7 @@ impl App {
                 on_set_access,
                 on_delete_access,
                 on_load_comments,
+                on_post_comment,
                 on_open_in_threads,
                 on_add_tab,
                 on_delete_list,
@@ -982,6 +1006,22 @@ impl App {
                         .into_any_element(),
                         ActivitySplit::Closed => unreachable!(),
                     };
+                    let feed_pane: AnyElement = {
+                        let feed = div()
+                            .size_full()
+                            .debug_selector(|| "activity-split-feed".to_owned())
+                            .child(cached_pane(self.activity.clone()));
+                        if self.activity_split == ActivitySplit::Thread {
+                            // Keep `main_selection_pane` a sibling of `side_selection_pane`
+                            // (the outer wrapper skips `with_selection_pane` when
+                            // `activity_split_thread_open()` is true) so capture-phase clicks in
+                            // the split thread never trigger two nested panes.
+                            crate::messages::with_selection_pane(self.main_selection_pane, feed)
+                                .into_any_element()
+                        } else {
+                            feed.into_any_element()
+                        }
+                    };
                     let split = h_resizable("activity-split")
                         .with_handle_appearance(Rc::new(
                             |_: &gpui_kit::base::ResizeHandleContext,
@@ -997,12 +1037,7 @@ impl App {
                                     self.right_pane.is_open(),
                                 ))
                                 .size_range(px(320.)..px(1200.))
-                                .child(
-                                    div()
-                                        .size_full()
-                                        .debug_selector(|| "activity-split-feed".to_owned())
-                                        .child(cached_pane(self.activity.clone())),
-                                ),
+                                .child(feed_pane),
                         )
                         .child(resizable_panel().child(right_pane));
                     div()
@@ -1096,6 +1131,7 @@ impl App {
                 });
                 let panel = pins::pins_panel(
                     &self.fixtures,
+                    &self.channel,
                     pinned,
                     title,
                     close,
@@ -2137,45 +2173,49 @@ impl Render for App {
                     .child(cached_pane(self.sidebar.clone())),
             );
         }
-        let mut panels = panels.child(
-            resizable_panel().child(crate::messages::with_selection_pane(
-                self.main_selection_pane,
-                div()
-                    .relative()
-                    .size_full()
-                    .bg(background)
-                    .when(!side_panel, |column| {
-                        column
-                            .rounded_tr(px(PANEL_RADIUS))
-                            .rounded_br(px(PANEL_RADIUS))
-                    })
-                    .on_drop::<gpui::ExternalPaths>(cx.listener(
-                        |this, paths: &gpui::ExternalPaths, _, cx| {
-                            if !paths.paths().is_empty() {
-                                this.composer.update(cx, |composer, cx| {
-                                    composer.attach_paths(paths.paths().to_vec(), cx);
-                                });
-                            }
-                        },
-                    ))
-                    .drag_over::<gpui::ExternalPaths>(|style, _, _, cx| {
-                        style.border_2().border_color(cx.theme().link)
-                    })
-                    .child(main_column)
-                    // Light Slack's side panel casts its shadow over the conversation's edge.
-                    .when(!dark && side_panel, |column| {
-                        column.child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .bottom_0()
-                                .right_0()
-                                .w(px(16.))
-                                .bg(crate::theme::panel_shadow_edge()),
-                        )
-                    }),
-            )),
-        );
+        let main_column_body = div()
+            .relative()
+            .size_full()
+            .bg(background)
+            .when(!side_panel, |column| {
+                column
+                    .rounded_tr(px(PANEL_RADIUS))
+                    .rounded_br(px(PANEL_RADIUS))
+            })
+            .on_drop::<gpui::ExternalPaths>(cx.listener(
+                |this, paths: &gpui::ExternalPaths, _, cx| {
+                    if !paths.paths().is_empty() {
+                        this.composer.update(cx, |composer, cx| {
+                            composer.attach_paths(paths.paths().to_vec(), cx);
+                        });
+                    }
+                },
+            ))
+            .drag_over::<gpui::ExternalPaths>(|style, _, _, cx| {
+                style.border_2().border_color(cx.theme().link)
+            })
+            .child(main_column)
+            // Light Slack's side panel casts its shadow over the conversation's edge.
+            .when(!dark && side_panel, |column| {
+                column.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right_0()
+                        .w(px(16.))
+                        .bg(crate::theme::panel_shadow_edge()),
+                )
+            });
+        // When `ActivitySplit::Thread` is open, `render_main_column` mounts `main_selection_pane`
+        // and `side_selection_pane` as siblings inside the split instead of nesting them here.
+        let main_column_el: AnyElement = if self.activity_split_thread_open() {
+            main_column_body.into_any_element()
+        } else {
+            crate::messages::with_selection_pane(self.main_selection_pane, main_column_body)
+                .into_any_element()
+        };
+        let mut panels = panels.child(resizable_panel().child(main_column_el));
         if let Some(pane) = side_panel_el {
             panels = panels.child(
                 resizable_panel()

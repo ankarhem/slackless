@@ -2,6 +2,28 @@
 
 use super::*;
 
+/// Collect up to `limit` eligible huddle invitees and the count of remaining eligible teammates
+/// beyond the current page, without cloning the entire workspace user directory.
+fn collect_invite_page(
+    fixtures: &Fixtures,
+    in_huddle: &[slackless_core::types::UserId],
+    limit: usize,
+) -> (Vec<slackless_core::types::UserId>, usize) {
+    let mut shown = Vec::with_capacity(limit.min(64));
+    let mut total_eligible = 0usize;
+    for user in fixtures
+        .people()
+        .filter(|u| !u.is_bot && !u.deleted && !in_huddle.contains(&u.id))
+    {
+        total_eligible += 1;
+        if shown.len() < limit {
+            shown.push(user.id.clone());
+        }
+    }
+    let remaining = total_eligible.saturating_sub(shown.len());
+    (shown, remaining)
+}
+
 impl PopoutWindow {
     pub(super) fn render_huddle_active_popover(
         &self,
@@ -1251,7 +1273,7 @@ impl PopoutWindow {
             .try_global::<crate::huddle_state::HuddleBackgrounds>()
             .map(|catalogue| catalogue.0.clone());
         let send = self.send.clone();
-        let mut panel = v_flex()
+        let panel = v_flex()
             .p_3()
             .gap_2()
             .w(px(344.))
@@ -1268,6 +1290,51 @@ impl PopoutWindow {
                     .text_color(pal.popover_muted)
                     .child("Background"),
             );
+        let none_selected = active_bg.is_none_or(|id| id.trim().is_empty());
+        let send_none = send.clone();
+        let none_tile = v_flex()
+            .id("popout-huddle-theme-none")
+            .debug_selector(|| "popout-huddle-theme-none".to_owned())
+            .w(px(96.))
+            .gap_1()
+            .cursor_pointer()
+            .child(
+                div()
+                    .w(px(96.))
+                    .h(px(56.))
+                    .rounded_lg()
+                    .border_2()
+                    .border_color(if none_selected {
+                        pal.success
+                    } else {
+                        pal.popover_border
+                    })
+                    .bg(pal.drawer_surface)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        gpui_kit::component::Icon::new(IconName::X)
+                            .size(px(16.))
+                            .text_color(pal.popover_muted),
+                    ),
+            )
+            .child(div().text_xs().truncate().child("None"))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                (send_none)(HuddleCommand::SetBackground(String::new()).into());
+                if let Some(dock) = this.huddle_state_entity() {
+                    dock.update(cx, |d, cx| d.set_background_local(String::new(), cx));
+                }
+                this.close_huddle_popovers();
+                cx.notify();
+            }));
+        let mut scroll = v_flex()
+            .id("popout-huddle-theme-scroll")
+            .debug_selector(|| "popout-huddle-theme-scroll".to_owned())
+            .max_h(px(400.))
+            .overflow_y_scroll()
+            .gap_2()
+            .child(h_flex().flex_wrap().gap_2().child(none_tile));
         let Some(backgrounds) = backgrounds.filter(|catalogue| !catalogue.is_empty()) else {
             // Not here yet, or Slack could not be asked (opening the picker again retries).
             let note = if cx.has_global::<crate::huddle_state::HuddleBackgrounds>() {
@@ -1275,7 +1342,8 @@ impl PopoutWindow {
             } else {
                 "Loading backgrounds…"
             };
-            return panel.child(div().text_xs().text_color(pal.popover_muted).child(note));
+            return panel
+                .child(scroll.child(div().text_xs().text_color(pal.popover_muted).child(note)));
         };
         // Slack's catalogue, grouped by its categories in Slack's order.
         let mut category: Option<&str> = None;
@@ -1283,11 +1351,11 @@ impl PopoutWindow {
         for (ix, background) in backgrounds.iter().enumerate() {
             if category != Some(background.category_name.as_str()) {
                 if category.is_some() {
-                    panel = panel.child(row);
+                    scroll = scroll.child(row);
                     row = h_flex().flex_wrap().gap_2();
                 }
                 category = Some(background.category_name.as_str());
-                panel = panel.child(
+                scroll = scroll.child(
                     div()
                         .text_xs()
                         .text_color(pal.popover_muted)
@@ -1334,7 +1402,7 @@ impl PopoutWindow {
                     })),
             );
         }
-        panel.child(row)
+        panel.child(scroll.child(row))
     }
 
     fn render_huddle_invite_panel(
@@ -1344,13 +1412,10 @@ impl PopoutWindow {
         pal: &HuddlePalette,
         cx: &Context<Self>,
     ) -> gpui_kit::gpui::Div {
-        let candidates: Vec<_> = self
-            .fixtures
-            .people()
-            .filter(|u| !u.is_bot && !u.deleted && !people.contains(&u.id))
-            .take(12)
-            .cloned()
-            .collect();
+        let limit = self
+            .huddle_invite_limit
+            .max(crate::popout::HUDDLE_INVITE_PAGE_SIZE);
+        let (shown, remaining) = collect_invite_page(&self.fixtures, people, limit);
         let inv_ch = channel.clone();
         let send_inv = self.send.clone();
         let hover = pal.popover_hover;
@@ -1374,51 +1439,83 @@ impl PopoutWindow {
                     .child("Invite people to this huddle"),
             )
             .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_1p5()
-                    .children(candidates.into_iter().enumerate().map(|(ix, u)| {
-                        let uid = u.id.clone();
-                        let ch = inv_ch.clone();
-                        let send = send_inv.clone();
-                        let label = self.fixtures.user_name(&uid).to_owned();
-                        h_flex()
-                            .id(("popout-huddle-inv", ix))
-                            .debug_selector(move || format!("popout-huddle-inv-{ix}"))
-                            .px_2p5()
-                            .py_1()
-                            .gap_1p5()
-                            .items_center()
-                            .rounded_full()
-                            .cursor_pointer()
-                            .bg(surface)
-                            .hover(move |el| el.bg(hover))
-                            .text_xs()
-                            .text_color(pal.popover_fg)
-                            .child(
-                                gpui_kit::component::Icon::new(IconName::UserPlus)
-                                    .size(px(12.))
-                                    .text_color(pal.popover_muted),
-                            )
-                            .child(label)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                (send)(
-                                    HuddleCommand::Invite {
-                                        channel: ch.clone(),
-                                        users: vec![uid.clone()],
-                                    }
-                                    .into(),
-                                );
-                                actions::notify(
-                                    "Invitation sent",
-                                    "Notified member to join this huddle.",
-                                    window,
-                                    cx,
-                                );
-                                this.close_huddle_popovers();
-                                cx.notify();
-                            }))
-                    })),
+                div()
+                    .id("popout-huddle-invite-scroll")
+                    .debug_selector(|| "popout-huddle-invite-scroll".to_owned())
+                    .max_h(px(320.))
+                    .overflow_y_scroll()
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .child(h_flex().flex_wrap().gap_1p5().children(
+                                shown.into_iter().enumerate().map(|(ix, uid)| {
+                                    let ch = inv_ch.clone();
+                                    let send = send_inv.clone();
+                                    let label = self.fixtures.user_name(&uid).to_owned();
+                                    h_flex()
+                                        .id(("popout-huddle-inv", ix))
+                                        .debug_selector(move || format!("popout-huddle-inv-{ix}"))
+                                        .px_2p5()
+                                        .py_1()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(surface)
+                                        .hover(move |el| el.bg(hover))
+                                        .text_xs()
+                                        .text_color(pal.popover_fg)
+                                        .child(
+                                            gpui_kit::component::Icon::new(IconName::UserPlus)
+                                                .size(px(12.))
+                                                .text_color(pal.popover_muted),
+                                        )
+                                        .child(label)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            (send)(
+                                                HuddleCommand::Invite {
+                                                    channel: ch.clone(),
+                                                    users: vec![uid.clone()],
+                                                }
+                                                .into(),
+                                            );
+                                            actions::notify(
+                                                "Invitation sent",
+                                                "Notified member to join this huddle.",
+                                                window,
+                                                cx,
+                                            );
+                                            this.close_huddle_popovers();
+                                            cx.notify();
+                                        }))
+                                }),
+                            ))
+                            .when(remaining > 0, |col| {
+                                col.child(
+                                    h_flex()
+                                        .id("popout-huddle-invite-more")
+                                        .debug_selector(|| "popout-huddle-invite-more".to_owned())
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded_lg()
+                                        .cursor_pointer()
+                                        .justify_center()
+                                        .bg(surface)
+                                        .hover(move |el| el.bg(hover))
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pal.link)
+                                        .child(format!("Show more ({remaining} remaining)"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.huddle_invite_limit =
+                                                this.huddle_invite_limit.saturating_add(
+                                                    crate::popout::HUDDLE_INVITE_PAGE_SIZE,
+                                                );
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
+                    ),
             )
     }
 
@@ -1571,5 +1668,59 @@ impl PopoutWindow {
                         this.open_audio_video_preferences(cx);
                     })),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use slackless_core::types::{User, UserId};
+
+    use super::*;
+
+    #[test]
+    fn collect_invite_page_bounds_large_workspaces_and_filters_ineligible_users() {
+        let mut fx = crate::fixtures::load();
+        let mut users: Vec<User> = (0..75)
+            .map(|i| User {
+                id: UserId::from(format!("U0MEM{i:03}")),
+                name: format!("mem{i:03}"),
+                real_name: Some(format!("Member {i:03}")),
+                ..Default::default()
+            })
+            .collect();
+        users.push(User {
+            id: UserId::from("U0BOT"),
+            name: "bot".into(),
+            is_bot: true,
+            ..Default::default()
+        });
+        users.push(User {
+            id: UserId::from("U0DEL"),
+            name: "gone".into(),
+            deleted: true,
+            ..Default::default()
+        });
+        fx.replace_users(users);
+
+        let in_huddle = vec![UserId::from("U0MEM000"), UserId::from("U0MEM001")];
+        let page = crate::popout::HUDDLE_INVITE_PAGE_SIZE;
+
+        // First page caps at `page` (30) and reports 73 - 30 = 43 remaining.
+        let (first, rem1) = collect_invite_page(&fx, &in_huddle, page);
+        assert_eq!(first.len(), page);
+        assert_eq!(rem1, 73 - page);
+        assert!(!first.contains(&UserId::from("U0BOT")));
+        assert!(!first.contains(&UserId::from("U0DEL")));
+        assert!(!first.contains(&UserId::from("U0MEM000")));
+
+        // Second page doubles the cap to 60 and reports 13 remaining.
+        let (second, rem2) = collect_invite_page(&fx, &in_huddle, page * 2);
+        assert_eq!(second.len(), page * 2);
+        assert_eq!(rem2, 73 - page * 2);
+
+        // Third page reaches all 73 eligible users with 0 remaining.
+        let (third, rem3) = collect_invite_page(&fx, &in_huddle, page * 3);
+        assert_eq!(third.len(), 73);
+        assert_eq!(rem3, 0);
     }
 }

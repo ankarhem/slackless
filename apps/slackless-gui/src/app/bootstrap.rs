@@ -1680,6 +1680,106 @@ fn wire_feature_view_subscriptions(
     ]
 }
 
+impl App {
+    pub(super) fn route_notification_target(
+        &mut self,
+        target: helpers::NotificationTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            helpers::NotificationTarget::HuddleInvite {
+                workspace, channel, ..
+            } => {
+                if let Some(ws_ix) = workspace {
+                    if !self.rail.contains(&ws_ix) {
+                        return;
+                    }
+                    if ws_ix != self.workspace {
+                        self.switch_workspace(ws_ix, window, cx);
+                        if self.workspace != ws_ix {
+                            return;
+                        }
+                    }
+                    self.select(channel, cx);
+                } else {
+                    if self.fixtures.conversation(&channel).is_none()
+                        && !self.ws.counts.contains_key(&channel)
+                        && !self.ws.active_huddles.contains_key(&channel)
+                    {
+                        let owner = self.slots.iter().enumerate().find_map(|(ix, slot)| {
+                            if ix == self.workspace || !self.rail.contains(&ix) {
+                                return None;
+                            }
+                            let in_parked = slot
+                                .parked
+                                .as_ref()
+                                .is_some_and(|p| p.fixtures.conversation(&channel).is_some());
+                            let in_counts = slot.state.counts.contains_key(&channel);
+                            let in_huddles = slot.state.active_huddles.contains_key(&channel);
+                            (in_parked || in_counts || in_huddles).then_some(ix)
+                        });
+                        if let Some(ws_ix) = owner {
+                            self.switch_workspace(ws_ix, window, cx);
+                            if self.workspace != ws_ix {
+                                return;
+                            }
+                        }
+                    }
+                    if self.fixtures.conversation(&channel).is_some()
+                        || self.ws.counts.contains_key(&channel)
+                        || self.ws.active_huddles.contains_key(&channel)
+                    {
+                        self.select(channel, cx);
+                    }
+                }
+            }
+            helpers::NotificationTarget::Message {
+                workspace,
+                channel,
+                ts,
+            } => {
+                if let Some(ws_ix) = workspace {
+                    if ws_ix != self.workspace {
+                        self.switch_workspace(ws_ix, window, cx);
+                        if self.workspace != ws_ix {
+                            return;
+                        }
+                    }
+                } else if self.fixtures.conversation(&channel).is_none()
+                    && !self.ws.counts.contains_key(&channel)
+                {
+                    // Foreground notification tags omit workspace index; if the user switched
+                    // workspaces before clicking, locate the workspace that actually owns `channel`
+                    // rather than opening a foreign channel ID in the active workspace. A newly
+                    // arrived DM/group DM may be in `counts` before its snapshot reload lands.
+                    let owner = self.slots.iter().enumerate().find_map(|(ix, slot)| {
+                        if ix == self.workspace || !self.rail.contains(&ix) {
+                            return None;
+                        }
+                        let in_parked = slot
+                            .parked
+                            .as_ref()
+                            .is_some_and(|p| p.fixtures.conversation(&channel).is_some());
+                        let in_counts = slot.state.counts.contains_key(&channel);
+                        (in_parked || in_counts).then_some(ix)
+                    });
+                    if let Some(ws_ix) = owner {
+                        self.switch_workspace(ws_ix, window, cx);
+                        if self.workspace != ws_ix {
+                            return;
+                        }
+                    } else if self.slots.len() > 1 {
+                        return;
+                    }
+                }
+                self.select(channel, cx);
+                self.messages.update(cx, |list, cx| list.reveal(&ts, cx));
+            }
+        }
+    }
+}
+
 fn install_os_and_lifecycle_hooks(app: &Entity<App>, window: &mut Window, cx: &mut gpui::App) {
     // Route member-hover-card trigger reports (mention pills, author names) to this root.
     hover_card::init(app, window, cx);
@@ -1698,47 +1798,14 @@ fn install_os_and_lifecycle_hooks(app: &Entity<App>, window: &mut Window, cx: &m
             });
             return;
         }
-        let Some((ws_opt, channel, ts)) = parse_notification_target(&response.tag) else {
+        let Some(target) = parse_notification_target(&response.tag) else {
             return;
         };
         cx.activate(true);
         let _ = notif_window.update(cx, |_, window, cx| {
             window.activate_window();
             let _ = notif_app.update(cx, |app, cx| {
-                if let Some(ws_ix) = ws_opt {
-                    if ws_ix != app.workspace {
-                        app.switch_workspace(ws_ix, window, cx);
-                    }
-                } else if app.fixtures.conversation(&channel).is_none()
-                    && !app.ws.counts.contains_key(&channel)
-                {
-                    // Foreground notification tags omit workspace index; if the user switched
-                    // workspaces before clicking, locate the workspace that actually owns `channel`
-                    // rather than opening a foreign channel ID in the active workspace. A newly
-                    // arrived DM/group DM may be in `counts` before its snapshot reload lands.
-                    let owner = app.slots.iter().enumerate().find_map(|(ix, slot)| {
-                        if ix == app.workspace {
-                            return None;
-                        }
-                        let in_parked = slot
-                            .parked
-                            .as_ref()
-                            .is_some_and(|p| p.fixtures.conversation(&channel).is_some());
-                        let in_counts = slot.state.counts.contains_key(&channel);
-                        if in_parked || in_counts {
-                            Some(ix)
-                        } else {
-                            None
-                        }
-                    });
-                    if let Some(ws_ix) = owner {
-                        app.switch_workspace(ws_ix, window, cx);
-                    } else if app.slots.len() > 1 {
-                        return;
-                    }
-                }
-                app.select(channel, cx);
-                app.messages.update(cx, |list, cx| list.reveal(&ts, cx));
+                app.route_notification_target(target, window, cx);
             });
         });
     });

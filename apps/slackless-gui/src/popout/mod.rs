@@ -263,6 +263,10 @@ pub(super) enum HuddleDrawer {
     Diagnostics,
 }
 
+/// Number of invitee chips rendered per page in the huddle Invite popover so large workspaces
+/// remain O(1) per frame while keeping every teammate reachable via "Show more".
+pub(in crate::popout) const HUDDLE_INVITE_PAGE_SIZE: usize = 30;
+
 /// Active popover or modal inside the Pop-out Huddle Window (mutually exclusive).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum HuddlePopover {
@@ -304,6 +308,7 @@ pub struct PopoutWindow {
     _huddle_popout_guard: Option<HuddlePopoutGuard>,
     reload_gen: u64,
     huddle_popover: Option<HuddlePopover>,
+    huddle_invite_limit: usize,
     huddle_share_tab: HuddleShareTab,
     huddle_share_selected: Option<String>,
     huddle_share_audio: bool,
@@ -326,6 +331,8 @@ pub struct PopoutWindow {
     huddle_thread_root_cache: Option<Ts>,
     huddle_thread_store_msgs: Vec<Message>,
     huddle_thread_local: Vec<Message>,
+    huddle_thread_scroll: ScrollHandle,
+    huddle_thread_drawer_open: bool,
     huddle_devices: slackless_core::huddle::AudioDevices,
     huddle_cameras: Vec<slackless_core::huddle::CameraDeviceInfo>,
     huddle_selected_camera: Option<usize>,
@@ -490,13 +497,15 @@ impl PopoutWindow {
             PopoutKind::Conversation { channel, .. } | PopoutKind::Thread { channel, .. } => {
                 Some(channel.clone())
             }
+            PopoutKind::Huddle { source, .. } => source
+                .upgrade()
+                .map(|state| state.read(cx).session().channel.clone()),
             PopoutKind::Activity { .. }
             | PopoutKind::Later { .. }
             | PopoutKind::Canvas { .. }
-            | PopoutKind::Files { .. }
-            | PopoutKind::Huddle { .. } => None,
+            | PopoutKind::Files { .. } => None,
         };
-        if let (Some(ch), Some((weak_later, workspace))) = (active_channel.clone(), &later_sync)
+        if let (Some(ch), Some((weak_later, workspace))) = (active_channel, &later_sync)
             && let Some(later) = weak_later.upgrade()
         {
             saved = later
@@ -508,11 +517,18 @@ impl PopoutWindow {
                 .collect();
             let workspace = *workspace;
             subscriptions.push(cx.observe(&later, move |this, later, cx| {
+                let target_ch = match &this.kind {
+                    PopoutKind::Huddle { source, .. } => source
+                        .upgrade()
+                        .map(|s| s.read(cx).session().channel.clone())
+                        .unwrap_or_else(|| ch.clone()),
+                    _ => ch.clone(),
+                };
                 this.saved = later
                     .read(cx)
                     .saved_in(workspace)
                     .into_iter()
-                    .filter(|(c, _)| *c == ch)
+                    .filter(|(c, _)| *c == target_ch)
                     .map(|(_, ts)| ts)
                     .collect();
                 cx.notify();
@@ -679,6 +695,7 @@ impl PopoutWindow {
             _huddle_popout_guard: huddle_popout_guard,
             reload_gen: 0,
             huddle_popover: None,
+            huddle_invite_limit: HUDDLE_INVITE_PAGE_SIZE,
             huddle_share_tab: HuddleShareTab::Screen,
             huddle_share_selected: None,
             huddle_share_audio: false,
@@ -700,6 +717,8 @@ impl PopoutWindow {
             huddle_thread_root_cache: None,
             huddle_thread_store_msgs: Vec::new(),
             huddle_thread_local: Vec::new(),
+            huddle_thread_scroll: ScrollHandle::new(),
+            huddle_thread_drawer_open: false,
             huddle_devices: slackless_core::huddle::AudioDevices::default(),
             huddle_cameras: Vec::new(),
             huddle_selected_camera: None,
@@ -761,6 +780,14 @@ impl Render for PopoutWindow {
                     cx.drop_image(img, if multi_popout { None } else { Some(window) });
                 }
             }
+            let thread_open = self.huddle_drawer == Some(HuddleDrawer::Thread);
+            if thread_open && !self.huddle_thread_drawer_open {
+                self.huddle_thread_scroll.scroll_to_bottom();
+            }
+            self.huddle_thread_drawer_open = thread_open;
+            if self.huddle_popover != Some(HuddlePopover::Invite) {
+                self.huddle_invite_limit = HUDDLE_INVITE_PAGE_SIZE;
+            }
             let viewport = window.viewport_size();
             let viewport: (f32, f32) = (viewport.width.into(), viewport.height.into());
             let root = self
@@ -772,6 +799,8 @@ impl Render for PopoutWindow {
                     cx.listener(|this, _: &crate::app::ToggleHuddleMute, _, cx| {
                         if let Some(st) = this.huddle_state_entity() {
                             st.update(cx, |s, cx| s.request_toggle_mute(cx));
+                        } else {
+                            crate::huddle_state::request_toggle_active_huddle_mute(cx);
                         }
                     }),
                 );
@@ -839,6 +868,9 @@ impl Render for PopoutWindow {
             .text_color(fg)
             .on_action(|_: &crate::menu_bar::CloseWindow, window, _| {
                 window.remove_window();
+            })
+            .on_action(|_: &crate::app::ToggleHuddleMute, _, cx| {
+                crate::huddle_state::request_toggle_active_huddle_mute(cx);
             })
             .on_key_down(
                 cx.listener(|this, event: &gpui_kit::gpui::KeyDownEvent, window, cx| {

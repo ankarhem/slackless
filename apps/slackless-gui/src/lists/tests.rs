@@ -1728,7 +1728,7 @@ fn live_list_detail_cell_editors_subtasks_bulk_archive_and_share_access_work(
     assert_eq!(access_sets.borrow().as_slice(), [ListAccessLevel::Owner]);
     assert_eq!(access_dels.borrow().as_slice(), [(0, 1), (1, 0)]);
 
-    // Settings tab -> toggle "Limit sharing to list owners only" and verify panel state + status note.
+    // Settings tab -> "Limit sharing" is read-only on live lists (`!is_fixture`) and must not fake success.
     let set_tab = vcx
         .debug_bounds("list-share-tab-Settings")
         .expect("list-share-tab-Settings")
@@ -1736,6 +1736,7 @@ fn live_list_detail_cell_editors_subtasks_bulk_archive_and_share_access_work(
     vcx.simulate_click(set_tab, Modifiers::default());
     vcx.run_until_parked();
     vcx.update(|window, cx| {
+        mutate_panel("F0LSTW", |s| s.share_status = None, window, cx);
         let _ = window.draw(cx);
     });
     let limit_pt = vcx
@@ -1748,27 +1749,14 @@ fn live_list_detail_cell_editors_subtasks_bulk_archive_and_share_access_work(
         let _ = window.draw(cx);
         let st = panel_state("F0LSTW", cx);
         assert!(
-            st.share_limit_sharing,
-            "clicking limit-sharing checkbox must enable share_limit_sharing"
+            !st.share_limit_sharing,
+            "clicking limit-sharing on a live list must not mutate share_limit_sharing locally"
         );
         assert!(
-            st.share_status
-                .as_ref()
-                .is_some_and(|(err, msg)| !err && msg.contains("owners")),
-            "status must confirm sharing limited to owners; got {:?}",
+            st.share_status.is_none(),
+            "clicking limit-sharing on a live list must not set a fake success status; got {:?}",
             st.share_status
         );
-    });
-    // Toggle back off to verify both branches of the message.
-    let limit_pt2 = vcx
-        .debug_bounds("list-limit-share-F0LSTW")
-        .expect("list-limit-share-F0LSTW")
-        .center();
-    vcx.simulate_click(limit_pt2, Modifiers::default());
-    vcx.run_until_parked();
-    vcx.update(|window, cx| {
-        let _ = window.draw(cx);
-        assert!(!panel_state("F0LSTW", cx).share_limit_sharing);
     });
 
     // Close Share panel via toolbar toggle button.
@@ -2185,6 +2173,380 @@ fn list_detail_drawer_toggles_multi_user_assignees_and_rejects_non_finite_number
             ),
         }
     }
+
+    vcx.update(|_, cx| clear_ui_store(cx));
+}
+
+#[gpui::test]
+fn live_list_item_comment_mentions_refresh_and_invoke_post_callback(cx: &mut gpui::TestAppContext) {
+    use gpui::{Context, Focusable as _, IntoElement, Modifiers, Render};
+    use gpui_kit::VisualTestContext;
+    use std::cell::RefCell;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+        clear_ui_store(cx);
+    });
+
+    let data = SlackListData {
+        file_id: "F0CMTLIVE".into(),
+        title: "Comments List".into(),
+        description: String::new(),
+        columns: vec![SlackListColumn {
+            id: "col_title".into(),
+            key: "name".into(),
+            name: "Task".into(),
+            kind: "text".into(),
+            is_primary: true,
+            choices: Vec::new(),
+        }],
+        rows: vec![SlackListRow {
+            id: "Rec42".into(),
+            cells: HashMap::from([(
+                "col_title".into(),
+                SlackListCellValue::Text("Ship release".into()),
+            )]),
+        }],
+    };
+
+    let posted: Rc<RefCell<Vec<(String, String)>>> = Rc::new(RefCell::new(Vec::new()));
+    let posted_in = posted.clone();
+    let data_init = data.clone();
+
+    struct CommentPostHost {
+        fixtures: Fixtures,
+        data: SlackListData,
+        posted: Rc<RefCell<Vec<(String, String)>>>,
+    }
+    impl Render for CommentPostHost {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let posted = self.posted.clone();
+            let loaded = Ok(self.data.clone());
+            live_list_view(
+                Some(&loaded),
+                &self.fixtures,
+                "",
+                None,
+                None,
+                ListActions {
+                    on_post_comment: Some(Rc::new(move |rid, text, _, _| {
+                        posted.borrow_mut().push((rid, text));
+                    })),
+                    ..Default::default()
+                },
+                cx,
+            )
+        }
+    }
+
+    let win = cx.open_window(
+        gpui::size(gpui::px(1100.), gpui::px(900.)),
+        move |window, cx| {
+            let mut fixtures = crate::fixtures::load();
+            fixtures.sample = false;
+            let host = cx.new(|_| CommentPostHost {
+                fixtures,
+                data: data_init,
+                posted: posted_in,
+            });
+            gpui_kit::base::Root::new(host, window, cx)
+        },
+    );
+    let mut vcx = VisualTestContext::from_window(win.into(), cx);
+    vcx.update(|window, cx| {
+        select_list_record("F0CMTLIVE", "Rec42", &data, cx);
+        let _ = window.draw(cx);
+    });
+
+    let add_pt = vcx
+        .debug_bounds("list-item-comment-add")
+        .expect("list-item-comment-add")
+        .center();
+    vcx.simulate_click(add_pt, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let inp = panel_state("F0CMTLIVE", cx)
+            .comment_input
+            .expect("comment_input");
+        inp.read(cx).focus_handle(cx).focus(window, cx);
+    });
+
+    // Type "ping @al" without manual `window.refresh()`; Change subscription refreshes windows.
+    vcx.simulate_input("ping @al");
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    assert!(
+        vcx.debug_bounds("list-comment-mention-0").is_some(),
+        "typing @al in item comment box must immediately render list-comment-mention-0"
+    );
+
+    let post_pt = vcx
+        .debug_bounds("list-item-comment-post")
+        .expect("list-item-comment-post")
+        .center();
+    vcx.simulate_click(post_pt, Modifiers::default());
+    vcx.run_until_parked();
+    assert_eq!(
+        posted.borrow().as_slice(),
+        [("Rec42".to_owned(), "ping @al".to_owned())],
+        "clicking Post comment must invoke on_post_comment with (record_id, text)"
+    );
+
+    vcx.update(|_, cx| clear_ui_store(cx));
+}
+
+#[gpui::test]
+fn live_list_share_disables_general_access_and_limit_sharing(cx: &mut gpui::TestAppContext) {
+    use gpui::{Context, IntoElement, Modifiers, Render};
+    use gpui_kit::VisualTestContext;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+        clear_ui_store(cx);
+    });
+
+    struct LiveShareHost {
+        fixtures: Fixtures,
+    }
+    impl Render for LiveShareHost {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let state = panel_state("F_LIVE", cx);
+            let actions = ListActions::default();
+            v_flex()
+                .size_full()
+                .children(share::render_list_share_panel(
+                    "F_LIVE",
+                    "Live Roadmap",
+                    3,
+                    &self.fixtures,
+                    &state,
+                    &actions,
+                    cx,
+                ))
+        }
+    }
+
+    let win = cx.open_window(gpui::size(gpui::px(600.), gpui::px(800.)), |window, cx| {
+        let mut fixtures = crate::fixtures::load();
+        fixtures.sample = false;
+        let host = cx.new(|_| LiveShareHost { fixtures });
+        gpui_kit::base::Root::new(host, window, cx)
+    });
+    let mut vcx = VisualTestContext::from_window(win.into(), cx);
+    vcx.update(|window, cx| {
+        mutate_panel(
+            "F_LIVE",
+            |s| {
+                s.share_open = true;
+                s.share_tab = share::ListShareTab::Access;
+            },
+            window,
+            cx,
+        );
+        let _ = window.draw(cx);
+    });
+
+    let edit_pt = vcx
+        .debug_bounds("list-gen-F_LIVE-edit")
+        .expect("list-gen-F_LIVE-edit")
+        .center();
+    vcx.simulate_click(edit_pt, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let st = panel_state("F_LIVE", cx);
+        assert!(
+            st.share_general_access.is_empty(),
+            "live list General access button must not mutate state"
+        );
+        assert!(
+            st.share_status.is_none(),
+            "live list General access button must not set fake share_status"
+        );
+    });
+
+    let settings_tab = vcx
+        .debug_bounds("list-share-tab-Settings")
+        .expect("list-share-tab-Settings")
+        .center();
+    vcx.simulate_click(settings_tab, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+
+    let limit_pt = vcx
+        .debug_bounds("list-limit-share-F_LIVE")
+        .expect("list-limit-share-F_LIVE")
+        .center();
+    vcx.simulate_click(limit_pt, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let st = panel_state("F_LIVE", cx);
+        assert!(
+            !st.share_limit_sharing,
+            "live list Limit sharing control must not mutate state"
+        );
+        assert!(
+            st.share_status.is_none(),
+            "live list Limit sharing control must not set fake share_status"
+        );
+    });
+
+    vcx.update(|_, cx| clear_ui_store(cx));
+}
+
+#[test]
+fn list_toolbar_lazy_exports_match_eager_csv_and_json() {
+    let fixtures = crate::fixtures::load();
+    let owner_id = fixtures.self_user.clone();
+    let data = SlackListData {
+        file_id: "F0EXP".into(),
+        title: "Export Check".into(),
+        description: "Verify lazy CSV and JSON exports".into(),
+        columns: vec![
+            SlackListColumn {
+                id: "c_title".into(),
+                key: "name".into(),
+                name: "Task".into(),
+                kind: "text".into(),
+                is_primary: true,
+                choices: Vec::new(),
+            },
+            SlackListColumn {
+                id: "c_owner".into(),
+                key: "owner".into(),
+                name: "Owner".into(),
+                kind: "user".into(),
+                is_primary: false,
+                choices: Vec::new(),
+            },
+            SlackListColumn {
+                id: "c_done".into(),
+                key: "done".into(),
+                name: "Done".into(),
+                kind: "checkbox".into(),
+                is_primary: false,
+                choices: Vec::new(),
+            },
+        ],
+        rows: vec![SlackListRow {
+            id: "R1".into(),
+            cells: HashMap::from([
+                (
+                    "c_title".into(),
+                    SlackListCellValue::Text("Ship, \"v2\"".into()),
+                ),
+                ("c_owner".into(), SlackListCellValue::Users(vec![owner_id])),
+                ("c_done".into(), SlackListCellValue::Checkbox(true)),
+            ]),
+        }],
+    };
+
+    let (make_csv, make_json) = toolbar::build_lazy_list_exports(&data, &fixtures);
+    let expected_csv = list_to_csv(&data, &fixtures);
+    let expected_json = list_to_json(&data, &fixtures);
+
+    assert_eq!(make_csv(), expected_csv);
+    assert_eq!(make_json(), expected_json);
+    // Repeated invocations (multiple button clicks) stay consistent.
+    assert_eq!(make_csv(), expected_csv);
+    assert_eq!(make_json(), expected_json);
+}
+
+#[gpui::test]
+fn fixture_list_share_removing_last_editor_and_channel_stays_empty(cx: &mut gpui::TestAppContext) {
+    use gpui::{Context, IntoElement, Modifiers, Render};
+    use gpui_kit::VisualTestContext;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+        clear_ui_store(cx);
+    });
+
+    struct FixtureListShareHost {
+        fixtures: Fixtures,
+    }
+    impl Render for FixtureListShareHost {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let state = panel_state("fixture", cx);
+            let actions = ListActions::default();
+            v_flex()
+                .size_full()
+                .children(share::render_list_share_panel(
+                    "fixture",
+                    "Fixture Tracker",
+                    2,
+                    &self.fixtures,
+                    &state,
+                    &actions,
+                    cx,
+                ))
+        }
+    }
+
+    let win = cx.open_window(gpui::size(gpui::px(600.), gpui::px(900.)), |window, cx| {
+        let fixtures = crate::fixtures::load();
+        let host = cx.new(|_| FixtureListShareHost { fixtures });
+        gpui_kit::base::Root::new(host, window, cx)
+    });
+    let mut vcx = VisualTestContext::from_window(win.into(), cx);
+    vcx.update(|window, cx| {
+        mutate_panel(
+            "fixture",
+            |s| {
+                s.share_open = true;
+                s.share_tab = share::ListShareTab::Access;
+            },
+            window,
+            cx,
+        );
+        let _ = window.draw(cx);
+    });
+
+    let rm_usr = vcx
+        .debug_bounds("list-share-rm-usr-fixture-0")
+        .expect("default fixture editor remove button")
+        .center();
+    vcx.simulate_click(rm_usr, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let st = panel_state("fixture", cx);
+        assert!(st.share_local_editors.is_empty());
+        assert!(st.share_editors_seeded);
+    });
+    assert!(
+        vcx.debug_bounds("list-share-rm-usr-fixture-0").is_none(),
+        "removing the last fixture editor must stay empty on subsequent renders"
+    );
+
+    let rm_ch = vcx
+        .debug_bounds("list-share-rm-ch-fixture-0")
+        .expect("default fixture channel remove button")
+        .center();
+    vcx.simulate_click(rm_ch, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let st = panel_state("fixture", cx);
+        assert!(st.share_local_channels.is_empty());
+        assert!(st.share_channels_seeded);
+    });
+    assert!(
+        vcx.debug_bounds("list-share-rm-ch-fixture-0").is_none(),
+        "removing the last fixture channel must stay empty on subsequent renders"
+    );
 
     vcx.update(|_, cx| clear_ui_store(cx));
 }

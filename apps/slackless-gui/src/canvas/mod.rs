@@ -215,6 +215,7 @@ pub(super) struct CanvasUiState {
     pub(super) share_general_access: String,
     pub(super) share_limit_sharing: bool,
     pub(super) share_local_editors: Vec<UserId>,
+    pub(super) share_editors_seeded: bool,
     pub(super) share_status: Option<(bool, String)>,
     pub(super) link_copied: bool,
     /// Two-step inline Delete confirmation & fixture deleted state (`F-COLLAB-158`).
@@ -267,6 +268,7 @@ impl Default for CanvasUiState {
             share_general_access: String::new(),
             share_limit_sharing: false,
             share_local_editors: Vec::new(),
+            share_editors_seeded: false,
             share_status: None,
             link_copied: false,
             confirm_delete: false,
@@ -342,17 +344,28 @@ pub(super) fn ensure_focus_handle(key: &str, cx: &mut App) -> FocusHandle {
     fh
 }
 
-/// Clear a dismissed `/` slash palette position once the active slash query moves or disappears.
-pub(super) fn sync_slash_dismissal(key: &str, slash_start: Option<usize>, cx: &mut App) {
-    if !cx.has_global::<CanvasUiStore>() {
-        return;
-    }
-    if let Some(panel) = cx.global_mut::<CanvasUiStore>().panels.get_mut(key)
-        && panel.slash_dismissed_at.is_some()
-        && panel.slash_dismissed_at != slash_start
+/// Sync editor state after a `TextareaState` text change: clear dismissed `/` positions once
+/// the slash query moves or disappears, invalidate redo history on genuine user edits, and
+/// refresh windows so the slash palette and undo/redo controls update immediately.
+pub(super) fn sync_editor_change(
+    key: &str,
+    current_text: &str,
+    slash_start: Option<usize>,
+    cx: &mut App,
+) {
+    if cx.has_global::<CanvasUiStore>()
+        && let Some(panel) = cx.global_mut::<CanvasUiStore>().panels.get_mut(key)
     {
-        panel.slash_dismissed_at = None;
+        if panel.slash_dismissed_at.is_some() && panel.slash_dismissed_at != slash_start {
+            panel.slash_dismissed_at = None;
+        }
+        if !panel.redo_stack.is_empty()
+            && panel.undo_stack.last().map(String::as_str) != Some(current_text)
+        {
+            panel.redo_stack.clear();
+        }
     }
+    cx.refresh_windows();
 }
 
 /// Cycle the active canvas's keyboard focus region (`F6` / `Shift+F6`, `F-COLLAB-194`).

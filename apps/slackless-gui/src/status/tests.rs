@@ -1678,3 +1678,27 @@ fn status_picker_supports_clearing_initial_status_emoji_only_save_and_workspace_
         "recent section must not render outgoing workspace statuses"
     );
 }
+
+#[test]
+fn expired_custom_status_falls_through_to_active_huddle_status() {
+    let profile = slackless_core::types::Profile {
+        status_text: Some("Lunch".to_owned()),
+        status_emoji: Some(":sandwich:".to_owned()),
+        status_expiration: Some(1),
+        huddle_state: Some("in_a_huddle".to_owned()),
+        huddle_state_expiration_ts: None,
+        ..Default::default()
+    };
+    let status = UserStatus::from_profile(&profile)
+        .expect("active huddle status must surface when custom status is expired");
+    assert_eq!(status.source, StatusSource::Huddle);
+    assert_eq!(status.emoji, "headphones");
+    assert_eq!(status.text, "In a huddle");
+
+    // If the huddle status itself is also expired, return None.
+    let expired_huddle = slackless_core::types::Profile {
+        huddle_state_expiration_ts: Some(1),
+        ..profile
+    };
+    assert!(UserStatus::from_profile(&expired_huddle).is_none());
+}

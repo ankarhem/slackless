@@ -318,11 +318,13 @@ impl Composer {
                     .insert_atom(menu.range, Atom::Channel(id), &text);
             }
             Entry::Emoji(name) => {
-                let text = fixtures
-                    .emoji_text(&name)
-                    .unwrap_or_else(|| format!(":{name}:"));
+                let (code, text) =
+                    super::resolve_composer_emoji(&name, fixtures).unwrap_or_else(|| {
+                        let shown = format!(":{name}:");
+                        (name, shown)
+                    });
                 self.editor
-                    .insert_atom(menu.range, Atom::Emoji(name.into()), &text);
+                    .insert_atom(menu.range, Atom::Emoji(code.into()), &text);
             }
             Entry::Slash(command) => {
                 self.selected_slash_target = Some(super::SelectedSlashTarget {

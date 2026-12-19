@@ -1,5 +1,7 @@
 //! Slack Lists cell formatting, filtering/sorting, CSV/JSON import & export, and item comment threads.
 
+use gpui_kit::component::input::InputEvent;
+
 use super::*;
 
 pub(crate) use slackless_core::domain::lists::parse_csv_rows;
@@ -374,12 +376,74 @@ pub fn list_to_json(data: &SlackListData, fixtures: &Fixtures) -> String {
     slackless_core::domain::lists::list_to_json(data, |u| fixtures.user_name(u).to_owned())
 }
 
+/// Remove optimistic local comments from `local` that have appeared in `new_server` relative to
+/// `previous_server`, preserving multiplicity for identical comment bodies and retaining
+/// unconfirmed optimistic comments.
+pub(super) fn prune_confirmed_local_comments(
+    local: &mut Vec<(String, String)>,
+    previous_server: &[(String, String)],
+    new_server: &[(String, String)],
+) {
+    if local.is_empty() {
+        return;
+    }
+    let mut prev_counts: HashMap<&str, usize> = HashMap::new();
+    for (_, body) in previous_server {
+        *prev_counts.entry(body.trim()).or_insert(0) += 1;
+    }
+    let mut confirmed_counts: HashMap<&str, usize> = HashMap::new();
+    for (_, body) in new_server {
+        let key = body.trim();
+        if let Some(prev) = prev_counts.get_mut(key)
+            && *prev > 0
+        {
+            *prev -= 1;
+            continue;
+        }
+        *confirmed_counts.entry(key).or_insert(0) += 1;
+    }
+    local.retain(|(_, body)| {
+        let key = body.trim();
+        if let Some(rem) = confirmed_counts.get_mut(key)
+            && *rem > 0
+        {
+            *rem -= 1;
+            return false;
+        }
+        true
+    });
+}
+
+/// Derive the Slack `(channel, thread_ts)` reply target for a list record from its loaded
+/// `Event::ListRecordComments` messages, matching `list_item_thread_card` root resolution.
+pub fn derive_record_comment_target(
+    list_id: &str,
+    messages: &[Message],
+) -> Option<(ChannelId, Ts)> {
+    let root = messages.iter().min_by(|a, b| a.ts.cmp(&b.ts))?;
+    let thread_ts = root
+        .thread_ts
+        .as_ref()
+        .filter(|ts| !ts.as_str().is_empty())
+        .or_else(|| (!root.ts.as_str().is_empty()).then_some(&root.ts))?
+        .clone();
+    let channel = root
+        .channel
+        .as_ref()
+        .filter(|c| !c.as_str().is_empty())
+        .cloned()
+        .unwrap_or_else(|| slackless_core::api::list_comment_channel_id(list_id));
+    Some((channel, thread_ts))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_record_comments_section(
     list_key: &str,
     record_id: &str,
     state: &ListPanelState,
     fixtures: &Fixtures,
     on_open_in_threads: Option<&DeleteListItemFn>,
+    on_post_comment: Option<&ListPostCommentFn>,
     view_only: bool,
     cx: &App,
 ) -> Div {
@@ -393,6 +457,7 @@ pub(super) fn render_record_comments_section(
     let rid_post = record_id.to_owned();
     let rid_threads = record_id.to_owned();
     let open_threads_cb = on_open_in_threads.cloned();
+    let post_comment_cb = on_post_comment.cloned();
 
     let mut section = v_flex()
         .gap_2()
@@ -571,13 +636,16 @@ pub(super) fn render_record_comments_section(
                                 &key_post,
                                 |s| {
                                     s.local_comments
-                                        .entry(rid)
+                                        .entry(rid.clone())
                                         .or_default()
-                                        .push(("You".to_owned(), text));
+                                        .push(("You".to_owned(), text.clone()));
                                 },
                                 window,
                                 cx,
                             );
+                            if let Some(cb) = &post_comment_cb {
+                                cb(rid, text, window, cx);
+                            }
                         }),
                 ),
             );
@@ -595,6 +663,12 @@ pub(super) fn render_record_comments_section(
                             .placeholder("Write a comment on this item…")
                             .auto_grow(1, 3)
                     });
+                    cx.subscribe(&input, |_, event: &InputEvent, cx| {
+                        if let InputEvent::Change = event {
+                            cx.refresh_windows();
+                        }
+                    })
+                    .detach();
                     mutate_panel(&key_open, |s| s.comment_input = Some(input), window, cx);
                 }),
         );
@@ -712,5 +786,151 @@ mod tests {
         assert_eq!(&asc[..3], &[2, 0, 1]);
         let desc = filter_and_sort_rows(&data, &fixtures, "", Some((0, false)));
         assert_eq!(&desc[desc.len() - 3..], &[1, 0, 2]);
+    }
+
+    #[gpui_kit::gpui::test]
+    fn set_record_comments_prunes_confirmed_optimistic_comments_without_duplicating(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            clear_ui_store(cx);
+            // Seed an initial server comment and two optimistic local comments: one distinct
+            // ("Ship it") and one matching an existing server comment ("+1").
+            set_record_comments("F0LIST1", "Rec01", vec![("Bob".into(), "+1".into())], cx);
+            let panel = cx
+                .default_global::<ListUiStore>()
+                .panels
+                .entry("F0LIST1".to_owned())
+                .or_default();
+            panel.local_comments.insert(
+                "Rec01".to_owned(),
+                vec![
+                    ("You".to_owned(), "Ship it".to_owned()),
+                    ("You".to_owned(), "+1".to_owned()),
+                    ("You".to_owned(), "Still pending".to_owned()),
+                ],
+            );
+
+            // A stale reload containing only the original "+1" must keep all 3 optimistic comments.
+            set_record_comments("F0LIST1", "Rec01", vec![("Bob".into(), "+1".into())], cx);
+            assert_eq!(
+                panel_state("F0LIST1", cx)
+                    .local_comments
+                    .get("Rec01")
+                    .cloned()
+                    .unwrap_or_default()
+                    .len(),
+                3
+            );
+
+            // Once the server returns "Ship it" and the second "+1", those two are pruned while
+            // the unconfirmed "Still pending" remains — no duplicates.
+            set_record_comments(
+                "F0LIST1",
+                "Rec01",
+                vec![
+                    ("Bob".into(), "+1".into()),
+                    ("Alice".into(), "  Ship it  ".into()),
+                    ("Alice".into(), "+1".into()),
+                ],
+                cx,
+            );
+            assert_eq!(
+                record_comments("F0LIST1", "Rec01", cx).len(),
+                3,
+                "server comments stored"
+            );
+            assert_eq!(
+                panel_state("F0LIST1", cx)
+                    .local_comments
+                    .get("Rec01")
+                    .cloned(),
+                Some(vec![("You".to_owned(), "Still pending".to_owned())]),
+                "only unconfirmed optimistic comment should remain"
+            );
+
+            // Final reload confirms "Still pending" and removes the empty local_comments entry.
+            set_record_comments(
+                "F0LIST1",
+                "Rec01",
+                vec![
+                    ("Bob".into(), "+1".into()),
+                    ("Alice".into(), "Ship it".into()),
+                    ("Alice".into(), "+1".into()),
+                    ("Alice".into(), "Still pending".into()),
+                ],
+                cx,
+            );
+            assert!(
+                !panel_state("F0LIST1", cx)
+                    .local_comments
+                    .contains_key("Rec01"),
+                "confirmed local comments must not duplicate after server reload"
+            );
+        });
+    }
+
+    #[gpui_kit::gpui::test]
+    fn resolve_record_comment_target_uses_loaded_root_and_falls_back_when_absent(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            clear_ui_store(cx);
+            let fallback_channel = slackless_core::api::list_comment_channel_id("F0LIST1");
+            // Before any comments load, falls back to synthetic (list_comment_channel_id, "{lid}-{rid}").
+            assert_eq!(
+                resolve_record_comment_target("F0LIST1", "Rec01", cx),
+                (fallback_channel.clone(), Ts::from("F0LIST1-Rec01"))
+            );
+
+            // Unsorted messages with a real root in C_REAL at ts=1700.1.
+            let reply = Message {
+                channel: Some(ChannelId::from("C_REAL")),
+                ts: Ts::from("1700.2"),
+                thread_ts: Some(Ts::from("1700.1")),
+                text: "Second".into(),
+                ..Default::default()
+            };
+            let root = Message {
+                channel: Some(ChannelId::from("C_REAL")),
+                ts: Ts::from("1700.1"),
+                text: "First".into(),
+                ..Default::default()
+            };
+            let target = derive_record_comment_target("F0LIST1", &[reply, root]);
+            assert_eq!(
+                target,
+                Some((ChannelId::from("C_REAL"), Ts::from("1700.1")))
+            );
+            set_record_comment_target("F0LIST1", "Rec01", target, cx);
+            assert_eq!(
+                resolve_record_comment_target("F0LIST1", "Rec01", cx),
+                (ChannelId::from("C_REAL"), Ts::from("1700.1"))
+            );
+
+            // Root with no channel uses list_comment_channel_id while keeping real ts.
+            let root_no_ch = Message {
+                ts: Ts::from("1700.5"),
+                text: "No channel".into(),
+                ..Default::default()
+            };
+            let no_ch_target = derive_record_comment_target("F0LIST1", &[root_no_ch]);
+            assert_eq!(
+                no_ch_target,
+                Some((fallback_channel.clone(), Ts::from("1700.5")))
+            );
+
+            // Empty comment list clears any stored target and restores fallback.
+            set_record_comment_target(
+                "F0LIST1",
+                "Rec01",
+                derive_record_comment_target("F0LIST1", &[]),
+                cx,
+            );
+            assert_eq!(
+                resolve_record_comment_target("F0LIST1", "Rec01", cx),
+                (fallback_channel, Ts::from("F0LIST1-Rec01"))
+            );
+        });
     }
 }

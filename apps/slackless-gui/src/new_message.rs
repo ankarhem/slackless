@@ -332,10 +332,7 @@ impl Render for NewMessageView {
         let selected = self.selected.min(suggestions.len().saturating_sub(1));
         let picking = self.picked.is_empty()
             || (!self.query.is_empty() && !suggestions.is_empty())
-            || (self
-                .picked
-                .iter()
-                .all(|p| matches!(p.recipient, crate::compose_targets::Recipient::User(_)))
+            || (!crate::compose_targets::recipient_is_terminal(&self.fixtures, &self.picked)
                 && self.to.read(cx).focus_handle(cx).is_focused(_window));
         let rows = suggestion_rows(&self.fixtures, &suggestions, selected, picking, cx);
         let chips: Vec<_> = self
@@ -900,6 +897,183 @@ mod tests {
                 "dm:2:ok ¯\\_(ツ)_/¯:0".to_owned(),
                 "slash:-:status".to_owned(),
             ]
+        );
+    }
+
+    #[gpui::test]
+    fn confirm_moves_focus_to_composer_after_terminal_recipient_but_keeps_to_for_group_dm(
+        cx: &mut TestAppContext,
+    ) {
+        use slackless_core::types::{Conversation, Profile, User};
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let mut fx = crate::fixtures::load();
+        fx.channels.clear();
+        fx.dms.clear();
+        let me = UserId::from("U_ME");
+        let alice = UserId::from("U_ALICE");
+        let eng = ChannelId::from("C_ENG");
+        fx.self_user = me.clone();
+        fx.users_mut().clear();
+        fx.users_mut().extend([
+            User {
+                id: me.clone(),
+                name: "me".into(),
+                profile: Profile {
+                    display_name: Some("Self Person".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            User {
+                id: alice.clone(),
+                name: "alice".into(),
+                profile: Profile {
+                    display_name: Some("Alice Ada".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ]);
+        for ix in 0..crate::compose_targets::MAX_GROUP_USERS {
+            fx.users_mut().push(User {
+                id: UserId::from(format!("U_PEER_{ix}")),
+                name: format!("peer{ix}"),
+                profile: Profile {
+                    display_name: Some(format!("Peer {ix}")),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+        }
+        fx.channels.push(Conversation {
+            id: eng.clone(),
+            name: Some("engineering".into()),
+            is_channel: true,
+            ..Default::default()
+        });
+        let fx = Arc::new(fx);
+
+        let slot: Rc<RefCell<Option<Entity<NewMessageView>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let (_root, vcx) = cx.add_window_view({
+            let fx = fx.clone();
+            move |window, cx| {
+                let entity = NewMessageView::new(fx, window, cx);
+                *slot_in.borrow_mut() = Some(entity.clone());
+                gpui_kit::base::Root::new(entity, window, cx)
+            }
+        });
+        let view = slot.borrow_mut().take().expect("NewMessageView");
+        let composer = vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            view.read(cx).composer.clone()
+        });
+
+        // 1. Picking a channel (Conversation) moves focus out of To: and into the composer.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.open("", window, cx);
+                assert!(v.to.read(cx).focus_handle(cx).is_focused(window));
+                v.query = "engineering".into();
+                let list = suggestions(&v.fixtures, &v.picked, &v.query);
+                v.selected = list
+                    .iter()
+                    .position(|s| s.recipient == Recipient::Conversation(eng.clone()))
+                    .expect("channel suggestion");
+                v.confirm(window, cx);
+                assert!(
+                    !v.to.read(cx).focus_handle(cx).is_focused(window),
+                    "picking a channel must move focus out of To:"
+                );
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.simulate_keystrokes("h i");
+        vcx.run_until_parked();
+        assert_eq!(
+            vcx.update(|_, cx| composer.read(cx).text()),
+            "hi",
+            "typing immediately after picking a channel must land in composer"
+        );
+
+        // 2. Picking self-DM moves focus out of To: and into the composer.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.open("", window, cx);
+                assert!(v.to.read(cx).focus_handle(cx).is_focused(window));
+                v.query = "self person".into();
+                let list = suggestions(&v.fixtures, &v.picked, &v.query);
+                v.selected = list
+                    .iter()
+                    .position(|s| s.recipient == Recipient::User(me.clone()))
+                    .expect("self-DM suggestion");
+                v.confirm(window, cx);
+                assert!(
+                    !v.to.read(cx).focus_handle(cx).is_focused(window),
+                    "picking self-DM must move focus out of To:"
+                );
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.simulate_keystrokes("o k");
+        vcx.run_until_parked();
+        assert_eq!(
+            vcx.update(|_, cx| composer.read(cx).text()),
+            "ok",
+            "typing immediately after picking self-DM must land in composer"
+        );
+
+        // 3. Picking a non-self user keeps focus in To: until MAX_GROUP_USERS is reached.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.open("", window, cx);
+                v.query = "alice".into();
+                let list = suggestions(&v.fixtures, &v.picked, &v.query);
+                v.selected = list
+                    .iter()
+                    .position(|s| s.recipient == Recipient::User(alice.clone()))
+                    .expect("alice suggestion");
+                v.confirm(window, cx);
+                assert!(
+                    v.to.read(cx).focus_handle(cx).is_focused(window),
+                    "picking 1st non-self user must keep focus in To: for group DM composition"
+                );
+                // Fill up to MAX_GROUP_USERS - 1, then confirm one more peer to hit the cap.
+                for ix in 0..(crate::compose_targets::MAX_GROUP_USERS - 2) {
+                    v.picked.push(Picked {
+                        recipient: Recipient::User(UserId::from(format!("U_PEER_{ix}"))),
+                        label: format!("Peer {ix}"),
+                    });
+                }
+                let final_ix = crate::compose_targets::MAX_GROUP_USERS - 2;
+                let final_peer = UserId::from(format!("U_PEER_{final_ix}"));
+                v.query = format!("peer {final_ix}");
+                let list = suggestions(&v.fixtures, &v.picked, &v.query);
+                v.selected = list
+                    .iter()
+                    .position(|s| s.recipient == Recipient::User(final_peer.clone()))
+                    .expect("final group peer suggestion");
+                v.confirm(window, cx);
+                assert_eq!(v.picked.len(), crate::compose_targets::MAX_GROUP_USERS);
+                assert!(
+                    !v.to.read(cx).focus_handle(cx).is_focused(window),
+                    "reaching MAX_GROUP_USERS must move focus out of To:"
+                );
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.simulate_keystrokes("g o");
+        vcx.run_until_parked();
+        assert_eq!(
+            vcx.update(|_, cx| composer.read(cx).text()),
+            "go",
+            "typing immediately after hitting MAX_GROUP_USERS must land in composer"
         );
     }
 }

@@ -4,7 +4,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
@@ -18,8 +18,8 @@ use slackless_core::api::GifItem;
 use super::catalog::{CATALOG, Category, FREQUENT_SEED, TABS, WORK, lookup, slack_emoji};
 use super::gifs::{GIF_PRESETS, evict_gif_asset};
 use super::resolve::{
-    ResolvedEmoji, emoji_element, normalize_emoji_query, record_frequent, resolve_with_tone,
-    search_emoji_choices, toned, toned_choice,
+    choice_for, emoji_element, normalize_emoji_query, record_frequent, search_emoji_choices, toned,
+    toned_choice,
 };
 use crate::fixtures::Fixtures;
 
@@ -67,7 +67,7 @@ enum Row {
 
 pub struct EmojiPicker {
     pub(super) fixtures: Arc<Fixtures>,
-    search: Entity<TextareaState>,
+    search: Entity<InputState>,
     /// Active top tab (`Emoji` or `GIFs`).
     tab: PickerTab,
     /// Whether the top `Emoji` | `GIFs` tab switcher is shown (true for composers, false for
@@ -126,11 +126,7 @@ impl EmojiPicker {
         let gif_cache =
             crate::media::BoundedImageCache::new(crate::media::TRANSIENT_IMAGE_CACHE_BYTES, cx);
         cx.new(|cx| {
-            let search = cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .placeholder("Search all emoji")
-                    .auto_grow(1, 1)
-            });
+            let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search all emoji"));
             let subscriptions = vec![cx.subscribe_in(
                 &search,
                 window,
@@ -162,7 +158,19 @@ impl EmojiPicker {
                             }
                         }
                         PickerTab::Gifs => {
-                            if let Some(first) = this.gif_results.first().cloned() {
+                            if !this.fixtures.sample {
+                                if this.gif_loading {
+                                    if this.gif_debounce.is_some() {
+                                        this.request_gifs(false, cx);
+                                    }
+                                    return;
+                                }
+                                if this.gif_loaded_query.as_deref() == Some(this.gif_query.trim())
+                                    && let Some(first) = this.gif_results.first().cloned()
+                                {
+                                    cx.emit(EmojiPickerEvent::PickGif(first));
+                                }
+                            } else if let Some(first) = this.gif_results.first().cloned() {
                                 cx.emit(EmojiPickerEvent::PickGif(first));
                             } else {
                                 let query = this.gif_query.trim().to_owned();
@@ -342,8 +350,7 @@ impl EmojiPicker {
         self.jumped = None;
         self.grid.scroll_to_item_strict(0, ScrollStrategy::Top);
         if !self.query.is_empty() {
-            let found =
-                search_emoji_choices(&self.query, self.tone, self.fixtures.custom_emoji_names());
+            let found = search_emoji_choices(&self.query, self.tone, &self.fixtures);
             self.push_section(Category::Frequent, "Search results", found);
             return;
         }
@@ -393,29 +400,13 @@ impl EmojiPicker {
         if let Some(emoji) = slack_emoji(name) {
             return Some(toned_choice(name, emoji, self.tone));
         }
-        match resolve_with_tone(name, self.tone, &self.fixtures) {
-            ResolvedEmoji::Glyph(glyph) => Some(EmojiChoice {
-                name: match resolve_with_tone(name, 1, &self.fixtures) {
-                    ResolvedEmoji::Glyph(base) if base != glyph => {
-                        format!("{name}::skin-tone-{}", self.tone)
-                    }
-                    _ => name.to_owned(),
-                },
-                glyph: Some(glyph.to_owned()),
-            }),
-            ResolvedEmoji::Image(_) => Some(EmojiChoice {
-                name: name.to_owned(),
-                glyph: None,
-            }),
-            ResolvedEmoji::Unknown => None,
-        }
+        choice_for(name, self.tone, &self.fixtures)
     }
 
-    fn custom_choices(&self) -> impl Iterator<Item = EmojiChoice> + '_ {
-        self.fixtures.custom_emoji_names().map(|name| EmojiChoice {
-            name: name.to_owned(),
-            glyph: None,
-        })
+    pub(super) fn custom_choices(&self) -> impl Iterator<Item = EmojiChoice> + '_ {
+        self.fixtures
+            .custom_emoji_names()
+            .filter_map(|name| self.choice(name))
     }
 
     fn first_cell(&self) -> Option<&EmojiChoice> {
@@ -685,7 +676,7 @@ impl Render for EmojiPicker {
             .bg(background)
             .child(
                 div().flex_1().min_w_0().child(
-                    Textarea::new(&self.search)
+                    Input::new(&self.search)
                         .with_size(m.input_size)
                         .appearance(false)
                         .bordered(false),

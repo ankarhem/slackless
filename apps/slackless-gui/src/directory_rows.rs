@@ -25,11 +25,12 @@ use crate::directory::{
 };
 use crate::fixtures::Fixtures;
 
-/// People matching `needle` (name, title, pronouns, contact info, or custom profile fields;
-/// case-insensitive, `F-SHELL-005`), sorted by name.
+/// Active people matching `needle` (name, title, pronouns, contact info, or custom profile fields;
+/// case-insensitive, `F-SHELL-005`), excluding deactivated users, bots, and apps, sorted by name.
 pub(super) fn people(fixtures: &Fixtures, needle: &str) -> Vec<UserId> {
     let mut people: Vec<UserId> = fixtures
         .people()
+        .filter(|user| !user.deleted && !user.is_bot && !user.is_app_user)
         .filter(|user| {
             if needle.is_empty() {
                 return true;
@@ -369,6 +370,7 @@ pub(super) fn person_row(
     let open = user.clone();
     h_flex()
         .id(("directory-person", ix))
+        .debug_selector(move || format!("directory-person-{ix}"))
         .items_center()
         .gap_3()
         .px_4()

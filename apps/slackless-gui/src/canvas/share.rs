@@ -31,6 +31,17 @@ pub type CanvasAccessDeleteFn = Rc<dyn Fn(Vec<ChannelId>, Vec<UserId>, &mut Wind
 /// Callback invoked when deleting a canvas permanently (`Command::DeleteCanvas`, `F-COLLAB-158`).
 pub type CanvasDeleteFn = Rc<dyn Fn(&mut Window, &mut App)>;
 
+/// Seed default fixture editor list once before mutating so removing the last fixture editor
+/// stays empty instead of resurrecting the default entry on the next render.
+fn seed_fixture_editors(s: &mut CanvasUiState) {
+    if !s.share_editors_seeded {
+        s.share_editors_seeded = true;
+        if s.share_local_editors.is_empty() {
+            s.share_local_editors.push(UserId::from("U02LEO02"));
+        }
+    }
+}
+
 /// Render the docked Share & Access Management panel (`F-COLLAB-160..174`).
 pub(super) fn render_share_panel(
     key: &str,
@@ -218,6 +229,7 @@ pub(super) fn render_share_panel(
                                         mutate_ui(
                                             &k_submit,
                                             |s| {
+                                                seed_fixture_editors(s);
                                                 for u in users_added {
                                                     if !s.share_local_editors.contains(&u) {
                                                         s.share_local_editors.push(u);
@@ -371,7 +383,7 @@ pub(super) fn render_share_panel(
     let editors: Vec<UserId> = if let Some(m) = meta {
         m.editors.clone()
     } else if is_fixture {
-        if ui.share_local_editors.is_empty() {
+        if !ui.share_editors_seeded && ui.share_local_editors.is_empty() {
             vec![UserId::from("U02LEO02")]
         } else {
             ui.share_local_editors.clone()
@@ -492,6 +504,7 @@ pub(super) fn render_share_panel(
                                 mutate_ui(
                                     &k_del,
                                     |s| {
+                                        seed_fixture_editors(s);
                                         s.share_local_editors.retain(|u| u != &target);
                                         s.share_status = Some((
                                             false,

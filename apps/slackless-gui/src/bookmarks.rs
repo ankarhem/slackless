@@ -230,6 +230,7 @@ pub fn bar(
     let pin_color = if pins_open { link } else { muted };
     let on_pins = clicks.pins;
     let pins = chip("bookmark-pins".into())
+        .debug_selector(|| "bookmark-pins".to_owned())
         .when(pins_open, |chip| chip.bg(hover))
         .text_color(if pins_open { foreground } else { muted })
         .child(Icon::new(IconName::Pin).text_color(pin_color).size(px(14.)))
@@ -241,6 +242,7 @@ pub fn bar(
     let marks = bookmarks.into_iter().enumerate().map(|(ix, bookmark)| {
         let title = bookmark.title.clone();
         let chip = chip(SharedString::from(format!("bookmark-{ix}")))
+            .debug_selector(move || format!("bookmark-{ix}"))
             .text_color(foreground)
             .child(
                 Icon::new(bookmark.kind.icon())
@@ -318,6 +320,7 @@ pub fn bar(
     let on_add = clicks.add;
     h_flex()
         .flex_none()
+        .w_full()
         .items_center()
         .gap_1()
         .px_3()
@@ -326,8 +329,18 @@ pub fn bar(
         .border_color(border)
         .overflow_hidden()
         .child(pins)
-        .child(div().w(px(1.)).h(px(16.)).bg(border))
-        .children(marks)
+        .child(div().flex_none().w(px(1.)).h(px(16.)).bg(border))
+        .child(
+            h_flex()
+                .id("bookmarks-scroll")
+                .debug_selector(|| "bookmarks-scroll".to_owned())
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .gap_1()
+                .overflow_x_scroll()
+                .children(marks),
+        )
         .child(
             chip("bookmark-add".into())
                 .debug_selector(|| "bookmark-add".to_owned())
@@ -339,7 +352,12 @@ pub fn bar(
 }
 
 /// One labelled input of the add-link dialog.
-fn field(label: &'static str, input: &Entity<TextareaState>, cx: &App) -> Div {
+fn field(
+    label: &'static str,
+    selector: &'static str,
+    input: &Entity<TextareaState>,
+    cx: &App,
+) -> Div {
     v_flex()
         .gap_1()
         .child(
@@ -348,7 +366,10 @@ fn field(label: &'static str, input: &Entity<TextareaState>, cx: &App) -> Div {
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(label),
         )
-        .child(crate::preferences::text_input_box(input, false, cx))
+        .child(
+            crate::preferences::text_input_box(input, false, cx)
+                .debug_selector(move || selector.to_owned()),
+        )
 }
 
 struct AddBookmarkForm {
@@ -356,7 +377,21 @@ struct AddBookmarkForm {
     title: Entity<TextareaState>,
     error: Option<&'static str>,
     on_add: OnAdd,
-    _sub: Subscription,
+    _subs: Vec<Subscription>,
+}
+
+impl AddBookmarkForm {
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(url) = sanitize_bookmark_url(&self.link.read(cx).value()) else {
+            self.error = Some("Enter a valid http:// or https:// URL.");
+            cx.notify();
+            return;
+        };
+        let title = self.title.read(cx).value().trim().to_string();
+        let title = if title.is_empty() { url.clone() } else { title };
+        (self.on_add)(title, url, cx);
+        window.close_dialog(cx);
+    }
 }
 
 impl Render for AddBookmarkForm {
@@ -368,7 +403,7 @@ impl Render for AddBookmarkForm {
             .child(
                 v_flex()
                     .gap_1()
-                    .child(field("Link", &self.link, cx))
+                    .child(field("Link", "link-url-input", &self.link, cx))
                     .when_some(self.error, |col, msg| {
                         col.child(
                             div()
@@ -379,7 +414,7 @@ impl Render for AddBookmarkForm {
                         )
                     }),
             )
-            .child(field("Title", &self.title, cx))
+            .child(field("Title", "link-title-input", &self.title, cx))
             .child(
                 h_flex()
                     .justify_end()
@@ -397,18 +432,7 @@ impl Render for AddBookmarkForm {
                             cx,
                         )
                         .debug_selector(|| "link-add".to_owned())
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            let Some(url) = sanitize_bookmark_url(&this.link.read(cx).value())
-                            else {
-                                this.error = Some("Enter a valid http:// or https:// URL.");
-                                cx.notify();
-                                return;
-                            };
-                            let title = this.title.read(cx).value().trim().to_string();
-                            let title = if title.is_empty() { url.clone() } else { title };
-                            (this.on_add)(title, url, cx);
-                            window.close_dialog(cx);
-                        })),
+                        .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
                     ),
             )
     }
@@ -434,21 +458,35 @@ pub fn open_add_dialog(
                 .placeholder("Title")
                 .auto_grow(1, 1)
         });
-        let _sub = cx.subscribe(
-            &link,
-            |this: &mut AddBookmarkForm, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) && this.error.is_some() {
-                    this.error = None;
-                    cx.notify();
-                }
-            },
-        );
+        let _subs = vec![
+            cx.subscribe_in(
+                &link,
+                window,
+                |this: &mut AddBookmarkForm, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change if this.error.is_some() => {
+                        this.error = None;
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { .. } => this.submit(window, cx),
+                    _ => {}
+                },
+            ),
+            cx.subscribe_in(
+                &title,
+                window,
+                |this: &mut AddBookmarkForm, _, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        this.submit(window, cx);
+                    }
+                },
+            ),
+        ];
         AddBookmarkForm {
             link,
             title,
             error: None,
             on_add,
-            _sub,
+            _subs,
         }
     });
     let initial_focus = form.read(cx).link.read(cx).focus_handle(cx);
@@ -518,7 +556,7 @@ mod tests {
     #[gpui::test]
     fn bookmark_bar_clicks_workflow_menu_and_add_dialog_emit_callbacks(cx: &mut TestAppContext) {
         use gpui_kit::base::Root;
-        use gpui_kit::{Modifiers, MouseButton, point};
+        use gpui_kit::{Modifiers, MouseButton};
         use std::cell::RefCell;
 
         cx.update(|cx| {
@@ -580,12 +618,11 @@ mod tests {
             let _ = window.draw(cx);
         });
 
+        let pins_bounds = vcx.debug_bounds("bookmark-pins").expect("bookmark-pins");
+        let mark_bounds = vcx.debug_bounds("bookmark-0").expect("bookmark-0");
         let add_bounds = vcx.debug_bounds("bookmark-add").expect("bookmark-add");
-        vcx.simulate_click(point(px(28.), add_bounds.center().y), Modifiers::default());
-        vcx.simulate_click(
-            point(add_bounds.origin.x - px(16.), add_bounds.center().y),
-            Modifiers::default(),
-        );
+        vcx.simulate_click(pins_bounds.center(), Modifiers::default());
+        vcx.simulate_click(mark_bounds.center(), Modifiers::default());
         vcx.simulate_click(add_bounds.center(), Modifiers::default());
         vcx.run_until_parked();
         assert_eq!(
@@ -605,8 +642,10 @@ mod tests {
             });
             let _ = window.draw(cx);
         });
-        let add_bounds = vcx.debug_bounds("bookmark-add").expect("bookmark-add");
-        let wf_pt = point(add_bounds.origin.x - px(16.), add_bounds.center().y);
+        let wf_pt = vcx
+            .debug_bounds("bookmark-0")
+            .expect("workflow bookmark")
+            .center();
         vcx.simulate_click(wf_pt, Modifiers::default());
         vcx.run_until_parked();
         assert_eq!(events.borrow().as_slice(), [format!("wf_run:{wf_url}")]);
@@ -697,5 +736,167 @@ mod tests {
             )]
         );
         assert!(!vcx.update(|window, cx| window.has_active_dialog(cx)));
+    }
+
+    #[gpui::test]
+    fn add_bookmark_dialog_submits_on_enter_from_link_and_title(cx: &mut TestAppContext) {
+        use gpui_kit::Modifiers;
+        use gpui_kit::base::Root;
+        use std::cell::RefCell;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        struct EmptyHost;
+        impl Render for EmptyHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full()
+            }
+        }
+        let (_root, vcx) = cx.add_window_view(|window, cx| {
+            let host = cx.new(|_| EmptyHost);
+            Root::new(host, window, cx)
+        });
+
+        // 1. Pressing Enter in the Link field submits a valid URL and closes the dialog.
+        let added: Rc<RefCell<Vec<(String, String)>>> = Rc::new(RefCell::new(Vec::new()));
+        let added_in = added.clone();
+        vcx.update(|window, cx| {
+            open_add_dialog(window, cx, move |title, url, _| {
+                added_in.borrow_mut().push((title, url));
+            });
+            let _ = window.draw(cx);
+            assert!(window.has_active_dialog(cx));
+        });
+        vcx.simulate_input("https://example.com/enter-link");
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        assert_eq!(
+            added.borrow().as_slice(),
+            [(
+                "https://example.com/enter-link".to_owned(),
+                "https://example.com/enter-link".to_owned(),
+            )]
+        );
+        assert!(
+            !vcx.update(|window, cx| window.has_active_dialog(cx)),
+            "pressing Enter with a valid link must close the dialog"
+        );
+
+        // 2. Pressing Enter in the Title field also submits with the typed title and closes.
+        added.borrow_mut().clear();
+        let added_in = added.clone();
+        vcx.update(|window, cx| {
+            open_add_dialog(window, cx, move |title, url, _| {
+                added_in.borrow_mut().push((title, url));
+            });
+            let _ = window.draw(cx);
+            assert!(window.has_active_dialog(cx));
+        });
+        vcx.simulate_input("https://example.com/enter-title");
+        let title_pt = vcx
+            .debug_bounds("link-title-input")
+            .expect("title input rendered")
+            .center();
+        vcx.simulate_click(title_pt, Modifiers::default());
+        vcx.simulate_input("Runbook");
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        assert_eq!(
+            added.borrow().as_slice(),
+            [(
+                "Runbook".to_owned(),
+                "https://example.com/enter-title".to_owned(),
+            )]
+        );
+        assert!(
+            !vcx.update(|window, cx| window.has_active_dialog(cx)),
+            "pressing Enter in the title field must submit and close the dialog"
+        );
+    }
+
+    #[gpui::test]
+    fn bookmark_bar_keeps_add_button_visible_with_15_bookmarks_in_600px_window(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::Modifiers;
+        use gpui_kit::base::Root;
+        use std::cell::RefCell;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let add_clicks: Rc<RefCell<usize>> = Rc::new(RefCell::new(0));
+        struct OverflowHost {
+            marks: Vec<Bookmark>,
+            add_clicks: Rc<RefCell<usize>>,
+        }
+        impl Render for OverflowHost {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let clicks_in = self.add_clicks.clone();
+                let clicks = BarClicks {
+                    pins: Rc::new(|_, _| {}),
+                    folder: Rc::new(|_, _, _| {}),
+                    workflow_run: Rc::new(|_, _, _| {}),
+                    workflow_details: Rc::new(|_, _, _| {}),
+                    add: Rc::new(move |_, _| *clicks_in.borrow_mut() += 1),
+                };
+                v_flex()
+                    .size_full()
+                    .child(bar(self.marks.clone(), Some(2), false, clicks, cx))
+            }
+        }
+
+        let marks: Vec<Bookmark> = (0..15)
+            .map(|i| {
+                Bookmark::link(
+                    format!("Bookmark item {i:02}"),
+                    format!("https://example.com/item-{i:02}"),
+                )
+            })
+            .collect();
+        let add_in = add_clicks.clone();
+        let win = cx.open_window(gpui::size(px(600.), px(200.)), move |window, cx| {
+            let host = cx.new(|_| OverflowHost {
+                marks,
+                add_clicks: add_in,
+            });
+            Root::new(host, window, cx)
+        });
+        let mut vcx = gpui::VisualTestContext::from_window(win.into(), cx);
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        let pins_bounds = vcx
+            .debug_bounds("bookmark-pins")
+            .expect("bookmark-pins must render");
+        let add_bounds = vcx
+            .debug_bounds("bookmark-add")
+            .expect("bookmark-add must render");
+        assert!(
+            pins_bounds.origin.x >= px(0.) && pins_bounds.right() < add_bounds.origin.x,
+            "Pins chip must remain visible on the left: pins={pins_bounds:?}, add={add_bounds:?}"
+        );
+        assert!(
+            add_bounds.origin.x >= px(0.)
+                && add_bounds.right() <= px(600.)
+                && add_bounds.size.width > px(0.),
+            "Add a bookmark button must remain within the 600px viewport: {add_bounds:?}"
+        );
+
+        vcx.simulate_click(add_bounds.center(), Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(
+            *add_clicks.borrow(),
+            1,
+            "Add a bookmark button must stay clickable even with 15 bookmarks"
+        );
     }
 }

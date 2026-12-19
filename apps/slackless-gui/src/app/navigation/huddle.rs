@@ -82,6 +82,7 @@ impl App {
                     channel,
                     call_id: "R0SAMPLE".to_owned(),
                     muted: settings.huddle_join_muted,
+                    blur_background: settings.huddle_blur_background,
                     started_at_secs: crate::drafts::now_secs(),
                     huddle_link: Some(huddle_link),
                     input_device: settings.huddle_input_device.clone(),
@@ -524,10 +525,14 @@ impl App {
 
     pub(in crate::app) fn toggle_huddle_mute(&mut self, cx: &mut Context<Self>) {
         let is_sample = self.huddle_owner_is_sample(cx);
+        let live_muted = self
+            .huddle_state
+            .as_ref()
+            .map(|state| state.read(cx).session().muted);
         let Some(snap) = self.huddle_session.as_mut() else {
             return;
         };
-        let next = !snap.muted;
+        let next = !live_muted.unwrap_or(snap.muted);
         snap.muted = next;
         if let Some(state) = &self.huddle_state {
             state.update(cx, |s, cx| s.set_muted_local(next, cx));
@@ -540,21 +545,23 @@ impl App {
 
     pub(in crate::app) fn toggle_huddle_camera(&mut self, cx: &mut Context<Self>) {
         let is_sample = self.huddle_owner_is_sample(cx);
-        let (blur_background, camera_device) = {
-            let settings = self.preferences.read(cx).settings();
-            (
-                settings.huddle_blur_background,
-                settings.huddle_camera_device,
-            )
-        };
+        let camera_device = self.preferences.read(cx).settings().huddle_camera_device;
+        let live_state = self.huddle_state.as_ref().map(|state| {
+            let s = state.read(cx).session();
+            (s.video, s.blur_background)
+        });
         let Some(snap) = self.huddle_session.as_mut() else {
             return;
         };
-        let next = !snap.video;
+        let (video_now, blur_background) = live_state.unwrap_or((snap.video, snap.blur_background));
+        let next = !video_now;
         snap.video = next;
         snap.blur_background = blur_background;
         if let Some(state) = &self.huddle_state {
-            state.update(cx, |s, cx| s.set_camera_local(next, cx));
+            state.update(cx, |s, cx| {
+                s.set_blur_local(blur_background, cx);
+                s.set_camera_local(next, cx);
+            });
         }
         if !is_sample {
             self.send_huddle(HuddleControlCommand::SetCamera {
@@ -572,7 +579,11 @@ impl App {
         cx: &mut Context<Self>,
     ) {
         let is_sample = self.huddle_owner_is_sample(cx);
-        let is_sharing = self.huddle_session.as_ref().is_some_and(|s| s.sharing);
+        let is_sharing = self
+            .huddle_state
+            .as_ref()
+            .map(|state| state.read(cx).session().sharing)
+            .unwrap_or_else(|| self.huddle_session.as_ref().is_some_and(|s| s.sharing));
         if is_sharing {
             if let Some(snap) = self.huddle_session.as_mut() {
                 snap.sharing = false;
@@ -614,12 +625,48 @@ impl App {
     }
 
     pub(in crate::app) fn open_huddle_canvas(&mut self, file_id: String, cx: &mut Context<Self>) {
-        self.ws.active_canvas = Some(file_id.clone());
-        self.tab = ConversationTab::Canvas;
-        if !self.fixtures.sample {
+        if self
+            .huddle_owner
+            .is_none_or(|owner| owner == self.workspace)
+            && let Some(ch) = self.huddle_session.as_ref().map(|s| s.channel.clone())
+            && !ch.as_str().is_empty()
+            && (self.channel != ch || self.page != MainPage::Channel)
+        {
+            self.select(ch, cx);
+        }
+        let already_cached = matches!(self.ws.canvases.get(&file_id), Some(Ok(_)));
+        self.open_live_canvas(file_id.clone(), cx);
+        // Collaborative huddle notes canvases change during the call: refresh even when cached
+        // (keeping the cached document visible while the update fetches).
+        if already_cached && !self.fixtures.sample {
             self.bridge.send(CollabCommand::LoadCanvas { file_id });
         }
-        cx.notify();
+    }
+
+    /// Callback for a popped-out huddle window's "Open huddle canvas" action: brings the main
+    /// window forward, switches to the pinned workspace `owner` (aborting if it was signed out),
+    /// and opens the huddle's canvas there.
+    pub(in crate::app) fn popout_open_canvas_handler(
+        &self,
+        owner: usize,
+        window: &mut Window,
+        cx: &Context<Self>,
+    ) -> crate::popout::CanvasOpenHandler {
+        let this = cx.weak_entity();
+        let main_window = window.window_handle();
+        Rc::new(move |fid, cx| {
+            cx.activate(true);
+            let _ = main_window.update(cx, |_, window, cx| {
+                window.activate_window();
+                let _ = this.update(cx, |app, cx| {
+                    app.switch_workspace(owner, window, cx);
+                    if app.workspace != owner {
+                        return;
+                    }
+                    app.open_huddle_canvas(fid, cx);
+                });
+            });
+        })
     }
 
     pub(in crate::app) fn pop_out_huddle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -647,16 +694,7 @@ impl App {
             .map_or_else(|| ch.to_string(), |c| fixtures.conversation_label(c));
         let title = format!("Huddle — {label}");
         let on_jump = self.popout_jump_handler(owner, window, cx);
-        let this = cx.weak_entity();
-        let main_window = window.window_handle();
-        let on_open_canvas: crate::popout::CanvasOpenHandler = Rc::new(move |fid, cx| {
-            let _ = main_window.update(cx, |_, window, cx| {
-                this.update(cx, |app, cx| {
-                    app.show_huddle_workspace(window, cx);
-                    app.open_huddle_canvas(fid, cx);
-                })
-            });
-        });
+        let on_open_canvas = self.popout_open_canvas_handler(owner, window, cx);
         let display_id = window.display(cx).map(|d| d.id());
         Some(crate::popout::open_popout(
             crate::popout::PopoutRequest {
@@ -670,11 +708,29 @@ impl App {
                 team: bridge.team_id().cloned(),
                 send: bridge.forwarder(),
                 fixtures,
-                later_sync: None,
+                later_sync: Some((self.later.downgrade(), owner)),
                 display_id,
             },
             cx,
         ))
+    }
+
+    /// Accept a ringing huddle invite from workspace slot `owner`, aborting if the target
+    /// workspace was signed out or evicted before the user clicked Join.
+    pub(in crate::app) fn accept_huddle_invite(
+        &mut self,
+        owner: usize,
+        channel: ChannelId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_huddle_invite(cx);
+        self.switch_workspace(owner, window, cx);
+        if self.workspace != owner {
+            return;
+        }
+        self.select(channel.clone(), cx);
+        self.join_huddle_in(channel, window, cx);
     }
 
     /// Ring for a huddle invite from the workspace in slot `from`: accepting joins there,
@@ -702,10 +758,7 @@ impl App {
                   cx| {
                 match event {
                     crate::huddle_invite::HuddleInviteEvent::Accept(ch) => {
-                        this.dismiss_huddle_invite(cx);
-                        this.switch_workspace(from, window, cx);
-                        this.select(ch.clone(), cx);
-                        this.join_huddle_in(ch.clone(), window, cx);
+                        this.accept_huddle_invite(from, ch.clone(), window, cx);
                     }
                     crate::huddle_invite::HuddleInviteEvent::Decline => {
                         this.dismiss_huddle_invite(cx);
@@ -828,5 +881,321 @@ impl App {
     pub(in crate::app) fn huddle_here(&self) -> bool {
         huddle_state::fixture_huddle(&self.fixtures).is_some_and(|h| h.channel == self.channel)
             || self.ws.active_huddles.contains_key(&self.channel)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::sync::Mutex;
+
+    use gpui_kit::base::Root;
+    use slackless_core::auth::Session;
+    use slackless_core::huddle::{HuddlePhase, HuddleSessionSnapshot};
+    use slackless_core::store::Store;
+    use slackless_core::types::TeamId;
+
+    use super::*;
+
+    fn mount_offline_app(
+        cx: &mut gpui::TestAppContext,
+    ) -> (Entity<Root>, Entity<App>, &mut gpui::VisualTestContext) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+        let slot: Rc<RefCell<Option<Entity<App>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let (root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new(
+                Arc::new(fixtures::load()),
+                CoreBridge::offline(),
+                window,
+                cx,
+            );
+            *slot_in.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = slot.borrow_mut().take().expect("App initialized");
+        vcx.run_until_parked();
+        (root, app, vcx)
+    }
+
+    #[::gpui::test]
+    fn open_huddle_canvas_closes_full_column_views_and_opens_canvas_tab(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (_root, app, vcx) = mount_offline_app(cx);
+        vcx.update(|_, cx| {
+            app.update(cx, |app, cx| {
+                app.open_huddles(cx);
+                assert_eq!(app.page, MainPage::Huddles);
+
+                app.open_huddle_canvas("F0CANVAS".to_owned(), cx);
+                assert_eq!(
+                    app.page,
+                    MainPage::Channel,
+                    "open_huddle_canvas must close full-column views like MainPage::Huddles"
+                );
+                assert_eq!(app.tab, ConversationTab::Canvas);
+                assert_eq!(app.ws.active_canvas.as_deref(), Some("F0CANVAS"));
+            });
+        });
+    }
+
+    #[::gpui::test]
+    fn toggle_huddle_camera_preserves_in_huddle_blur_and_toggle_screen_share_stops_local_share(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        // 1. Sample mode: HuddleState local blur and screen-share mutations stay authoritative.
+        let (_root, app, vcx) = mount_offline_app(cx);
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.preferences.update(cx, |prefs, cx| {
+                    let mut settings = prefs.settings().clone();
+                    settings.huddle_blur_background = false;
+                    prefs.load_settings(settings, window, cx);
+                });
+                let snap = HuddleSessionSnapshot {
+                    phase: HuddlePhase::Connected,
+                    channel: ChannelId::from("C0GENERAL"),
+                    call_id: "R0SAMPLE".to_owned(),
+                    blur_background: false,
+                    ..Default::default()
+                };
+                app.mount_huddle_dock(0, snap, window, cx);
+                let state = app.huddle_state.clone().expect("huddle_state mounted");
+
+                // Enable blur in-huddle (Preferences still has huddle_blur_background == false).
+                state.update(cx, |s, cx| s.set_blur_local(true, cx));
+                app.toggle_huddle_camera(cx);
+                assert!(
+                    state.read(cx).session().video,
+                    "camera must turn on when toggled"
+                );
+                assert!(
+                    state.read(cx).session().blur_background,
+                    "toggle_huddle_camera must preserve in-huddle blur toggle"
+                );
+                assert!(
+                    app.huddle_session
+                        .as_ref()
+                        .is_some_and(|s| s.video && s.blur_background),
+                    "app.huddle_session must stay synced with live HuddleState"
+                );
+
+                // Start screen share locally on HuddleState (simulating popout share picker in sample mode).
+                state.update(cx, |s, cx| {
+                    s.set_sharing_local(Some("monitor:1".to_owned()), cx)
+                });
+                assert!(state.read(cx).session().sharing);
+                app.toggle_huddle_screen_share(window, cx);
+                assert!(
+                    !state.read(cx).session().sharing,
+                    "toggle_huddle_screen_share must stop sharing after set_sharing_local(Some(..))"
+                );
+                assert!(state.read(cx).session().share_source_id.is_none());
+            });
+        });
+
+        // 2. Live bridge: SetCamera command carries the in-huddle blur state rather than Preferences.
+        let (bridge, core) = cx.update(|cx| {
+            let mut store = Store::open_in_memory().expect("in-memory store");
+            let tid = TeamId::from("T0LIVE_CAM");
+            store
+                .upsert_team(
+                    &tid,
+                    &Team {
+                        id: tid.clone(),
+                        name: "CamCo".into(),
+                        domain: "camco".into(),
+                        ..Default::default()
+                    },
+                )
+                .expect("team");
+            store
+                .upsert_conversation(
+                    &tid,
+                    &Conversation {
+                        id: ChannelId::from("C0CAM"),
+                        name: Some("general".into()),
+                        is_channel: true,
+                        is_member: true,
+                        ..Default::default()
+                    },
+                )
+                .expect("channel");
+            let session = Session {
+                team_id: tid,
+                user_id: UserId::from("U0ME"),
+                workspace_url: "https://camco.slack.com".into(),
+                xoxc_token: "xoxc-test".into(),
+                d_cookie: "xoxd-test".into(),
+            };
+            CoreBridge::test_harness(session, Arc::new(Mutex::new(store)), cx)
+        });
+        let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+        let slot: Rc<RefCell<Option<Entity<App>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let (_root2, vcx2) = cx.add_window_view(move |window, cx| {
+            let app = App::new(Arc::new(fx), bridge, window, cx);
+            *slot_in.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let live_app = slot.borrow_mut().take().expect("live App");
+        let _ = core.drain_commands();
+
+        vcx2.update(|window, cx| {
+            live_app.update(cx, |app, cx| {
+                app.preferences.update(cx, |prefs, cx| {
+                    let mut settings = prefs.settings().clone();
+                    settings.huddle_blur_background = false;
+                    prefs.load_settings(settings, window, cx);
+                });
+                let snap = HuddleSessionSnapshot {
+                    phase: HuddlePhase::Connected,
+                    channel: ChannelId::from("C0CAM"),
+                    call_id: "R0LIVE".to_owned(),
+                    blur_background: false,
+                    ..Default::default()
+                };
+                app.mount_huddle_dock(0, snap, window, cx);
+                let state = app.huddle_state.clone().expect("live huddle_state");
+                state.update(cx, |s, cx| s.set_blur_local(true, cx));
+                app.toggle_huddle_camera(cx);
+            });
+        });
+
+        let cmds = core.drain_commands();
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                Command::Huddle(HuddleCommand::Control(HuddleControlCommand::SetCamera {
+                    enabled: true,
+                    blur: true,
+                    ..
+                }))
+            )),
+            "SetCamera must send live in-huddle blur=true instead of Preferences default: {cmds:?}"
+        );
+    }
+
+    #[::gpui::test]
+    fn popout_open_canvas_ignores_signed_out_workspace_and_refreshes_cached_canvas(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (bridge, core) = cx.update(|cx| {
+            let mut store = Store::open_in_memory().expect("in-memory store");
+            let tid = TeamId::from("T0LIVE_CANV");
+            store
+                .upsert_team(
+                    &tid,
+                    &Team {
+                        id: tid.clone(),
+                        name: "CanvCo".into(),
+                        domain: "canvco".into(),
+                        ..Default::default()
+                    },
+                )
+                .expect("team");
+            store
+                .upsert_conversation(
+                    &tid,
+                    &Conversation {
+                        id: ChannelId::from("C0CANV"),
+                        name: Some("general".into()),
+                        is_channel: true,
+                        is_member: true,
+                        ..Default::default()
+                    },
+                )
+                .expect("channel");
+            let session = Session {
+                team_id: tid,
+                user_id: UserId::from("U0ME"),
+                workspace_url: "https://canvco.slack.com".into(),
+                xoxc_token: "xoxc-test".into(),
+                d_cookie: "xoxd-test".into(),
+            };
+            CoreBridge::test_harness(session, Arc::new(Mutex::new(store)), cx)
+        });
+        let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+        let slot: Rc<RefCell<Option<Entity<App>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new(Arc::new(fx), bridge, window, cx);
+            *slot_in.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = slot.borrow_mut().take().expect("live App");
+        vcx.run_until_parked();
+
+        let (bad_open, good_open) = vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                let doc = slackless_core::domain::canvas_doc::CanvasDoc::from_markdown(
+                    "Notes".into(),
+                    "Live".into(),
+                    "# Notes",
+                );
+                app.ws.canvases.insert("F0CACHED".to_owned(), Ok(doc));
+                app.open_huddles(cx);
+                let snap = HuddleSessionSnapshot {
+                    phase: HuddlePhase::Connected,
+                    channel: ChannelId::from("C0CANV"),
+                    call_id: "R0CANV".to_owned(),
+                    ..Default::default()
+                };
+                app.mount_huddle_dock(0, snap, window, cx);
+                (
+                    app.popout_open_canvas_handler(99, window, cx),
+                    app.popout_open_canvas_handler(app.workspace, window, cx),
+                )
+            })
+        });
+        let _ = core.drain_commands();
+
+        // 1. Stale popout pinned to a signed-out workspace must not touch the active workspace or
+        // send its foreign canvas file_id to the active workspace's bridge.
+        cx.update(|cx| {
+            bad_open("F0FOREIGN".to_owned(), cx);
+        });
+        let bad_cmds = core.drain_commands();
+        assert!(
+            !bad_cmds
+                .iter()
+                .any(|c| matches!(c, Command::Collab(CollabCommand::LoadCanvas { .. }))),
+            "signed-out popout canvas handler must not emit LoadCanvas on active bridge: {bad_cmds:?}"
+        );
+        cx.update(|cx| {
+            let a = app.read(cx);
+            assert_eq!(a.page, MainPage::Huddles);
+            assert_ne!(a.ws.active_canvas.as_deref(), Some("F0FOREIGN"));
+        });
+
+        // 2. Live owner popout leaves MainPage::Huddles, opens Canvas tab, and refreshes even
+        // when the canvas document was already cached.
+        cx.update(|cx| {
+            good_open("F0CACHED".to_owned(), cx);
+        });
+        let good_cmds = core.drain_commands();
+        assert!(
+            good_cmds.iter().any(|c| matches!(
+                c,
+                Command::Collab(CollabCommand::LoadCanvas { file_id }) if file_id == "F0CACHED"
+            )),
+            "open_huddle_canvas must refresh already-cached huddle canvas: {good_cmds:?}"
+        );
+        cx.update(|cx| {
+            let a = app.read(cx);
+            assert_eq!(a.page, MainPage::Channel);
+            assert_eq!(a.tab, ConversationTab::Canvas);
+            assert_eq!(a.ws.active_canvas.as_deref(), Some("F0CACHED"));
+        });
     }
 }

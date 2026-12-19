@@ -2152,9 +2152,8 @@ impl App {
                     MessageSurface::Threads => self
                         .threads
                         .update(cx, |t, cx| t.toggle_pin(&channel, &ts, cx)),
-                    MessageSurface::Pins | MessageSurface::Search => {
-                        Some(!message.pinned_to.contains(&channel))
-                    }
+                    MessageSurface::Pins => Some(false),
+                    MessageSurface::Search => Some(!message.pinned_to.contains(&channel)),
                 };
                 if let Some(pinned) = pinned {
                     self.post_change(&channel, &MessageChange::Pin { ts, pinned });
@@ -2847,5 +2846,124 @@ mod tests {
             .map(|c| c.provider_label)
             .collect();
         assert_eq!(labels, vec!["ShipBot", "App (A2)", "Workspace app"]);
+    }
+
+    #[gpui_kit::gpui::test]
+    fn toggle_pin_from_pins_surface_unpins_unconditionally_even_without_pinned_to(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+        use std::rc::Rc;
+        use std::sync::{Arc, Mutex};
+
+        use gpui_kit::base::Root;
+        use slackless_core::auth::Session;
+        use slackless_core::store::Store;
+        use slackless_core::types::{Message, Team, TeamId, Ts};
+        use slackless_core::{Command, MessagingCommand, SharedStore};
+
+        use super::{App, CoreBridge, MessageAction, MessageSurface, MessageTarget};
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let ch = ChannelId::from("C0PINS");
+        let (bridge, handle) = cx.update(|cx| {
+            let mut store = Store::open_in_memory().expect("in-memory store");
+            let team_id = TeamId::from("T0TEST");
+            store
+                .upsert_team(
+                    &team_id,
+                    &Team {
+                        id: team_id.clone(),
+                        name: "Test".into(),
+                        domain: "test".into(),
+                        ..Default::default()
+                    },
+                )
+                .expect("upsert team");
+            store
+                .upsert_conversation(
+                    &team_id,
+                    &Conversation {
+                        id: ch.clone(),
+                        name: Some("general".into()),
+                        is_channel: true,
+                        is_member: true,
+                        ..Default::default()
+                    },
+                )
+                .expect("upsert channel");
+            let shared: SharedStore = Arc::new(Mutex::new(store));
+            let session = Session {
+                team_id,
+                user_id: UserId::from("U0ME"),
+                workspace_url: "https://test.slack.com".into(),
+                xoxc_token: "xoxc-test".into(),
+                d_cookie: "xoxd-test".into(),
+            };
+            CoreBridge::test_harness(session, shared, cx)
+        });
+
+        let fx = bridge.snapshot(&HashMap::new()).expect("snapshot");
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new_multi(Arc::new(fx), vec![bridge], window, cx);
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted App");
+        vcx.run_until_parked();
+        handle.drain_commands();
+
+        let ts = Ts::from("1700000999.000100");
+        let unhydrated_msg = Message {
+            ts: ts.clone(),
+            text: "Pinned without pinned_to".into(),
+            pinned_to: Vec::new(),
+            ..Default::default()
+        };
+
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.handle_message_action(
+                    MessageTarget {
+                        surface: MessageSurface::Pins,
+                        channel: ch.clone(),
+                        thread_ts: None,
+                    },
+                    unhydrated_msg,
+                    MessageAction::TogglePin,
+                    window,
+                    cx,
+                );
+            });
+        });
+        vcx.run_until_parked();
+
+        let cmds = handle.drain_commands();
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                Command::Messaging(MessagingCommand::SetPinned {
+                    channel,
+                    ts: got_ts,
+                    pinned: false,
+                }) if channel == &ch && got_ts == &ts
+            )),
+            "TogglePin on MessageSurface::Pins must always emit SetPinned(pinned: false): {cmds:?}"
+        );
+        assert!(
+            !cmds.iter().any(|c| matches!(
+                c,
+                Command::Messaging(MessagingCommand::SetPinned { pinned: true, .. })
+            )),
+            "TogglePin on MessageSurface::Pins must never re-pin: {cmds:?}"
+        );
     }
 }

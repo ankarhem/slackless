@@ -296,6 +296,25 @@ impl ToolsPage {
             })
             .collect()
     }
+
+    fn matches_connect_invite(inv: &slackless_core::api::ConnectInvite, needle: &str) -> bool {
+        if needle.is_empty() {
+            return true;
+        }
+        inv.channel_name
+            .as_deref()
+            .is_some_and(|s| s.to_lowercase().contains(needle))
+            || inv
+                .inviting_team_name
+                .as_deref()
+                .is_some_and(|s| s.to_lowercase().contains(needle))
+            || inv
+                .recipient_email
+                .as_deref()
+                .is_some_and(|s| s.to_lowercase().contains(needle))
+            || inv.direction.to_lowercase().contains(needle)
+            || inv.status.to_lowercase().contains(needle)
+    }
 }
 
 impl Render for ToolsPage {
@@ -628,8 +647,21 @@ impl Render for ToolsPage {
                         );
                     }
                     Some(Ok(invites)) => {
-                        for (ix, inv) in invites.iter().enumerate() {
+                        let filtered: Vec<&slackless_core::api::ConnectInvite> = invites
+                            .iter()
+                            .filter(|inv| Self::matches_connect_invite(inv, &needle))
+                            .collect();
+                        if filtered.is_empty() {
+                            col = col.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child("No Slack Connect invitations match your filter."),
+                            );
+                        }
+                        for (ix, inv) in filtered.into_iter().enumerate() {
                             let inv_id = inv.id.clone();
+                            let inv_id_sel = inv_id.clone();
                             let ch_label = inv
                                 .channel_name
                                 .as_deref()
@@ -663,6 +695,9 @@ impl Render for ToolsPage {
                             col = col.child(
                                 h_flex()
                                     .id(("tools-connect-invite", ix))
+                                    .debug_selector(move || {
+                                        format!("tools-connect-invite-{inv_id_sel}")
+                                    })
                                     .items_center()
                                     .justify_between()
                                     .gap_3()
@@ -1516,5 +1551,80 @@ mod tests {
                 );
             });
         });
+    }
+
+    #[gpui_kit::gpui::test]
+    fn tools_page_connect_filter_filters_pending_invitations(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let fx_arc = Arc::new(crate::fixtures::load());
+        let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let page = ToolsPage::new(fx_arc.clone(), window, cx);
+            *slot.borrow_mut() = Some(page.clone());
+            Root::new(page, window, cx)
+        });
+        let page = mounted.borrow_mut().take().expect("ToolsPage");
+
+        vcx.update(|window, cx| {
+            page.update(cx, |p, cx| {
+                p.tab = ToolsTab::Connect;
+                p.set_connect_invites(
+                    Ok(vec![
+                        slackless_core::api::ConnectInvite {
+                            id: "I_ALPHA".into(),
+                            channel_name: Some("alpha-partner".into()),
+                            direction: "incoming".into(),
+                            status: "pending".into(),
+                            inviting_team_name: Some("Östergötland Co".into()),
+                            ..Default::default()
+                        },
+                        slackless_core::api::ConnectInvite {
+                            id: "I_BETA".into(),
+                            channel_name: Some("beta-vendor".into()),
+                            direction: "outgoing".into(),
+                            status: "approved".into(),
+                            recipient_email: Some("ops@beta.test".into()),
+                            ..Default::default()
+                        },
+                    ]),
+                    cx,
+                );
+            });
+            let _ = window.draw(cx);
+        });
+
+        assert!(vcx.debug_bounds("tools-connect-invite-I_ALPHA").is_some());
+        assert!(vcx.debug_bounds("tools-connect-invite-I_BETA").is_some());
+
+        for (query, expect_alpha, expect_beta) in [
+            ("alpha-partner", true, false),
+            ("ÖSTERGÖTLAND", true, false),
+            ("ops@beta.test", false, true),
+            ("outgoing", false, true),
+            ("approved", false, true),
+            ("no-such-invite", false, false),
+        ] {
+            vcx.update(|window, cx| {
+                let filter = page.read(cx).filter.clone();
+                filter.update(cx, |s, cx| s.set_value(query, window, cx));
+                let _ = window.draw(cx);
+            });
+            assert_eq!(
+                vcx.debug_bounds("tools-connect-invite-I_ALPHA").is_some(),
+                expect_alpha,
+                "query {query:?} alpha visibility mismatch"
+            );
+            assert_eq!(
+                vcx.debug_bounds("tools-connect-invite-I_BETA").is_some(),
+                expect_beta,
+                "query {query:?} beta visibility mismatch"
+            );
+        }
     }
 }

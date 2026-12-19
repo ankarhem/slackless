@@ -6678,3 +6678,463 @@ fn popout_composer_updates_enter_sends_when_pref_toggles_live(cx: &mut TestAppCo
         "toggling EnterSendsPref back on must update an already-open popout's composer"
     );
 }
+
+#[gpui::test]
+fn huddle_thread_blocks_send_and_mark_unread_until_thread_root_ts_arrives(cx: &mut TestAppContext) {
+    use std::cell::RefCell;
+
+    use slackless_core::huddle::{HuddlePhase, HuddleSessionSnapshot};
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let fixtures = Arc::new(crate::fixtures::load());
+    let channel = ChannelId::from("C0GENERAL");
+    let root_ts = Ts::from("1795600000.000100");
+    let store: SharedStore = Arc::new(Mutex::new(
+        slackless_core::store::Store::open_in_memory().expect("in-memory store"),
+    ));
+    let sent: Arc<Mutex<Vec<Command>>> = Arc::new(Mutex::new(Vec::new()));
+    let sent_cb = sent.clone();
+    let send: CommandForward = Arc::new(move |cmd| {
+        sent_cb.lock().expect("lock").push(cmd);
+    });
+
+    let state = cx.update(|cx| {
+        HuddleState::new(
+            fixtures.clone(),
+            HuddleSessionSnapshot {
+                phase: HuddlePhase::Connected,
+                channel: channel.clone(),
+                thread_root_ts: None,
+                ..Default::default()
+            },
+            vec![fixtures.self_user.clone()],
+            cx,
+        )
+    });
+
+    let slot: Rc<RefCell<Option<Entity<PopoutWindow>>>> = Rc::new(RefCell::new(None));
+    let slot_in = slot.clone();
+    let state_in = state.clone();
+    let fixtures_in = fixtures.clone();
+    let win = cx.open_window(gpui::size(px(900.), px(620.)), move |window, cx| {
+        let pop = cx.new(|cx| {
+            PopoutWindow::new(
+                PopoutRequest {
+                    kind: PopoutKind::Huddle {
+                        source: state_in.downgrade(),
+                        on_jump: Rc::new(|_, _, _, _| {}),
+                        on_open_canvas: Rc::new(|_, _| {}),
+                    },
+                    title: "Huddle".into(),
+                    fixtures: fixtures_in,
+                    store: Some(store),
+                    team: Some(TeamId::from("T1")),
+                    send,
+                    later_sync: None,
+                    display_id: None,
+                },
+                window,
+                cx,
+            )
+        });
+        *slot_in.borrow_mut() = Some(pop.clone());
+        gpui_kit::component::Root::new(pop, window, cx)
+    });
+    let popout = slot.borrow_mut().take().expect("huddle popout");
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    vcx.run_until_parked();
+
+    let dummy_msg = Message {
+        ts: Ts::from("1795600001.000100"),
+        text: "Earlier reply".into(),
+        ..Default::default()
+    };
+
+    // 1. With thread_root_ts == None: sending restores the draft, triggers refresh_huddle_thread_async,
+    //    and MUST NOT emit SendMessage { thread_ts: None, .. }; MarkUnread MUST NOT emit MarkRead.
+    let gen_before = vcx.read(|cx| popout.read(cx).reload_gen);
+    vcx.update(|window, cx| {
+        popout.update(cx, |win, cx| {
+            win.huddle_drawer = Some(HuddleDrawer::Thread);
+            let content = crate::composer::content_of("wait for root", &win.fixtures);
+            win.send_content_guarded(content, Some(window), cx);
+            win.handle_message_action(
+                channel.clone(),
+                dummy_msg.clone(),
+                MessageAction::MarkUnread,
+                window,
+                cx,
+            );
+        });
+    });
+    vcx.run_until_parked();
+
+    {
+        let cmds = sent.lock().expect("lock");
+        assert!(
+            cmds.is_empty(),
+            "neither SendMessage nor MarkRead may be emitted before thread_root_ts arrives: {cmds:?}"
+        );
+    }
+    vcx.read(|cx| {
+        let win = popout.read(cx);
+        assert!(
+            win.huddle_thread_local.is_empty(),
+            "unsent message must not be pushed to huddle_thread_local"
+        );
+        assert!(
+            win.reload_gen > gen_before,
+            "deferred send must trigger refresh_huddle_thread_async"
+        );
+        let restored = win
+            .composer
+            .as_ref()
+            .expect("huddle popout has composer")
+            .read(cx)
+            .text();
+        assert_eq!(
+            restored, "wait for root",
+            "deferred huddle send must restore the draft in the composer"
+        );
+    });
+
+    // 2. Once thread_root_ts arrives: sending posts to the thread and MarkUnread emits MarkThreadRead.
+    vcx.update(|_, cx| {
+        state.update(cx, |s, cx| {
+            s.apply_room_meta(None, None, Some(root_ts.clone()), cx);
+        });
+    });
+    vcx.run_until_parked();
+    sent.lock().expect("lock").clear();
+
+    vcx.update(|window, cx| {
+        popout.update(cx, |win, cx| {
+            let content = crate::composer::content_of("now threaded", &win.fixtures);
+            win.send_content_guarded(content, Some(window), cx);
+            win.handle_message_action(
+                channel.clone(),
+                dummy_msg.clone(),
+                MessageAction::MarkUnread,
+                window,
+                cx,
+            );
+        });
+    });
+    vcx.run_until_parked();
+
+    let cmds = sent.lock().expect("lock");
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::Messaging(MessagingCommand::SendMessage {
+                channel: ch,
+                thread_ts: Some(ts),
+                content,
+                ..
+            }) if ch == &channel && ts == &root_ts && content.text == "now threaded"
+        )),
+        "sending with thread_root_ts must emit SendMessage with thread_ts: Some(root): {cmds:?}"
+    );
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::Messaging(MessagingCommand::MarkThreadRead {
+                channel: ch,
+                thread_ts,
+                ..
+            }) if ch == &channel && thread_ts == &root_ts
+        )),
+        "MarkUnread with thread_root_ts must emit MarkThreadRead: {cmds:?}"
+    );
+    assert!(
+        !cmds
+            .iter()
+            .any(|c| matches!(c, Command::Messaging(MessagingCommand::MarkRead { .. }))),
+        "PopoutKind::Huddle MarkUnread must never emit channel-level MarkRead: {cmds:?}"
+    );
+}
+
+#[gpui::test]
+fn toggle_huddle_mute_action_works_from_non_huddle_popout_window(cx: &mut TestAppContext) {
+    use std::cell::RefCell;
+
+    use crate::huddle_state::HuddleStateEvent;
+    use slackless_core::huddle::{HuddlePhase, HuddleSessionSnapshot};
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let fixtures = Arc::new(crate::fixtures::load());
+    let channel = ChannelId::from("C0GENERAL");
+    let state = cx.update(|cx| {
+        let entity = HuddleState::new(
+            fixtures.clone(),
+            HuddleSessionSnapshot {
+                phase: HuddlePhase::Connected,
+                channel: channel.clone(),
+                muted: false,
+                ..Default::default()
+            },
+            vec![fixtures.self_user.clone()],
+            cx,
+        );
+        cx.subscribe(&entity, |state, ev: &HuddleStateEvent, cx| {
+            if matches!(ev, HuddleStateEvent::ToggleMute) {
+                let next = !state.read(cx).session().muted;
+                state.update(cx, |s, cx| s.set_muted_local(next, cx));
+            }
+        })
+        .detach();
+        entity
+    });
+
+    let slot: Rc<RefCell<Option<Entity<PopoutWindow>>>> = Rc::new(RefCell::new(None));
+    let slot_in = slot.clone();
+    let win = cx.open_window(gpui::size(px(720.), px(640.)), move |window, cx| {
+        let pop = cx.new(|cx| {
+            PopoutWindow::new(
+                PopoutRequest {
+                    kind: PopoutKind::Conversation {
+                        channel,
+                        on_jump: Rc::new(|_, _, _, _| {}),
+                    },
+                    title: "# general".into(),
+                    fixtures,
+                    store: None,
+                    team: None,
+                    send: Arc::new(|_| {}),
+                    later_sync: None,
+                    display_id: None,
+                },
+                window,
+                cx,
+            )
+        });
+        *slot_in.borrow_mut() = Some(pop.clone());
+        gpui_kit::component::Root::new(pop, window, cx)
+    });
+    let popout = slot.borrow_mut().take().expect("conversation popout");
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    vcx.update(|window, cx| {
+        let focus = popout.read(cx).focus.clone();
+        focus.focus(window, cx);
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+
+    assert!(!vcx.read(|cx| state.read(cx).session().muted));
+    vcx.dispatch_action(crate::app::ToggleHuddleMute);
+    vcx.run_until_parked();
+    assert!(
+        vcx.read(|cx| state.read(cx).session().muted),
+        "ToggleHuddleMute dispatched while PopoutKind::Conversation has focus must toggle HuddleState mute"
+    );
+
+    vcx.dispatch_action(crate::app::ToggleHuddleMute);
+    vcx.run_until_parked();
+    assert!(
+        !vcx.read(|cx| state.read(cx).session().muted),
+        "second ToggleHuddleMute must unmute HuddleState"
+    );
+}
+
+#[gpui::test]
+fn huddle_popout_later_sync_theme_none_tile_and_invite_scroll(cx: &mut TestAppContext) {
+    use std::cell::RefCell;
+
+    use gpui::Modifiers;
+    use slackless_core::HuddleCommand;
+    use slackless_core::huddle::{HuddlePhase, HuddleSessionSnapshot};
+    use slackless_core::types::{User, UserId};
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+        cx.set_global(crate::huddle_state::HuddleBackgrounds(
+            vec![slackless_core::api::HuddleBackground {
+                id: "GRADIENT_03".into(),
+                name: "Midnight".into(),
+                category_name: "Colors".into(),
+                ..Default::default()
+            }]
+            .into(),
+        ));
+    });
+
+    let mut fx = crate::fixtures::load();
+    let channel = ChannelId::from("C0GENERAL");
+    let root_ts = Ts::from("1795700000.000100");
+    let reply_ts = Ts::from("1795700001.000100");
+    // Seed 15 eligible non-bot users so invite panel exceeds the old `.take(12)` cap.
+    let mut users: Vec<User> = (0..15)
+        .map(|i| User {
+            id: UserId::from(format!("U0INV{i:02}")),
+            name: format!("inv{i:02}"),
+            real_name: Some(format!("Invitee {i:02}")),
+            ..Default::default()
+        })
+        .collect();
+    users.push(User {
+        id: fx.self_user.clone(),
+        name: "me".into(),
+        real_name: Some("Me".into()),
+        ..Default::default()
+    });
+    fx.replace_users(users);
+    let fixtures = Arc::new(fx);
+
+    let sent: Arc<Mutex<Vec<Command>>> = Arc::new(Mutex::new(Vec::new()));
+    let sent_cb = sent.clone();
+    let send: CommandForward = Arc::new(move |cmd| {
+        sent_cb.lock().expect("lock").push(cmd);
+    });
+
+    let later = cx.update(LaterView::new);
+    let state = cx.update(|cx| {
+        HuddleState::new(
+            fixtures.clone(),
+            HuddleSessionSnapshot {
+                phase: HuddlePhase::Connected,
+                channel: channel.clone(),
+                call_id: "R0PARITY".into(),
+                background_id: Some("GRADIENT_03".into()),
+                thread_root_ts: Some(root_ts.clone()),
+                ..Default::default()
+            },
+            vec![fixtures.self_user.clone()],
+            cx,
+        )
+    });
+
+    let slot: Rc<RefCell<Option<Entity<PopoutWindow>>>> = Rc::new(RefCell::new(None));
+    let slot_in = slot.clone();
+    let state_in = state.clone();
+    let fixtures_in = fixtures.clone();
+    let later_weak = later.downgrade();
+    let win = cx.open_window(gpui::size(px(960.), px(680.)), move |window, cx| {
+        let pop = cx.new(|cx| {
+            PopoutWindow::new(
+                PopoutRequest {
+                    kind: PopoutKind::Huddle {
+                        source: state_in.downgrade(),
+                        on_jump: Rc::new(|_, _, _, _| {}),
+                        on_open_canvas: Rc::new(|_, _| {}),
+                    },
+                    title: "Huddle — # general".into(),
+                    fixtures: fixtures_in,
+                    store: None,
+                    team: None,
+                    send,
+                    later_sync: Some((later_weak, 0)),
+                    display_id: None,
+                },
+                window,
+                cx,
+            )
+        });
+        *slot_in.borrow_mut() = Some(pop.clone());
+        gpui_kit::component::Root::new(pop, window, cx)
+    });
+    let popout = slot.borrow_mut().take().expect("huddle popout");
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    vcx.run_until_parked();
+
+    // 1. Saving a message in PopoutKind::Huddle's thread drawer populates LaterView.
+    let reply = Message {
+        ts: reply_ts.clone(),
+        thread_ts: Some(root_ts),
+        user: Some(UserId::from("U0INV00")),
+        text: "Action item from huddle".into(),
+        ..Default::default()
+    };
+    vcx.update(|window, cx| {
+        popout.update(cx, |win, cx| {
+            win.huddle_drawer = Some(HuddleDrawer::Thread);
+            win.huddle_thread_local.push(reply.clone());
+            win.handle_message_action(
+                channel.clone(),
+                reply.clone(),
+                MessageAction::SaveForLater,
+                window,
+                cx,
+            );
+        });
+    });
+    vcx.run_until_parked();
+
+    vcx.read(|cx| {
+        assert!(
+            later
+                .read(cx)
+                .items_for_popout()
+                .iter()
+                .any(|item| item.channel == channel && item.ts == reply_ts),
+            "saving a huddle thread message must populate LaterView"
+        );
+        assert!(
+            popout.read(cx).saved.contains(&reply_ts),
+            "PopoutKind::Huddle saved set must stay synced with LaterView"
+        );
+    });
+
+    // 2. Clicking "None" in the scrollable theme panel emits SetBackground("") and clears background_id.
+    vcx.update(|window, cx| {
+        popout.update(cx, |win, cx| {
+            win.huddle_popover = Some(HuddlePopover::Theme);
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+    });
+    assert!(
+        vcx.debug_bounds("popout-huddle-theme-scroll").is_some(),
+        "theme panel must have scrollable container popout-huddle-theme-scroll"
+    );
+    let none_pt = vcx
+        .debug_bounds("popout-huddle-theme-none")
+        .expect("theme panel must expose None tile")
+        .center();
+    vcx.simulate_click(none_pt, Modifiers::default());
+    vcx.run_until_parked();
+
+    {
+        let cmds = sent.lock().expect("lock");
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                Command::Huddle(HuddleCommand::SetBackground(id)) if id.is_empty()
+            )),
+            "clicking None in theme panel must emit HuddleCommand::SetBackground(String::new()): {cmds:?}"
+        );
+    }
+    assert_eq!(
+        vcx.read(|cx| state.read(cx).session().background_id.clone()),
+        None,
+        "clicking None must clear session.background_id"
+    );
+
+    // 3. Invite panel scrolls across all eligible users beyond the old 12-user cap.
+    vcx.update(|window, cx| {
+        popout.update(cx, |win, cx| {
+            win.huddle_popover = Some(HuddlePopover::Invite);
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+    });
+    assert!(
+        vcx.debug_bounds("popout-huddle-invite-scroll").is_some(),
+        "invite panel must have scrollable container popout-huddle-invite-scroll"
+    );
+    assert!(
+        vcx.debug_bounds("popout-huddle-inv-14").is_some(),
+        "invite panel must render all 15 eligible users without a .take(12) cap"
+    );
+}

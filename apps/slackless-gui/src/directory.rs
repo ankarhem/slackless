@@ -21,18 +21,18 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FontWeight, Global,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
+    InteractiveElement as _, IntoElement, ParentElement as _, Point, Render, ScrollHandle,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
-use slackless_core::types::{ChannelId, Conversation, UserId, Usergroup, UsergroupId};
+use slackless_core::types::{ChannelId, Conversation, TeamId, UserId, Usergroup, UsergroupId};
 
 use crate::directory_rows::{
     channel_row, filter_channels, people, person_row, usergroup_row, usergroups,
 };
 use crate::fixtures::Fixtures;
 
-/// Rows listed per tab at once.
-const MAX_ROWS: usize = 30;
+/// Rows revealed per page in each Directory tab.
+const PAGE_SIZE: usize = 50;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DirectoryTab {
@@ -290,8 +290,15 @@ fn live_overrides(
     })
 }
 
+fn workspace_identity(fixtures: &Fixtures) -> (Option<TeamId>, UserId) {
+    (fixtures.own_team_id().cloned(), fixtures.self_user.clone())
+}
+
 pub struct DirectoryView {
     fixtures: Arc<Fixtures>,
+    /// Workspace identity (`own_team_id`, `self_user`) so same-workspace live snapshot reloads
+    /// preserve pagination/scroll while switching workspaces resets them.
+    workspace: (Option<TeamId>, UserId),
     tab: DirectoryTab,
     filter: Entity<TextareaState>,
     /// Channels joined from this directory during the session.
@@ -300,6 +307,9 @@ pub struct DirectoryView {
     expanded_group: Option<String>,
     /// Whether disabled user groups are shown in the User groups tab.
     show_disabled_groups: bool,
+    /// Maximum rows currently shown in the active tab; increments by [`PAGE_SIZE`] on "Show more".
+    visible_limit: usize,
+    list_scroll: ScrollHandle,
     /// The active tab's matches (see [`DirectoryMemo`]).
     memo: Option<DirectoryMemo>,
     _subscriptions: Vec<Subscription>,
@@ -319,30 +329,49 @@ impl DirectoryView {
                     .placeholder("Search the directory")
                     .auto_grow(1, 1)
             });
-            let subscriptions = vec![
-                cx.subscribe(&filter, |_: &mut DirectoryView, _, _: &InputEvent, cx| {
+            let subscriptions = vec![cx.subscribe(
+                &filter,
+                |this: &mut DirectoryView, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        this.reset_paging();
+                    }
                     cx.notify()
-                }),
-            ];
+                },
+            )];
+            let workspace = workspace_identity(&fixtures);
             DirectoryView {
                 fixtures,
+                workspace,
                 tab: DirectoryTab::People,
                 filter,
                 joined: HashSet::new(),
                 expanded_group: None,
                 show_disabled_groups: false,
+                visible_limit: PAGE_SIZE,
+                list_scroll: ScrollHandle::new(),
                 memo: None,
                 _subscriptions: subscriptions,
             }
         })
     }
 
+    fn reset_paging(&mut self) {
+        self.visible_limit = PAGE_SIZE;
+        self.list_scroll.set_offset(Point::default());
+    }
+
     /// Live refresh: search the directory in `fixtures`, keeping the typed filter.
     /// Clears session-local `joined` overrides when the snapshot data changes (e.g. workspace
-    /// switch or live membership reload) so leaving a channel never stays stuck as "Joined".
+    /// switch or live membership reload) so leaving a channel never stays stuck as "Joined",
+    /// while preserving expanded pagination/scroll across same-workspace snapshot reloads.
     pub fn set_fixtures(&mut self, fixtures: Arc<Fixtures>, cx: &mut Context<Self>) {
+        let next_workspace = workspace_identity(&fixtures);
         if !self.fixtures.shares_data(&fixtures) {
             self.joined.clear();
+        }
+        if self.workspace != next_workspace {
+            self.workspace = next_workspace;
+            self.reset_paging();
         }
         self.fixtures = fixtures;
         cx.notify();
@@ -357,6 +386,14 @@ impl DirectoryView {
             .map(|t| t.id.clone())
             .unwrap_or_default();
         let overrides = live_overrides(&ws_id, cx);
+        let current_workspace = workspace_identity(&self.fixtures);
+        if self.memo.as_ref().is_some_and(|memo| {
+            memo.tab != self.tab
+                || memo.needle != needle
+                || workspace_identity(&memo.fixtures) != current_workspace
+        }) {
+            self.reset_paging();
+        }
         let up_to_date = self.memo.as_ref().is_some_and(|memo| {
             memo.tab == self.tab
                 && memo.needle == needle
@@ -432,6 +469,30 @@ impl DirectoryView {
         self.show_disabled_groups = !self.show_disabled_groups;
         cx.notify();
     }
+
+    fn summary_label(&self, count: usize, disabled_count: usize, show_disabled: bool) -> String {
+        let shown = count.min(self.visible_limit);
+        let has_more = count > shown;
+        if has_more {
+            if self.tab == DirectoryTab::UserGroups && disabled_count > 0 {
+                if show_disabled {
+                    format!("Showing {shown} of {count} groups ({disabled_count} disabled)")
+                } else {
+                    format!("Showing {shown} of {count} active · {disabled_count} disabled hidden")
+                }
+            } else {
+                format!("Showing {shown} of {count}")
+            }
+        } else if self.tab == DirectoryTab::UserGroups && disabled_count > 0 {
+            if show_disabled {
+                format!("{count} groups ({disabled_count} disabled)")
+            } else {
+                format!("{count} active · {disabled_count} disabled hidden")
+            }
+        } else {
+            format!("{count} results")
+        }
+    }
 }
 
 impl Render for DirectoryView {
@@ -463,22 +524,24 @@ impl Render for DirectoryView {
             TabList::Channels(channels) => channels.len(),
             TabList::UserGroups(groups) => groups.len(),
         };
+        let shown = count.min(self.visible_limit);
+        let has_more = count > shown;
         let rows: Vec<_> = match list {
             TabList::People(people) => people
                 .iter()
-                .take(MAX_ROWS)
+                .take(shown)
                 .enumerate()
                 .map(|(ix, user)| person_row(self, ix, user, cx))
                 .collect(),
             TabList::Channels(channels) => channels
                 .iter()
-                .take(MAX_ROWS)
+                .take(shown)
                 .enumerate()
                 .map(|(ix, channel)| channel_row(ix, channel, joined, cx))
                 .collect(),
             TabList::UserGroups(groups) => groups
                 .iter()
-                .take(MAX_ROWS)
+                .take(shown)
                 .enumerate()
                 .map(|(ix, group)| usergroup_row(self, ix, group, cx))
                 .collect(),
@@ -512,20 +575,15 @@ impl Render for DirectoryView {
                 .hover(|el| el.text_color(foreground))
                 .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.tab = tab;
+                    if this.tab != tab {
+                        this.tab = tab;
+                        this.reset_paging();
+                    }
                     cx.notify();
                 }))
         });
 
-        let summary_label = if tab == DirectoryTab::UserGroups && disabled_count > 0 {
-            if show_disabled {
-                format!("{count} groups ({disabled_count} disabled)")
-            } else {
-                format!("{count} active · {disabled_count} disabled hidden")
-            }
-        } else {
-            format!("{count} results")
-        };
+        let summary_label = self.summary_label(count, disabled_count, show_disabled);
 
         v_flex()
             .size_full()
@@ -646,10 +704,27 @@ impl Render for DirectoryView {
             .child(
                 v_flex()
                     .id("directory-list")
+                    .track_scroll(&self.list_scroll)
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
                     .children(rows)
+                    .when(has_more, |list| {
+                        list.child(
+                            h_flex().justify_center().py_3().child(
+                                Button::new("directory-show-more")
+                                    .debug_selector(|| "directory-show-more".to_owned())
+                                    .outline()
+                                    .with_size(Size::Small)
+                                    .label("Show more")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.visible_limit =
+                                            this.visible_limit.saturating_add(PAGE_SIZE);
+                                        cx.notify();
+                                    })),
+                            ),
+                        )
+                    })
                     .when(count == 0, |list| {
                         list.child(
                             div()
@@ -1035,6 +1110,233 @@ mod tests {
             events.borrow().as_slice(),
             &["join:C_DIR_PUB"],
             "clicking Directory Join button must emit only Join and not bubble to Open"
+        );
+    }
+
+    #[gpui_kit::gpui::test]
+    fn directory_people_excludes_deleted_bots_apps_and_paginates_with_show_more(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let mut fx = crate::fixtures::load();
+        fx.users_mut().clear();
+        let deleted_id = UserId::from("U_DELETED");
+        let bot_id = UserId::from("U_BOT");
+        let app_id = UserId::from("U_APP");
+        fx.users_mut().extend([
+            User {
+                id: deleted_id.clone(),
+                name: "former".into(),
+                real_name: Some("Former Employee".into()),
+                deleted: true,
+                ..Default::default()
+            },
+            User {
+                id: bot_id.clone(),
+                name: "opsbot".into(),
+                real_name: Some("Ops Bot".into()),
+                is_bot: true,
+                ..Default::default()
+            },
+            User {
+                id: app_id.clone(),
+                name: "syncapp".into(),
+                real_name: Some("Sync App".into()),
+                is_app_user: true,
+                ..Default::default()
+            },
+        ]);
+        for i in 0..65 {
+            fx.users_mut().push(User {
+                id: UserId::from(format!("U_ACT_{i:02}")),
+                name: format!("person{i:02}"),
+                real_name: Some(format!("Active Person {i:02}")),
+                ..Default::default()
+            });
+        }
+
+        let matched = people(&fx, "");
+        assert_eq!(
+            matched.len(),
+            65,
+            "people() must include all 65 active users and exclude deleted/bot/app accounts"
+        );
+        assert!(!matched.contains(&deleted_id));
+        assert!(!matched.contains(&bot_id));
+        assert!(!matched.contains(&app_id));
+
+        let fx_arc = Arc::new(fx);
+        let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = mounted.clone();
+        let win = cx.open_window(::gpui::size(px(800.), px(640.)), move |window, cx| {
+            let view = DirectoryView::new(fx_arc.clone(), window, cx);
+            *slot.borrow_mut() = Some(view.clone());
+            gpui_kit::component::Root::new(view, window, cx)
+        });
+        let view = mounted.borrow_mut().take().expect("DirectoryView");
+        let mut vcx = ::gpui::VisualTestContext::from_window(win.into(), cx);
+
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let v = view.read(cx);
+            assert_eq!(v.visible_limit, PAGE_SIZE);
+            assert_eq!(v.summary_label(65, 0, false), "Showing 50 of 65");
+        });
+        assert!(
+            vcx.debug_bounds("directory-person-49").is_some(),
+            "50th person row must render before clicking Show more"
+        );
+        assert!(
+            vcx.debug_bounds("directory-person-50").is_none(),
+            "51st person row must not render before clicking Show more"
+        );
+        assert!(
+            vcx.debug_bounds("directory-show-more").is_some(),
+            "Show more button must render when results exceed visible_limit"
+        );
+
+        // Scroll to the bottom so "Show more" sits inside the viewport, then click it.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.list_scroll.scroll_to_bottom();
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+        });
+        let show_more_pt = vcx
+            .debug_bounds("directory-show-more")
+            .expect("Show more button bounds after scroll")
+            .center();
+        vcx.simulate_click(show_more_pt, gpui_kit::Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let v = view.read(cx);
+            assert_eq!(v.visible_limit, PAGE_SIZE * 2);
+            assert_eq!(v.summary_label(65, 0, false), "65 results");
+        });
+        assert!(
+            vcx.debug_bounds("directory-person-50").is_some(),
+            "clicking Show more must expand past row 50"
+        );
+        assert!(
+            vcx.debug_bounds("directory-person-64").is_some(),
+            "clicking Show more must reveal all 65 active users"
+        );
+        assert!(
+            vcx.debug_bounds("directory-show-more").is_none(),
+            "Show more button must hide once all results are visible"
+        );
+
+        // Switching tabs resets visible_limit back to PAGE_SIZE.
+        let ch_tab_pt = vcx
+            .debug_bounds("directory-tab-Channels")
+            .expect("Channels tab")
+            .center();
+        vcx.simulate_click(ch_tab_pt, gpui_kit::Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert_eq!(view.read(cx).visible_limit, PAGE_SIZE);
+        });
+    }
+
+    #[gpui_kit::gpui::test]
+    fn directory_live_reload_preserves_paging_for_same_workspace_and_resets_on_team_switch(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let build_workspace = |team_id: &str, count: usize| {
+            let mut fx = crate::fixtures::load();
+            fx.teams = vec![Team {
+                id: TeamId::from(team_id),
+                name: team_id.into(),
+                domain: team_id.to_lowercase(),
+                ..Default::default()
+            }];
+            fx.set_rail_workspaces(fx.teams.clone());
+            fx.users_mut().clear();
+            for i in 0..count {
+                fx.users_mut().push(User {
+                    id: UserId::from(format!("U_{team_id}_{i:02}")),
+                    name: format!("person{i:02}"),
+                    real_name: Some(format!("Person {i:02}")),
+                    ..Default::default()
+                });
+            }
+            Arc::new(fx)
+        };
+
+        let fx_t1_initial = build_workspace("T1", 65);
+        let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = mounted.clone();
+        let initial_in = fx_t1_initial.clone();
+        let win = cx.open_window(::gpui::size(px(800.), px(640.)), move |window, cx| {
+            let view = DirectoryView::new(initial_in.clone(), window, cx);
+            *slot.borrow_mut() = Some(view.clone());
+            gpui_kit::component::Root::new(view, window, cx)
+        });
+        let view = mounted.borrow_mut().take().expect("DirectoryView");
+        let mut vcx = ::gpui::VisualTestContext::from_window(win.into(), cx);
+
+        // Expand past the first page of 50 rows.
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            view.update(cx, |v, cx| {
+                v.visible_limit = PAGE_SIZE * 2;
+                cx.notify();
+            });
+            let _ = window.draw(cx);
+            assert_eq!(view.read(cx).visible_limit, PAGE_SIZE * 2);
+        });
+
+        // Reloading a brand-new `Arc<Fixtures>` for the same workspace team (e.g. after a live
+        // snapshot update or channel Join) must recompute rows WITHOUT collapsing `visible_limit`.
+        let fx_t1_reloaded = build_workspace("T1", 66);
+        assert!(
+            !fx_t1_initial.shares_data(&fx_t1_reloaded),
+            "reloaded snapshot must have distinct WorkspaceData Arc"
+        );
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.set_fixtures(fx_t1_reloaded.clone(), cx));
+            let _ = window.draw(cx);
+            let v = view.read(cx);
+            assert_eq!(
+                v.visible_limit,
+                PAGE_SIZE * 2,
+                "same-workspace snapshot reload must preserve expanded visible_limit"
+            );
+        });
+        assert!(
+            vcx.debug_bounds("directory-person-65").is_some(),
+            "reloaded same-workspace snapshot must render newly added 66th person without collapsing"
+        );
+
+        // Switching to a different workspace team resets paging back to PAGE_SIZE.
+        let fx_t2 = build_workspace("T2", 65);
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.set_fixtures(fx_t2.clone(), cx));
+            let _ = window.draw(cx);
+            assert_eq!(
+                view.read(cx).visible_limit,
+                PAGE_SIZE,
+                "switching to a different workspace team must reset visible_limit to PAGE_SIZE"
+            );
+        });
+        assert!(
+            vcx.debug_bounds("directory-person-50").is_none(),
+            "workspace switch must reset rendered rows back to the first page"
         );
     }
 }

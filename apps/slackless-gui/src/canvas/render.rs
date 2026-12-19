@@ -41,7 +41,7 @@ use crate::canvas::parse::{classify_media_url, resolve_canvas_emoji};
 use crate::canvas::share::render_share_panel;
 use crate::canvas::{
     CanvasActions, CanvasUiState, CanvasUploadCompleteFn, OpenBrowserFn, UploadedCanvasFile,
-    commit_block_edit, ensure_focus_handle, mutate_ui, section_replace_op, sync_slash_dismissal,
+    commit_block_edit, ensure_focus_handle, mutate_ui, section_replace_op, sync_editor_change,
     ui_state,
 };
 
@@ -579,13 +579,14 @@ fn render_edit_toggle_btn(doc_ctx: &CanvasDocCtx<'_>) -> Option<impl IntoElement
                     let k_sub = key_edit.clone();
                     cx.subscribe(ed, move |ed, event: &InputEvent, cx| {
                         if let InputEvent::Change = event {
-                            let slash_start = {
+                            let (val, slash_start) = {
                                 let st = ed.read(cx);
                                 let val = st.value();
-                                detect_slash_query(&val, st.selected_range().end)
-                                    .map(|(r, _)| r.start)
+                                let slash_start = detect_slash_query(&val, st.selected_range().end)
+                                    .map(|(r, _)| r.start);
+                                (val, slash_start)
                             };
-                            sync_slash_dismissal(&k_sub, slash_start, cx);
+                            sync_editor_change(&k_sub, &val, slash_start, cx);
                         }
                     })
                     .detach();

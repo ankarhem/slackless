@@ -835,7 +835,8 @@ impl Composer {
     fn code_block_backdrop(&self, editor_focused: bool, cx: &App) -> Option<AnyElement> {
         let doc = self.editor.doc();
         let selection = self.editor.selection();
-        let (blocks, inline_spans) = tokens::code_backdrop_spans(doc, &selection, editor_focused);
+        let (blocks, inline_spans) =
+            tokens::code_backdrop_spans(doc, &selection, editor_focused, self.format_markup);
         if blocks.is_empty() && inline_spans.is_empty() {
             return None;
         }

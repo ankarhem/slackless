@@ -507,16 +507,44 @@ impl App {
             .unwrap_or_else(|| "Slack".to_owned());
         let sender = sender_user
             .map(|u| u.display_name().to_owned())
+            .or_else(|| message.username.clone().filter(|s| !s.is_empty()))
+            .or_else(|| {
+                message
+                    .bot_profile
+                    .as_ref()
+                    .map(|bot| bot.name.clone())
+                    .filter(|s| !s.is_empty())
+            })
             .or_else(|| message.user.as_ref().map(|u| u.as_str().to_owned()))
             .unwrap_or_default();
         let text = if show_preview {
-            if !message.text.trim().is_empty() {
-                message.text.trim().to_owned()
+            let rendered = match self
+                .slots
+                .get(ws_index)
+                .and_then(|slot| slot.parked.as_ref())
+            {
+                Some(parked) => crate::messages::plain_text(&message.text, &*parked.fixtures),
+                None => crate::messages::plain_text(
+                    &message.text,
+                    &slackless_core::domain::mrkdwn::PlainDirectory,
+                ),
+            };
+            let trimmed = rendered.trim();
+            if !trimmed.is_empty() {
+                trimmed.to_owned()
             } else if let Some(file) = message.files.first() {
                 file.title
-                    .clone()
-                    .or_else(|| file.name.clone())
-                    .unwrap_or_else(|| "Shared a file".to_owned())
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        file.name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or("Shared a file")
+                    .to_owned()
             } else {
                 "New message".to_owned()
             }
@@ -565,7 +593,7 @@ impl App {
         let vip_sound = decision
             .sender_is_vip
             .then(|| self.preferences.read(cx).settings().vip_sound);
-        self.system_notification_with_sound(
+        let shown = self.system_notification_with_sound(
             ws_index,
             &tag,
             &title,
@@ -574,6 +602,255 @@ impl App {
             decision.breakthrough,
             vip_sound,
             cx,
+        );
+        if shown && self.preferences.read(cx).settings().announce_incoming {
+            self.os.announce(&format!("{title}. {body}"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod bg_notification_tests {
+    use super::*;
+    use gpui_kit::base::Root;
+    use slackless_core::types::{BotProfile, File, FileId};
+    use std::cell::RefCell;
+
+    #[::gpui::test]
+    fn bg_notification_resolves_bot_names_renders_plain_text_and_announces(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new(
+                Arc::new(fixtures::load()),
+                CoreBridge::offline(),
+                window,
+                cx,
+            );
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted app");
+        vcx.run_until_parked();
+
+        let recorder = helpers::TestRecordingPlatform::default();
+        let notified = recorder.notified.clone();
+        let announced = recorder.announced.clone();
+
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                // Visit workspace 1 and return to workspace 0 so slot 1 is genuinely parked
+                // with `slot.parked = Some(...)` while slot 0 is active.
+                app.switch_workspace(1, window, cx);
+                app.switch_workspace(0, window, cx);
+                assert_eq!(app.workspace, 0);
+                assert!(
+                    app.slots[1].parked.is_some(),
+                    "workspace 1 must be parked so background preview resolves via parked.fixtures"
+                );
+
+                app.os = Rc::new(recorder);
+                app.preferences.update(cx, |prefs, cx| {
+                    let mut s = prefs.settings().clone();
+                    s.desktop_notifications = true;
+                    s.show_preview = true;
+                    s.notify_level = 0;
+                    s.schedule_enabled = false;
+                    s.announce_incoming = true;
+                    prefs.load_settings(s, window, cx);
+                });
+
+                let ops_channel = ChannelId::from("C0OPS");
+                let conv = Conversation {
+                    id: ops_channel.clone(),
+                    name: Some("ops".to_owned()),
+                    is_channel: true,
+                    ..Default::default()
+                };
+                let self_user = UserId::from("U0SELF");
+                let rule_eval = slackless_core::rules::RuleEvaluation::default();
+
+                // 1. Webhook/bot message with `username`, bare `<@U0BOB>` mention (no `|bob` label)
+                //    resolved through `slots[1].parked.fixtures`, and Slack mrkdwn + shortcode.
+                let bot_msg = Message {
+                    ts: Ts::from("1760000200.000100"),
+                    user: None,
+                    username: Some("DeployBot".to_owned()),
+                    text: "Deployed *v2* by <@U0BOB> :rocket:".to_owned(),
+                    ..Default::default()
+                };
+                app.dispatch_bg_message_notification(
+                    1,
+                    &self_user,
+                    &ops_channel,
+                    &bot_msg,
+                    Some(&conv),
+                    None,
+                    Some(NotifyLevel::Everything),
+                    ConversationKind::PublicChannel,
+                    &rule_eval,
+                    cx,
+                );
+
+                // Duplicate tag within 60s must not double-announce.
+                app.dispatch_bg_message_notification(
+                    1,
+                    &self_user,
+                    &ops_channel,
+                    &bot_msg,
+                    Some(&conv),
+                    None,
+                    Some(NotifyLevel::Everything),
+                    ConversationKind::PublicChannel,
+                    &rule_eval,
+                    cx,
+                );
+
+                // 2. App/bot message with `bot_profile.name` and no `username`.
+                let profile_bot_msg = Message {
+                    ts: Ts::from("1760000200.000200"),
+                    user: None,
+                    bot_profile: Some(BotProfile {
+                        name: "AlertBot".to_owned(),
+                        ..Default::default()
+                    }),
+                    text: "Check <https://example.com|status page> &amp; metrics".to_owned(),
+                    ..Default::default()
+                };
+                app.dispatch_bg_message_notification(
+                    1,
+                    &self_user,
+                    &ops_channel,
+                    &profile_bot_msg,
+                    Some(&conv),
+                    None,
+                    Some(NotifyLevel::Everything),
+                    ConversationKind::PublicChannel,
+                    &rule_eval,
+                    cx,
+                );
+
+                // 3. File-only message with empty `title` falls back to trimmed `file.name`.
+                let file_name_fallback = Message {
+                    ts: Ts::from("1760000200.000300"),
+                    user: None,
+                    username: Some("DeployBot".to_owned()),
+                    text: String::new(),
+                    files: vec![File {
+                        id: FileId::from("F0BGNAME"),
+                        title: Some(String::new()),
+                        name: Some("  deploy.log  ".to_owned()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                };
+                app.dispatch_bg_message_notification(
+                    1,
+                    &self_user,
+                    &ops_channel,
+                    &file_name_fallback,
+                    Some(&conv),
+                    None,
+                    Some(NotifyLevel::Everything),
+                    ConversationKind::PublicChannel,
+                    &rule_eval,
+                    cx,
+                );
+
+                // 4. File-only message with blank `title` and `name` falls back to "Shared a file".
+                let file_default_fallback = Message {
+                    ts: Ts::from("1760000200.000400"),
+                    user: None,
+                    username: Some("DeployBot".to_owned()),
+                    text: "   ".to_owned(),
+                    files: vec![File {
+                        id: FileId::from("F0BGDEFAULT"),
+                        title: Some(String::new()),
+                        name: Some("   ".to_owned()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                };
+                app.dispatch_bg_message_notification(
+                    1,
+                    &self_user,
+                    &ops_channel,
+                    &file_default_fallback,
+                    Some(&conv),
+                    None,
+                    Some(NotifyLevel::Everything),
+                    ConversationKind::PublicChannel,
+                    &rule_eval,
+                    cx,
+                );
+            });
+        });
+
+        let notes = notified
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert_eq!(
+            notes.len(),
+            4,
+            "duplicate tag must be deduplicated across all four notifications: {notes:?}"
+        );
+        assert_eq!(
+            notes[0].0, "Side Project — #ops",
+            "title must carry parked workspace name and channel"
+        );
+        assert_eq!(
+            notes[0].1, "DeployBot: Deployed v2 by @bob 🚀",
+            "background preview must resolve bare <@U0BOB> through parked.fixtures and render mrkdwn"
+        );
+        assert_eq!(
+            notes[1].1, "AlertBot: Check status page & metrics",
+            "background preview must fall back to bot_profile.name and strip mrkdwn links/entities"
+        );
+        assert_eq!(
+            notes[2].1, "DeployBot: deploy.log",
+            "empty file title must fall back to trimmed file.name"
+        );
+        assert_eq!(
+            notes[3].1, "DeployBot: Shared a file",
+            "blank file title and name must fall back to \"Shared a file\""
+        );
+
+        let spoken = announced
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert_eq!(
+            spoken.len(),
+            4,
+            "announce_incoming must speak each non-duplicate background notification once"
+        );
+        assert!(
+            spoken[0].contains("DeployBot: Deployed v2 by @bob 🚀"),
+            "spoken announcement must carry formatted preview: {:?}",
+            spoken[0]
+        );
+        assert!(
+            spoken[1].contains("AlertBot: Check status page & metrics"),
+            "spoken announcement must carry bot_profile name and plain text: {:?}",
+            spoken[1]
+        );
+        assert!(
+            spoken[2].contains("DeployBot: deploy.log"),
+            "spoken announcement must carry file.name fallback: {:?}",
+            spoken[2]
+        );
+        assert!(
+            spoken[3].contains("DeployBot: Shared a file"),
+            "spoken announcement must carry \"Shared a file\" fallback: {:?}",
+            spoken[3]
         );
     }
 }

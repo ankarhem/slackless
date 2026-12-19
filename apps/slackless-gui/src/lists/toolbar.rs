@@ -11,6 +11,21 @@ pub(super) struct ToolbarCounts<'a> {
     pub(super) toggleable_cols: Vec<(String, String)>,
 }
 
+/// Build lazy CSV and JSON export closures sharing one lightweight list + workspace snapshot so
+/// rendering the list toolbar never serializes the full list on every frame.
+pub(super) fn build_lazy_list_exports(
+    data: &SlackListData,
+    fixtures: &Fixtures,
+) -> (impl Fn() -> String + 'static, impl Fn() -> String + 'static) {
+    let export_data = Rc::new(data.clone());
+    let export_fixtures = Rc::new(fixtures.with_counts(HashMap::new()));
+    let data_csv = Rc::clone(&export_data);
+    let fixtures_csv = Rc::clone(&export_fixtures);
+    let make_csv = move || list_to_csv(&data_csv, &fixtures_csv);
+    let make_json = move || list_to_json(&export_data, &export_fixtures);
+    (make_csv, make_json)
+}
+
 pub(super) fn render_live_add_bar(ctx: &ListRenderCtx<'_>, cx: &App) -> Option<Div> {
     let ListRenderCtx {
         data,
@@ -179,6 +194,8 @@ pub(super) fn render_live_toolbar(
     let theme = cx.theme();
     let list_key = list_key.to_owned();
     let can_edit = actions.on_update_cell.is_some() || actions.on_create_item.is_some();
+    let (make_csv, make_json) = build_lazy_list_exports(data, fixtures);
+    let export_stem = sanitize_filename(&data.title);
     h_flex()
         .debug_selector(|| "list-toolbar".to_owned())
         .items_center()
@@ -426,8 +443,7 @@ pub(super) fn render_live_toolbar(
             )
         })
         .child({
-            let csv = list_to_csv(data, fixtures);
-            let suggested = format!("{}.csv", sanitize_filename(&data.title));
+            let suggested = format!("{export_stem}.csv");
             Button::new("list-export-csv")
                 .outline()
                 .with_size(Size::XSmall)
@@ -435,12 +451,11 @@ pub(super) fn render_live_toolbar(
                 .label("CSV")
                 .tooltip("Download list as CSV")
                 .on_click(move |_, window, cx| {
-                    export_file(csv.clone(), suggested.clone(), "CSV", window, cx);
+                    export_file(make_csv(), suggested.clone(), "CSV", window, cx);
                 })
         })
         .child({
-            let json = list_to_json(data, fixtures);
-            let suggested = format!("{}.json", sanitize_filename(&data.title));
+            let suggested = format!("{export_stem}.json");
             Button::new("list-export-json")
                 .outline()
                 .with_size(Size::XSmall)
@@ -448,7 +463,7 @@ pub(super) fn render_live_toolbar(
                 .label("JSON")
                 .tooltip("Download list as JSON")
                 .on_click(move |_, window, cx| {
-                    export_file(json.clone(), suggested.clone(), "JSON", window, cx);
+                    export_file(make_json(), suggested.clone(), "JSON", window, cx);
                 })
         })
         .when(!can_edit, |row| row.child(read_only_badge(cx)))

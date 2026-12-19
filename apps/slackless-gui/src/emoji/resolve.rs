@@ -355,31 +355,93 @@ pub(super) fn toned_choice(name: &str, emoji: &'static emojis::Emoji, tone: u8) 
     }
 }
 
-/// Search catalog emoji whose shortcode contains `query`, then those another of whose names does
-/// (a GitHub shortcode or the CLDR name: `party` finds `tada`), then custom emoji names.
-pub(super) fn search_emoji_choices<'a>(
-    query: &str,
-    tone: u8,
-    custom_names: impl Iterator<Item = &'a str>,
-) -> Vec<EmojiChoice> {
-    let mut found: Vec<_> = CATALOG
-        .iter()
-        .flat_map(|(_, _, list)| list.iter())
-        .filter_map(|name| lookup(name))
-        .filter(|emoji| emoji.matches(query))
-        .collect();
-    // Shortcode matches first: the stable sort keeps both groups in catalog order.
-    found.sort_by_key(|emoji| !emoji.name.contains(query));
-    found
+/// Build an [`EmojiChoice`] for `name` under skin `tone`, resolving standard emojis,
+/// workspace custom aliases of standard emojis, and workspace custom images.
+pub(super) fn choice_for(name: &str, tone: u8, fixtures: &Fixtures) -> Option<EmojiChoice> {
+    match resolve_with_tone(name, tone, fixtures) {
+        ResolvedEmoji::Glyph(glyph) => {
+            let toned_name = if tone != 1
+                && matches!(
+                    resolve_with_tone(name, 1, fixtures),
+                    ResolvedEmoji::Glyph(base) if base != glyph
+                ) {
+                format!("{name}::skin-tone-{tone}")
+            } else {
+                name.to_owned()
+            };
+            Some(EmojiChoice {
+                name: toned_name,
+                glyph: Some(glyph.to_owned()),
+            })
+        }
+        ResolvedEmoji::Image(_) => Some(EmojiChoice {
+            name: name.to_owned(),
+            glyph: None,
+        }),
+        ResolvedEmoji::Unknown => None,
+    }
+}
+
+/// Search all standard Slack emoji whose shortcode matches `query`, then those another of whose
+/// names matches (a GitHub shortcode or the CLDR name: `party` finds `tada`), then workspace
+/// custom emoji (including custom aliases resolved with `tone`).
+pub(super) fn search_emoji_choices(query: &str, tone: u8, fixtures: &Fixtures) -> Vec<EmojiChoice> {
+    let mut best_by_glyph: HashMap<&'static str, (u8, &'static str)> = HashMap::new();
+    let mut record = |glyph: &'static str, shortcode: &'static str, rank: u8| {
+        best_by_glyph
+            .entry(glyph)
+            .and_modify(|prev| {
+                if (rank, shortcode.len(), shortcode) < (prev.0, prev.1.len(), prev.1) {
+                    *prev = (rank, shortcode);
+                }
+            })
+            .or_insert((rank, shortcode));
+    };
+
+    for entry in autocomplete_standard_entries() {
+        let Some(base_glyph) = slack_glyph(entry.shortcode) else {
+            continue;
+        };
+        if let Some(rank) = autocomplete_rank(entry.shortcode, query) {
+            record(base_glyph, entry.shortcode, rank);
+        } else if !query.is_empty()
+            && let Some(alias_rank) = entry
+                .aliases
+                .iter()
+                .filter_map(|alias| autocomplete_rank(alias, query))
+                .min()
+        {
+            // Secondary alias/CLDR match ranks after every direct shortcode match.
+            record(base_glyph, entry.shortcode, alias_rank + 4);
+        }
+    }
+
+    // Preserve catalog alias/CLDR matching for entries whose GitHub shortcodes overlap Slack names.
+    for (_, _, list) in CATALOG {
+        for &name in list {
+            if let Some(emoji) = lookup(name)
+                && emoji.matches(query)
+                && let Some(base_glyph) = slack_glyph(emoji.name)
+            {
+                let rank = autocomplete_rank(emoji.name, query).unwrap_or(8);
+                record(base_glyph, emoji.name, rank);
+            }
+        }
+    }
+
+    let mut ranked: Vec<(u8, &'static str)> = best_by_glyph.into_values().collect();
+    ranked.sort_unstable_by(|(a_rank, a_name), (b_rank, b_name)| {
+        a_rank.cmp(b_rank).then_with(|| a_name.cmp(b_name))
+    });
+
+    ranked
         .into_iter()
-        .map(|emoji| toned_choice(emoji.name, emoji.emoji, tone))
+        .filter_map(|(_, name)| choice_for(name, tone, fixtures))
         .chain(
-            custom_names
+            fixtures
+                .custom_emoji_names()
                 .filter(|name| name.contains(query))
-                .map(|name| EmojiChoice {
-                    name: name.to_owned(),
-                    glyph: None,
-                }),
+                .filter_map(|name| choice_for(name, tone, fixtures)),
         )
         .collect()
 }

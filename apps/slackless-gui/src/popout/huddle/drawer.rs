@@ -2,6 +2,24 @@
 
 use super::*;
 
+/// Decide whether an async huddle-thread refresh should scroll to the bottom: only when the
+/// thread root changed or a newer reply was appended at the tail (never on edits, reactions,
+/// deletions, or unrelated parent-channel traffic).
+fn should_scroll_huddle_thread(
+    old_root: Option<&Ts>,
+    new_root: Option<&Ts>,
+    old_msgs: &[Message],
+    new_msgs: &[Message],
+) -> bool {
+    let root_changed = old_root != new_root;
+    let appended = match (old_msgs.last(), new_msgs.last()) {
+        (None, Some(_)) => true,
+        (Some(old_last), Some(new_last)) => new_last.ts > old_last.ts,
+        _ => false,
+    };
+    root_changed || appended
+}
+
 impl PopoutWindow {
     pub(super) fn render_huddle_drawer(
         &self,
@@ -120,12 +138,21 @@ impl PopoutWindow {
                 if win.reload_gen != generation {
                     return;
                 }
+                let should_scroll = should_scroll_huddle_thread(
+                    win.huddle_thread_root_cache.as_ref(),
+                    root.as_ref(),
+                    &win.huddle_thread_store_msgs,
+                    &store_msgs,
+                );
                 let changed = win.huddle_thread_root_cache != root
                     || win.huddle_thread_store_msgs != store_msgs;
                 win.huddle_thread_root_cache = root;
                 win.huddle_thread_store_msgs = store_msgs;
                 win.prune_echoed_huddle_locals_from_cache();
                 win.maybe_fetch_huddle_thread(cx);
+                if should_scroll {
+                    win.huddle_thread_scroll.scroll_to_bottom();
+                }
                 if changed {
                     cx.notify();
                 }
@@ -484,6 +511,7 @@ impl PopoutWindow {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&self.huddle_thread_scroll)
                     .py_3()
                     .gap_1()
                     .when(rows.is_empty(), |col| {
@@ -1458,5 +1486,92 @@ impl PopoutWindow {
                     ),
             )
             .child(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn msg(ts: &str, text: &str) -> Message {
+        Message {
+            ts: Ts::from(ts),
+            text: text.to_owned(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn should_scroll_huddle_thread_only_on_append_or_root_change() {
+        let root_a = Ts::from("1700000000.000100");
+        let root_b = Ts::from("1700000500.000100");
+        let m1 = msg("1700000001.000100", "hello");
+        let m2 = msg("1700000002.000100", "world");
+
+        // Initial root discovery / root switch scrolls.
+        assert!(should_scroll_huddle_thread(
+            None,
+            Some(&root_a),
+            &[],
+            std::slice::from_ref(&m1),
+        ));
+        assert!(should_scroll_huddle_thread(
+            Some(&root_a),
+            Some(&root_b),
+            std::slice::from_ref(&m1),
+            std::slice::from_ref(&m1),
+        ));
+
+        // First message or newer tail message appended scrolls.
+        assert!(should_scroll_huddle_thread(
+            Some(&root_a),
+            Some(&root_a),
+            &[],
+            std::slice::from_ref(&m1),
+        ));
+        assert!(should_scroll_huddle_thread(
+            Some(&root_a),
+            Some(&root_a),
+            std::slice::from_ref(&m1),
+            &[m1.clone(), m2.clone()],
+        ));
+
+        // Identical snapshot (unrelated parent-channel update) must not scroll.
+        assert!(!should_scroll_huddle_thread(
+            Some(&root_a),
+            Some(&root_a),
+            &[m1.clone(), m2.clone()],
+            &[m1.clone(), m2.clone()],
+        ));
+
+        // Edit or reaction on the last message (same ts) must not scroll.
+        let mut edited = m2.clone();
+        edited.text = "world (edited)".to_owned();
+        assert!(!should_scroll_huddle_thread(
+            Some(&root_a),
+            Some(&root_a),
+            &[m1.clone(), m2.clone()],
+            &[m1.clone(), edited],
+        ));
+
+        // Deleting the last message or an earlier message must not scroll.
+        assert!(!should_scroll_huddle_thread(
+            Some(&root_a),
+            Some(&root_a),
+            &[m1.clone(), m2.clone()],
+            std::slice::from_ref(&m1),
+        ));
+        assert!(!should_scroll_huddle_thread(
+            Some(&root_a),
+            Some(&root_a),
+            std::slice::from_ref(&m1),
+            &[],
+        ));
+        assert!(!should_scroll_huddle_thread(
+            Some(&root_a),
+            Some(&root_a),
+            &[m1, m2.clone()],
+            std::slice::from_ref(&m2),
+        ));
     }
 }

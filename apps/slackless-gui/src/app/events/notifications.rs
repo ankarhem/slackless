@@ -396,7 +396,26 @@ impl App {
                 .unwrap_or_default(),
         };
         let text = if self.preferences.read(cx).settings().show_preview {
-            crate::messages::plain_text(&message.text, &*self.fixtures)
+            let rendered = crate::messages::plain_text(&message.text, &*self.fixtures);
+            let trimmed = rendered.trim();
+            if !trimmed.is_empty() {
+                trimmed.to_owned()
+            } else if let Some(file) = message.files.first() {
+                file.title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        file.name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or("Shared a file")
+                    .to_owned()
+            } else {
+                "New message".to_owned()
+            }
         } else {
             "New message".to_owned()
         };
@@ -553,6 +572,19 @@ impl App {
             .notify
     }
 
+    #[cfg(test)]
+    pub(in crate::app) fn should_notify_with_window_active(
+        &self,
+        channel: &ChannelId,
+        message: &Message,
+        window_active: bool,
+        cx: &gpui::App,
+    ) -> bool {
+        let eval = self.evaluate_smart_rules(channel, message, cx);
+        self.decide_notification_with_eval_active(channel, message, &eval, window_active, cx)
+            .notify
+    }
+
     fn decide_notification_with_eval(
         &self,
         channel: &ChannelId,
@@ -561,22 +593,43 @@ impl App {
         window: &Window,
         cx: &gpui::App,
     ) -> super::NotificationDecision {
+        self.decide_notification_with_eval_active(
+            channel,
+            message,
+            rule_eval,
+            window.is_window_active(),
+            cx,
+        )
+    }
+
+    fn decide_notification_with_eval_active(
+        &self,
+        channel: &ChannelId,
+        message: &Message,
+        rule_eval: &slackless_core::rules::RuleEvaluation,
+        window_active: bool,
+        cx: &gpui::App,
+    ) -> super::NotificationDecision {
         let settings = self.preferences.read(cx).settings();
         let reply = message
             .thread_ts
             .as_ref()
             .is_some_and(|ts| *ts != message.ts);
+        let broadcast =
+            message.subtype == Some(slackless_core::types::MessageSubtype::ThreadBroadcast);
+        let channel_visible = self.channel == *channel && self.transcript_visible(cx);
         let on_screen = if reply {
-            self.thread_visible()
-                && self
-                    .thread
-                    .read(cx)
-                    .open_thread()
-                    .is_some_and(|(open, ts)| {
-                        open == *channel && message.thread_ts.as_ref() == Some(&ts)
-                    })
+            (broadcast && channel_visible)
+                || (self.thread_visible()
+                    && self
+                        .thread
+                        .read(cx)
+                        .open_thread()
+                        .is_some_and(|(open, ts)| {
+                            open == *channel && message.thread_ts.as_ref() == Some(&ts)
+                        }))
         } else {
-            self.channel == *channel
+            channel_visible
         };
         super::decide_message_notification(&super::NotificationInput {
             self_user: &self.fixtures.self_user,
@@ -585,7 +638,7 @@ impl App {
             sender: message.user.as_ref().and_then(|u| self.fixtures.user(u)),
             kind: self.conversation_kind(channel, message),
             level: self.fixtures.notify_levels.get(channel).copied(),
-            on_screen_active: on_screen && window.is_window_active(),
+            on_screen_active: on_screen && window_active,
             paused: self.ws.self_state.paused(),
             focused: self.ws.self_state.focused(),
             settings,

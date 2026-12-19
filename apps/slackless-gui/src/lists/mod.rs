@@ -23,7 +23,7 @@ use slackless_core::api::{
     ListAccessLevel, ListCellInput, ListCellInputValue, ListMeta, SlackListCellValue,
     SlackListColumn, SlackListData, SlackListRow,
 };
-use slackless_core::types::{ChannelId, UserId};
+use slackless_core::types::{ChannelId, Message, Ts, UserId};
 
 use crate::canvas::{OpenBrowserFn, read_only_badge};
 use crate::fixtures::Fixtures;
@@ -78,6 +78,8 @@ struct ListPanelState {
     /// Optimistic/fixture-mode editors and channels granted access.
     share_local_editors: Vec<UserId>,
     share_local_channels: Vec<ChannelId>,
+    share_editors_seeded: bool,
+    share_channels_seeded: bool,
     /// Confirmation flag after copying list permalink.
     link_copied: bool,
 }
@@ -107,6 +109,8 @@ impl Default for ListPanelState {
             share_status: None,
             share_local_editors: Vec::new(),
             share_local_channels: Vec::new(),
+            share_editors_seeded: false,
+            share_channels_seeded: false,
             link_copied: false,
         }
     }
@@ -128,6 +132,9 @@ struct ListUiStore {
     panels: HashMap<String, ListPanelState>,
     /// Server-fetched record comment threads keyed by `(list_id, record_id)` (`F-COLLAB-250`).
     record_comments: HashMap<(String, String), Vec<(String, String)>>,
+    /// Resolved `(channel, thread_ts)` reply target per `(list_id, record_id)` derived from
+    /// loaded `Event::ListRecordComments` messages.
+    record_comment_targets: HashMap<(String, String), (ChannelId, Ts)>,
     /// Server-fetched list access/sharing/limit metadata keyed by `file_id`.
     list_meta: HashMap<String, ListMeta>,
 }
@@ -141,20 +148,69 @@ pub fn clear_ui_store(cx: &mut App) {
         let store = cx.global_mut::<ListUiStore>();
         store.panels.clear();
         store.record_comments.clear();
+        store.record_comment_targets.clear();
         store.list_meta.clear();
     }
 }
 
-/// Store loaded comment thread messages for a list record (`Event::ListRecordComments`).
+/// Store loaded comment thread messages for a list record (`Event::ListRecordComments`),
+/// pruning any optimistic local comments that have landed in the server reload.
 pub fn set_record_comments(
     list_id: &str,
     record_id: &str,
     comments: Vec<(String, String)>,
     cx: &mut App,
 ) {
-    cx.default_global::<ListUiStore>()
-        .record_comments
-        .insert((list_id.to_owned(), record_id.to_owned()), comments);
+    let store = cx.default_global::<ListUiStore>();
+    let key = (list_id.to_owned(), record_id.to_owned());
+    let previous = store.record_comments.remove(&key).unwrap_or_default();
+    if let Some(panel) = store.panels.get_mut(list_id)
+        && let Some(local) = panel.local_comments.get_mut(record_id)
+    {
+        prune_confirmed_local_comments(local, &previous, &comments);
+        if local.is_empty() {
+            panel.local_comments.remove(record_id);
+        }
+    }
+    store.record_comments.insert(key, comments);
+}
+
+/// Store or clear the resolved `(channel, thread_ts)` reply target for a list record's comment
+/// thread (`Event::ListRecordComments`).
+pub fn set_record_comment_target(
+    list_id: &str,
+    record_id: &str,
+    target: Option<(ChannelId, Ts)>,
+    cx: &mut App,
+) {
+    let store = cx.default_global::<ListUiStore>();
+    let key = (list_id.to_owned(), record_id.to_owned());
+    match target {
+        Some(target) => {
+            store.record_comment_targets.insert(key, target);
+        }
+        None => {
+            store.record_comment_targets.remove(&key);
+        }
+    }
+}
+
+/// Resolve the `(channel, thread_ts)` target when posting a comment on `(list_id, record_id)`.
+/// Prefers the real loaded thread root from `Event::ListRecordComments` and falls back to
+/// `(list_comment_channel_id(list_id), "{list_id}-{record_id}")` when no thread has loaded yet.
+pub fn resolve_record_comment_target(list_id: &str, record_id: &str, cx: &App) -> (ChannelId, Ts) {
+    cx.try_global::<ListUiStore>()
+        .and_then(|s| {
+            s.record_comment_targets
+                .get(&(list_id.to_owned(), record_id.to_owned()))
+        })
+        .cloned()
+        .unwrap_or_else(|| {
+            (
+                slackless_core::api::list_comment_channel_id(list_id),
+                Ts::from(format!("{list_id}-{record_id}")),
+            )
+        })
 }
 
 /// Store parsed list metadata loaded from `files.info` (`Event::ListMetaLoaded`).
@@ -229,6 +285,8 @@ pub type CreateListItemFn = Rc<dyn Fn(Vec<ListCellInput>, &mut Window, &mut App)
 pub type UpdateListCellFn = Rc<dyn Fn(String, ListCellInput, &mut Window, &mut App)>;
 /// Callback invoked when deleting, archiving, or loading comments for a row.
 pub type DeleteListItemFn = Rc<dyn Fn(String, &mut Window, &mut App)>;
+/// Callback invoked when posting a comment on a list item (`(record_id, text)`).
+pub type ListPostCommentFn = Rc<dyn Fn(String, String, &mut Window, &mut App)>;
 /// Callback invoked when updating list sharing access (`slackLists.access.set`, `F-COLLAB-243`).
 pub use share::{ListAccessDeleteFn, ListAccessSetFn};
 /// Callback invoked for list-level actions (`F-COLLAB-259` delete list, `F-COLLAB-261` add tab).
@@ -245,6 +303,7 @@ pub struct ListActions {
     pub on_set_access: Option<ListAccessSetFn>,
     pub on_delete_access: Option<ListAccessDeleteFn>,
     pub on_load_comments: Option<DeleteListItemFn>,
+    pub on_post_comment: Option<ListPostCommentFn>,
     pub on_open_in_threads: Option<DeleteListItemFn>,
     pub on_add_tab: Option<ListCommandFn>,
     pub on_delete_list: Option<ListCommandFn>,
@@ -354,8 +413,8 @@ mod toolbar;
 
 pub use fixture::{list_view, select_fixture_record};
 use helpers::*;
+pub use helpers::{derive_record_comment_target, list_to_csv, list_to_json};
 pub(crate) use helpers::{filter_and_sort_rows, parse_csv_rows};
-pub use helpers::{list_to_csv, list_to_json};
 #[cfg(test)]
 pub(crate) use live::group_live_rows;
 pub use live::live_list_view;

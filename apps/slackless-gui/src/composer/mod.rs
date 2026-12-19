@@ -706,6 +706,41 @@ fn emoji_display_text(choice: &EmojiChoice) -> String {
         .unwrap_or_else(|| format!(":{}:", choice.name))
 }
 
+/// Resolve a composer emoji shortcode (from `:emoji:` autocomplete or typed `:shortcode:`),
+/// applying `fixtures.skin_tone` when no explicit `::skin-tone-N` suffix is present and the emoji
+/// supports skin tones. Returns `(atom_shortcode, display_text)`.
+pub(super) fn resolve_composer_emoji(
+    shortcode: &str,
+    fixtures: &Fixtures,
+) -> Option<(String, String)> {
+    let has_explicit_tone = crate::emoji::base_name(shortcode) != shortcode;
+    if !has_explicit_tone && fixtures.skin_tone != 1 {
+        let tone = fixtures.skin_tone;
+        return match crate::emoji::resolve_with_tone(shortcode, tone, fixtures) {
+            crate::emoji::ResolvedEmoji::Glyph(toned_glyph) => {
+                let base_glyph = crate::emoji::resolve_with_tone(shortcode, 1, fixtures).glyph();
+                let code = if base_glyph != Some(toned_glyph) {
+                    format!("{shortcode}::skin-tone-{tone}")
+                } else {
+                    shortcode.to_owned()
+                };
+                Some((code, toned_glyph.to_owned()))
+            }
+            crate::emoji::ResolvedEmoji::Image(_) => {
+                Some((shortcode.to_owned(), format!(":{shortcode}:")))
+            }
+            crate::emoji::ResolvedEmoji::Unknown => None,
+        };
+    }
+    match crate::emoji::resolve(shortcode, fixtures) {
+        crate::emoji::ResolvedEmoji::Glyph(glyph) => Some((shortcode.to_owned(), glyph.to_owned())),
+        crate::emoji::ResolvedEmoji::Image(_) => {
+            Some((shortcode.to_owned(), format!(":{shortcode}:")))
+        }
+        crate::emoji::ResolvedEmoji::Unknown => None,
+    }
+}
+
 impl Composer {
     pub fn new(
         placeholder: SharedString,

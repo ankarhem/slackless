@@ -4299,3 +4299,344 @@ fn canvas_slash_palette_dismisses_cleanly_and_undo_preserves_toolbar_snapshot_af
 
     vcx.update(|_, cx| crate::canvas::clear_ui_store(cx));
 }
+
+#[gpui::test]
+fn canvas_editor_typing_slash_refreshes_palette_and_enables_undo(cx: &mut gpui::TestAppContext) {
+    use gpui::{AppContext as _, Context, Focusable as _, Modifiers};
+    use gpui_kit::base::Root;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+        crate::canvas::clear_ui_store(cx);
+    });
+
+    struct FixtureCanvasHost;
+    impl Render for FixtureCanvasHost {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            canvas_view("", None, CanvasActions::default(), cx)
+        }
+    }
+
+    let win = cx.open_window(gpui::size(gpui::px(1200.), gpui::px(900.)), |window, cx| {
+        let host = cx.new(|_| FixtureCanvasHost);
+        Root::new(host, window, cx)
+    });
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+
+    let edit_pt = vcx
+        .debug_bounds("canvas-edit-toggle-fixture")
+        .expect("canvas-edit-toggle-fixture")
+        .center();
+    vcx.simulate_click(edit_pt, Modifiers::default());
+    vcx.run_until_parked();
+    let (editor, initial_md) = vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let ed = crate::canvas::ui_state("fixture", cx)
+            .editor
+            .expect("fixture canvas editor");
+        let md = ed.read(cx).value().to_string();
+        ed.update(cx, |st, cx| st.set_selected_range(0..0, cx));
+        ed.read(cx).focus_handle(cx).focus(window, cx);
+        (ed, md)
+    });
+
+    // Type `/tab` at start of line without any manual `window.refresh()`.
+    vcx.simulate_input("/tab");
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+
+    assert!(
+        vcx.debug_bounds("canvas-slash-item-fixture-table")
+            .is_some(),
+        "typing /tab must refresh the window and render canvas-slash-item-fixture-table"
+    );
+
+    // Undo must be enabled immediately and revert the typed `/tab`.
+    let undo_pt = vcx
+        .debug_bounds("canvas-undo-fixture")
+        .expect("canvas-undo-fixture")
+        .center();
+    vcx.simulate_click(undo_pt, Modifiers::default());
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read(|cx| editor.read(cx).value().to_string()),
+        initial_md,
+        "canvas-undo-fixture must be enabled after typing and revert typed text"
+    );
+
+    vcx.update(|_, cx| crate::canvas::clear_ui_store(cx));
+}
+
+#[gpui::test]
+fn canvas_editor_typing_after_undo_clears_redo_and_preserves_text(cx: &mut gpui::TestAppContext) {
+    use gpui::{AppContext as _, Context, Focusable as _, Modifiers};
+    use gpui_kit::base::Root;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+        crate::canvas::clear_ui_store(cx);
+    });
+
+    let doc = CanvasDoc::from_markdown("Redo Guard".into(), "Live".into(), "hello");
+    struct RedoHost(CanvasDoc);
+    impl Render for RedoHost {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let loaded = Ok(self.0.clone());
+            live_canvas_view(
+                "F0REDO",
+                Some(&loaded),
+                "",
+                None,
+                CanvasActions {
+                    on_edit: Some(Rc::new(|_, _, _| {})),
+                    ..Default::default()
+                },
+                cx,
+            )
+        }
+    }
+
+    let win = cx.open_window(
+        gpui::size(gpui::px(1200.), gpui::px(900.)),
+        move |window, cx| {
+            let host = cx.new(|_| RedoHost(doc));
+            Root::new(host, window, cx)
+        },
+    );
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+
+    let edit_pt = vcx
+        .debug_bounds("canvas-edit-toggle-F0REDO")
+        .expect("canvas-edit-toggle-F0REDO")
+        .center();
+    vcx.simulate_click(edit_pt, Modifiers::default());
+    vcx.run_until_parked();
+    let editor = vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let ed = crate::canvas::ui_state("F0REDO", cx)
+            .editor
+            .expect("editor");
+        ed.update(cx, |st, cx| {
+            st.set_value("hello".to_owned(), window, cx);
+            st.set_selected_range(0..5, cx);
+        });
+        crate::canvas::mutate_ui(
+            "F0REDO",
+            |s| {
+                s.undo_stack = vec!["hello".to_owned()];
+                s.redo_stack.clear();
+            },
+            window,
+            cx,
+        );
+        let _ = window.draw(cx);
+        ed
+    });
+
+    // Bold -> Undo -> type " kept"
+    let bold_pt = vcx
+        .debug_bounds("canvas-inl-F0REDO-bold")
+        .expect("canvas-inl-F0REDO-bold")
+        .center();
+    vcx.simulate_click(bold_pt, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert_eq!(editor.read(cx).value(), "**hello**");
+    });
+
+    let undo_pt = vcx
+        .debug_bounds("canvas-undo-F0REDO")
+        .expect("canvas-undo-F0REDO")
+        .center();
+    vcx.simulate_click(undo_pt, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert_eq!(editor.read(cx).value(), "hello");
+        assert!(
+            !crate::canvas::ui_state("F0REDO", cx).redo_stack.is_empty(),
+            "Undo must populate redo_stack before typing"
+        );
+        editor.update(cx, |st, cx| st.set_selected_range(5..5, cx));
+        editor.read(cx).focus_handle(cx).focus(window, cx);
+    });
+
+    vcx.simulate_input(" kept");
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert_eq!(editor.read(cx).value(), "hello kept");
+        assert!(
+            crate::canvas::ui_state("F0REDO", cx).redo_stack.is_empty(),
+            "typing after Undo must clear redo_stack"
+        );
+    });
+
+    // Clicking Redo must be disabled / no-op and preserve "kept".
+    let redo_pt = vcx
+        .debug_bounds("canvas-redo-F0REDO")
+        .expect("canvas-redo-F0REDO")
+        .center();
+    vcx.simulate_click(redo_pt, Modifiers::default());
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read(|cx| editor.read(cx).value().to_string()),
+        "hello kept",
+        "Redo must not overwrite text typed after Undo"
+    );
+
+    vcx.update(|_, cx| crate::canvas::clear_ui_store(cx));
+}
+
+#[gpui::test]
+fn canvas_insert_emoji_preserves_selected_text(cx: &mut gpui::TestAppContext) {
+    use gpui::{AppContext as _, Context, Modifiers};
+    use gpui_kit::base::Root;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+        crate::canvas::clear_ui_store(cx);
+    });
+
+    let doc = CanvasDoc::from_markdown("Emoji Selection".into(), "Live".into(), "keep me");
+    struct EmojiSelHost(CanvasDoc);
+    impl Render for EmojiSelHost {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let loaded = Ok(self.0.clone());
+            live_canvas_view(
+                "F0EMJSEL",
+                Some(&loaded),
+                "",
+                None,
+                CanvasActions {
+                    on_edit: Some(Rc::new(|_, _, _| {})),
+                    ..Default::default()
+                },
+                cx,
+            )
+        }
+    }
+
+    let win = cx.open_window(
+        gpui::size(gpui::px(1200.), gpui::px(900.)),
+        move |window, cx| {
+            let host = cx.new(|_| EmojiSelHost(doc));
+            Root::new(host, window, cx)
+        },
+    );
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+
+    let edit_pt = vcx
+        .debug_bounds("canvas-edit-toggle-F0EMJSEL")
+        .expect("canvas-edit-toggle-F0EMJSEL")
+        .center();
+    vcx.simulate_click(edit_pt, Modifiers::default());
+    vcx.run_until_parked();
+    let editor = vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let ed = crate::canvas::ui_state("F0EMJSEL", cx)
+            .editor
+            .expect("editor");
+        ed.update(cx, |st, cx| {
+            st.set_value("keep me".to_owned(), window, cx);
+            st.set_selected_range(0..7, cx);
+        });
+        let _ = window.draw(cx);
+        ed
+    });
+
+    let slash_btn = vcx
+        .debug_bounds("canvas-slash-btn-F0EMJSEL")
+        .expect("canvas-slash-btn-F0EMJSEL")
+        .center();
+    vcx.simulate_click(slash_btn, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+
+    let emoji_item = vcx
+        .debug_bounds("canvas-slash-item-F0EMJSEL-emoji")
+        .expect("canvas-slash-item-F0EMJSEL-emoji")
+        .center();
+    vcx.simulate_click(emoji_item, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert_eq!(
+            editor.read(cx).value(),
+            "keep me",
+            "+ Insert -> Emoji must not delete selected text"
+        );
+        assert!(crate::canvas::ui_state("F0EMJSEL", cx).emoji_popover_open);
+    });
+
+    vcx.update(|_, cx| crate::canvas::clear_ui_store(cx));
+}
+
+#[gpui::test]
+fn canvas_fixture_share_removing_last_editor_stays_empty(cx: &mut gpui::TestAppContext) {
+    use gpui::{AppContext as _, Context, Modifiers};
+    use gpui_kit::base::Root;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+        crate::canvas::clear_ui_store(cx);
+    });
+
+    struct FixtureShareHost;
+    impl Render for FixtureShareHost {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            canvas_view("", None, CanvasActions::default(), cx)
+        }
+    }
+
+    let win = cx.open_window(gpui::size(gpui::px(1200.), gpui::px(900.)), |window, cx| {
+        let host = cx.new(|_| FixtureShareHost);
+        Root::new(host, window, cx)
+    });
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    vcx.update(|window, cx| {
+        crate::canvas::mutate_ui("fixture", |s| s.share_open = true, window, cx);
+        let _ = window.draw(cx);
+    });
+
+    let rm_pt = vcx
+        .debug_bounds("canvas-share-rm-fixture-0")
+        .expect("default fixture editor remove button")
+        .center();
+    vcx.simulate_click(rm_pt, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let st = crate::canvas::ui_state("fixture", cx);
+        assert!(st.share_local_editors.is_empty());
+        assert!(st.share_editors_seeded);
+    });
+    assert!(
+        vcx.debug_bounds("canvas-share-rm-fixture-0").is_none(),
+        "removing the last fixture editor must stay empty on subsequent renders"
+    );
+
+    vcx.update(|_, cx| crate::canvas::clear_ui_store(cx));
+}

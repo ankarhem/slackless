@@ -173,12 +173,12 @@ fn render_inline_toolbar(
         };
 
     let current_text = editor.read(cx).value();
-    let can_undo = ui.undo_stack.len() > 1
-        || ui
-            .undo_stack
-            .last()
-            .is_some_and(|top| top.as_str() != current_text.as_ref());
-    let can_redo = !ui.redo_stack.is_empty();
+    let matches_undo_top = ui
+        .undo_stack
+        .last()
+        .is_some_and(|top| top.as_str() == current_text.as_ref());
+    let can_undo = ui.undo_stack.len() > 1 || (ui.undo_stack.last().is_some() && !matches_undo_top);
+    let can_redo = !ui.redo_stack.is_empty() && matches_undo_top;
     let ed_undo = editor.clone();
     let k_undo = key.to_owned();
     let ed_redo = editor.clone();
@@ -337,10 +337,15 @@ fn render_inline_toolbar(
                 .tooltip("Redo canvas edit")
                 .disabled(!can_redo)
                 .on_click(move |_, window, cx| {
+                    let current = ed_redo.read(cx).value().to_string();
                     let mut target = None;
                     mutate_ui(
                         &k_redo,
                         |s| {
+                            if s.undo_stack.last().map(String::as_str) != Some(current.as_str()) {
+                                s.redo_stack.clear();
+                                return;
+                            }
                             if let Some(next) = s.redo_stack.pop() {
                                 if s.undo_stack.last().map(String::as_str) != Some(next.as_str()) {
                                     s.undo_stack.push(next.clone());
@@ -598,6 +603,7 @@ fn render_slash_palette(
     cx: &App,
 ) -> Div {
     let theme = cx.theme();
+    let has_slash_match = slash_match.is_some();
     let slash_start = slash_match.as_ref().map(|(r, _)| r.start);
     let (replace_range, query) = slash_match.unwrap_or_else(|| (current_sel, String::new()));
     let matches = filter_slash_commands(&query);
@@ -641,7 +647,7 @@ fn render_slash_palette(
                     .hover(move |el| el.bg(hover_bg))
                     .on_click(move |_, window, cx| {
                         if cmd == SlashCommand::Emoji {
-                            if !range.is_empty() {
+                            if has_slash_match && !range.is_empty() {
                                 let current = ed.read(cx).value().to_string();
                                 let (next, new_sel) = insert_text_at(&current, range.clone(), "");
                                 push_undo_and_set(

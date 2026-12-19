@@ -50,6 +50,21 @@ pub(crate) struct Picked {
     pub label: String,
 }
 
+/// Whether `picked` already forms a terminal recipient (a conversation, a self-DM, or a full
+/// group DM at [`MAX_GROUP_USERS`]) so no further recipients can be added in the To: field.
+pub(crate) fn recipient_is_terminal(fixtures: &Fixtures, picked: &[Picked]) -> bool {
+    if picked.is_empty() {
+        return false;
+    }
+    let has_conversation = picked
+        .iter()
+        .any(|p| matches!(p.recipient, Recipient::Conversation(_)));
+    let has_self = picked
+        .iter()
+        .any(|p| matches!(&p.recipient, Recipient::User(u) if u == &fixtures.self_user));
+    has_conversation || has_self || picked.len() >= MAX_GROUP_USERS
+}
+
 /// Every pickable recipient matching `query` (lowercased, trimmed), best first.
 /// When one or more people are already picked, only additional people are offered (up to
 /// [`MAX_GROUP_USERS`]) so the user can compose a group DM.
@@ -325,6 +340,10 @@ impl NewMessageView {
         self.selected = 0;
         self.to
             .update(cx, |state, cx| state.set_value("", window, cx));
+        if recipient_is_terminal(&self.fixtures, &self.picked) {
+            self.composer
+                .update(cx, |composer, cx| composer.focus_input(window, cx));
+        }
         cx.notify();
     }
 

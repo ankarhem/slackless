@@ -136,12 +136,13 @@ impl Composer {
         };
         // Never scan back into an existing placed atom (e.g. custom emoji `:party:` followed by
         // `smile:` must not steal `:party:`'s closing colon).
-        let atom_floor = doc
+        let prev_atom = doc
             .atoms()
             .iter()
             .filter(|a| a.range.end <= caret)
+            .max_by_key(|a| a.range.end);
+        let atom_floor = prev_atom
             .map(|a| a.range.end)
-            .max()
             .unwrap_or(0)
             .min(prefix.len());
         let Some(rel_open) = prefix[atom_floor..].rfind(':') else {
@@ -149,57 +150,82 @@ impl Composer {
         };
         let open = atom_floor + rel_open;
         let parsed = doc.parse();
-        let line = parsed.line_at(open);
-        if matches!(
-            line.kind,
-            Some(LineKind::Code | LineKind::Fence | LineKind::Divider)
-        ) || parsed.attrs_at(doc, open).style.contains(Style::CODE)
-        {
-            return false;
-        }
-        if parsed
-            .link_at(&(open..caret))
-            .is_some_and(|link| open >= link.close.start)
-        {
-            return false;
-        }
-        let Some((len, raw_shortcode)) = crate::emoji::parse_shortcode(&before[open..]) else {
-            return false;
+        let is_plain_span = |start: usize| {
+            let line = parsed.line_at(start);
+            if matches!(
+                line.kind,
+                Some(LineKind::Code | LineKind::Fence | LineKind::Divider)
+            ) || parsed.attrs_at(doc, start).style.contains(Style::CODE)
+            {
+                return false;
+            }
+            !parsed
+                .link_at(&(start..caret))
+                .is_some_and(|link| start >= link.close.start)
         };
-        if open + len != caret {
-            return false;
+        let skin_tone = parse_skin_tone_token(&before[open..]);
+        // Typing `:skin-tone-N:` immediately after an already-converted emoji atom (the live
+        // keystroke path for `:wave::skin-tone-2:`) retints that atom in place when the base
+        // emoji supports skin tones.
+        if let Some(tone) = skin_tone
+            && let Some(prev) = prev_atom
+            && prev.range.end == open
+            && is_plain_span(open)
+            && let Atom::Emoji(prev_code) = &prev.atom
+        {
+            let base = crate::emoji::base_name(prev_code);
+            if let Some(toned_glyph) =
+                crate::emoji::resolve_with_tone(base, tone, &self.fixtures).glyph()
+                && crate::emoji::resolve_with_tone(base, 1, &self.fixtures).glyph()
+                    != Some(toned_glyph)
+            {
+                let range = prev.range.start..caret;
+                let shortcode = format!("{base}::skin-tone-{tone}");
+                self.editor
+                    .place_atom(range, Atom::Emoji(shortcode.into()), toned_glyph);
+                return true;
+            }
         }
-        // Custom workspace emoji (images or aliases of standard emoji) keep their exact name;
-        // otherwise normalize GitHub/CLDR aliases (e.g. `:thinking:` -> `:thinking_face:`,
-        // `:rofl:` -> `:rolling_on_the_floor_laughing:`) to Slack's canonical shortcode so
-        // colleagues on official Slack see the real emoji.
-        let base = crate::emoji::base_name(&raw_shortcode);
-        let (shortcode, shown) = match crate::emoji::resolve(&raw_shortcode, &self.fixtures) {
-            crate::emoji::ResolvedEmoji::Glyph(glyph) => {
-                let code = if self.fixtures.custom_emoji_alias(base).is_some() {
-                    raw_shortcode.clone()
+        // When the closing token is `:skin-tone-2:`..`:skin-tone-6:` immediately preceded by a
+        // `:base:` shortcode in plain text, try the full compound `:base::skin-tone-N:` first so
+        // it resolves as one toned emoji instead of leaving `:base:` behind with a lone swatch.
+        let compound_open = skin_tone.and_then(|_| {
+            before[atom_floor..open]
+                .strip_suffix(':')
+                .and_then(|base_prefix| base_prefix.rfind(':'))
+                .map(|rel_base| atom_floor + rel_base)
+        });
+        let resolved = [compound_open, Some(open)]
+            .into_iter()
+            .flatten()
+            .find_map(|start| {
+                if !is_plain_span(start) {
+                    return None;
+                }
+                let (len, raw_shortcode) = crate::emoji::parse_shortcode(&before[start..])?;
+                if start + len != caret {
+                    return None;
+                }
+                // Custom workspace emoji (images or aliases of standard emoji) keep their exact
+                // name; otherwise normalize GitHub/CLDR aliases (e.g. `:thinking:` ->
+                // `:thinking_face:`, `:rofl:` -> `:rolling_on_the_floor_laughing:`) to Slack's
+                // canonical shortcode so colleagues on official Slack see the real emoji.
+                let base = crate::emoji::base_name(&raw_shortcode);
+                let target = if self.fixtures.custom_emoji_alias(base).is_some()
+                    || self.fixtures.custom_emoji(base).is_some()
+                {
+                    raw_shortcode
                 } else {
-                    crate::emoji::canonical_slack_shortcode(&raw_shortcode)
-                        .unwrap_or_else(|| raw_shortcode.clone())
+                    crate::emoji::canonical_slack_shortcode(&raw_shortcode).unwrap_or(raw_shortcode)
                 };
-                (code, glyph.to_owned())
-            }
-            crate::emoji::ResolvedEmoji::Image(_) => {
-                (raw_shortcode.clone(), format!(":{raw_shortcode}:"))
-            }
-            crate::emoji::ResolvedEmoji::Unknown => {
-                let Some(canonical) = crate::emoji::canonical_slack_shortcode(&raw_shortcode)
-                else {
-                    return false;
-                };
-                let Some(glyph) = crate::emoji::display_glyph(&canonical) else {
-                    return false;
-                };
-                (canonical, glyph)
-            }
+                let (shortcode, shown) = super::resolve_composer_emoji(&target, &self.fixtures)?;
+                Some((start, shortcode, shown))
+            });
+        let Some((start, shortcode, shown)) = resolved else {
+            return false;
         };
         self.editor
-            .place_atom(open..caret, Atom::Emoji(shortcode.into()), &shown);
+            .place_atom(start..caret, Atom::Emoji(shortcode.into()), &shown);
         true
     }
 
@@ -439,6 +465,18 @@ impl Composer {
     }
 }
 
+/// Parse a Slack skin-tone modifier token (`:skin-tone-2:`..=`:skin-tone-6:`) into its tone 2..=6.
+fn parse_skin_tone_token(token: &str) -> Option<u8> {
+    match token {
+        ":skin-tone-2:" => Some(2),
+        ":skin-tone-3:" => Some(3),
+        ":skin-tone-4:" => Some(4),
+        ":skin-tone-5:" => Some(5),
+        ":skin-tone-6:" => Some(6),
+        _ => None,
+    }
+}
+
 /// Whether `edit` can be applied to `text` as reported: its range lies on characters of
 /// `text`, and replacing it yields a document of the engine's length `after`.
 fn lines_up(text: &str, edit: &InputEdit, after: usize) -> bool {
@@ -512,5 +550,136 @@ mod tests {
         assert!(!lines_up(text, &oob, 1));
         let inverted = edit(7, 3, 7);
         assert!(!lines_up(text, &inverted, 8));
+    }
+
+    #[::gpui::test]
+    fn emoji_autocomplete_and_typed_shortcodes_apply_preferred_skin_tone(
+        cx: &mut ::gpui::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::sync::Arc;
+
+        use super::super::Composer;
+        use super::super::menu::Entry;
+        use crate::editor::Atom;
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let mut fx = crate::fixtures::load();
+        fx.skin_tone = 4;
+        let fx = Arc::new(fx);
+
+        let slot: Rc<RefCell<Option<::gpui::Entity<Composer>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let composer = Composer::new("Message #general".into(), fx, window, &mut *cx);
+            *slot_in.borrow_mut() = Some(composer.clone());
+            gpui_kit::base::Root::new(composer, window, cx)
+        });
+        let composer = slot.borrow_mut().take().expect("mounted Composer");
+
+        // 1. Picking `thumbsup` from `:thu` autocomplete inserts `thumbsup::skin-tone-4` with 👍🏽.
+        vcx.update(|window, cx| {
+            composer.update(cx, |c, cx| {
+                c.editor.replace_all(":thu");
+                c.changed(cx);
+                let idx = c
+                    .menu
+                    .as_ref()
+                    .expect(":thu autocomplete menu")
+                    .entries
+                    .iter()
+                    .position(|entry| matches!(entry, Entry::Emoji(name) if name == "thumbsup"))
+                    .expect("thumbsup in :thu menu");
+                c.pick(idx, window, cx);
+            });
+            let c = composer.read(cx);
+            assert_eq!(c.text(), ":thumbsup::skin-tone-4: ");
+            assert_eq!(c.editor.doc().text(), "👍🏽 ");
+            assert_eq!(
+                c.editor.doc().atoms().first().map(|a| &a.atom),
+                Some(&Atom::Emoji("thumbsup::skin-tone-4".into()))
+            );
+        });
+
+        // 2. Typing `:wave:` converts to `wave::skin-tone-4` with 👋🏽; explicit `:wave::skin-tone-2:`
+        //    preserves tone 2; non-skin-tone `:rocket:` stays untoned.
+        vcx.update(|_, cx| {
+            composer.update(cx, |c, _| {
+                c.editor.replace_all(":wave:");
+                assert!(c.convert_typed_emoji());
+            });
+            let c = composer.read(cx);
+            assert_eq!(c.text(), ":wave::skin-tone-4:");
+            assert_eq!(c.editor.doc().text(), "👋🏽");
+            assert_eq!(
+                c.editor.doc().atoms().first().map(|a| &a.atom),
+                Some(&Atom::Emoji("wave::skin-tone-4".into()))
+            );
+
+            composer.update(cx, |c, _| {
+                c.editor.replace_all(":wave::skin-tone-2:");
+                assert!(c.convert_typed_emoji());
+            });
+            let c = composer.read(cx);
+            assert_eq!(c.text(), ":wave::skin-tone-2:");
+            assert_eq!(c.editor.doc().text(), "👋🏻");
+            assert_eq!(c.editor.doc().atoms().len(), 1);
+            assert_eq!(
+                c.editor.doc().atoms().first().map(|a| &a.atom),
+                Some(&Atom::Emoji("wave::skin-tone-2".into()))
+            );
+
+            // Compound shortcode preceded by plain text converts the whole `:wave::skin-tone-2:`.
+            composer.update(cx, |c, _| {
+                c.editor.replace_all("hi :wave::skin-tone-2:");
+                assert!(c.convert_typed_emoji());
+            });
+            let c = composer.read(cx);
+            assert_eq!(c.text(), "hi :wave::skin-tone-2:");
+            assert_eq!(c.editor.doc().text(), "hi 👋🏻");
+            assert_eq!(c.editor.doc().atoms().len(), 1);
+            assert_eq!(
+                c.editor.doc().atoms().first().map(|a| &a.atom),
+                Some(&Atom::Emoji("wave::skin-tone-2".into()))
+            );
+
+            // Live incremental typing: `:wave:` converts first, then `:skin-tone-2:` retints it.
+            composer.update(cx, |c, _| {
+                c.editor.replace_all(":wave:");
+                assert!(c.convert_typed_emoji());
+                c.editor.insert_text(":skin-tone-2:");
+                assert!(c.convert_typed_emoji());
+            });
+            let c = composer.read(cx);
+            assert_eq!(c.text(), ":wave::skin-tone-2:");
+            assert_eq!(c.editor.doc().text(), "👋🏻");
+            assert_eq!(c.editor.doc().atoms().len(), 1);
+            assert_eq!(
+                c.editor.doc().atoms().first().map(|a| &a.atom),
+                Some(&Atom::Emoji("wave::skin-tone-2".into()))
+            );
+
+            // Invalid skin tone suffix is left untouched.
+            composer.update(cx, |c, _| {
+                c.editor.replace_all(":wave::skin-tone-9:");
+                assert!(!c.convert_typed_emoji());
+            });
+            let c = composer.read(cx);
+            assert_eq!(c.text(), ":wave::skin-tone-9:");
+            assert_eq!(c.editor.doc().text(), ":wave::skin-tone-9:");
+            assert!(c.editor.doc().atoms().is_empty());
+
+            composer.update(cx, |c, _| {
+                c.editor.replace_all(":rocket:");
+                assert!(c.convert_typed_emoji());
+            });
+            let c = composer.read(cx);
+            assert_eq!(c.text(), ":rocket:");
+            assert_eq!(c.editor.doc().text(), "🚀");
+        });
     }
 }

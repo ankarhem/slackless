@@ -101,25 +101,27 @@ pub(super) fn code_backdrop_spans(
     doc: &Doc,
     selection: &Range<usize>,
     focused: bool,
+    format_markup: bool,
 ) -> (Vec<CodeBlockSpan>, Vec<Range<usize>>) {
     let text = doc.text();
     let parsed = doc.parse();
     (
-        code_blocks_from_parsed(text, &parsed, selection, focused),
-        inline_code_spans_from_parsed(text, &parsed, selection, focused),
+        code_blocks_from_parsed(text, &parsed, selection, focused, format_markup),
+        inline_code_spans_from_parsed(text, &parsed, selection, focused, format_markup),
     )
 }
 
 /// Collect all fenced code blocks in `doc` with their fence-collapse state for the current
-/// `selection` and `focused` state.
+/// `selection`, `focused`, and `format_markup` state.
 #[cfg(test)]
 pub(super) fn code_blocks(
     doc: &Doc,
     selection: &Range<usize>,
     focused: bool,
+    format_markup: bool,
 ) -> Vec<CodeBlockSpan> {
     let parsed = doc.parse();
-    code_blocks_from_parsed(doc.text(), &parsed, selection, focused)
+    code_blocks_from_parsed(doc.text(), &parsed, selection, focused, format_markup)
 }
 
 fn code_blocks_from_parsed(
@@ -127,9 +129,10 @@ fn code_blocks_from_parsed(
     parsed: &crate::editor::ParsedDoc,
     selection: &Range<usize>,
     focused: bool,
+    format_markup: bool,
 ) -> Vec<CodeBlockSpan> {
     let touches = |range: &Range<usize>| {
-        focused && selection.end >= range.start && selection.start <= range.end
+        !format_markup || (focused && selection.end >= range.start && selection.start <= range.end)
     };
     let splits_selection = |range: &Range<usize>| {
         (range.start < selection.start && selection.start < range.end)
@@ -178,9 +181,10 @@ pub(super) fn inline_code_spans(
     doc: &Doc,
     selection: &Range<usize>,
     focused: bool,
+    format_markup: bool,
 ) -> Vec<Range<usize>> {
     let parsed = doc.parse();
-    inline_code_spans_from_parsed(doc.text(), &parsed, selection, focused)
+    inline_code_spans_from_parsed(doc.text(), &parsed, selection, focused, format_markup)
 }
 
 fn inline_code_spans_from_parsed(
@@ -188,9 +192,10 @@ fn inline_code_spans_from_parsed(
     parsed: &crate::editor::ParsedDoc,
     selection: &Range<usize>,
     focused: bool,
+    format_markup: bool,
 ) -> Vec<Range<usize>> {
     let touches = |range: &Range<usize>| {
-        focused && selection.end >= range.start && selection.start <= range.end
+        !format_markup || (focused && selection.end >= range.start && selection.start <= range.end)
     };
     let splits_selection = |range: &Range<usize>| {
         (selection.start > range.start && selection.start < range.end)
@@ -897,7 +902,7 @@ mod tests {
         assert_ne!(body.style.color, Some(palette.code));
         assert_eq!(body.style.background_color, None);
 
-        let blocks = code_blocks(&doc, &(6..6), true);
+        let blocks = code_blocks(&doc, &(6..6), true, true);
         assert_eq!(blocks.len(), 1);
         assert!(blocks[0].open_collapsed_empty);
         assert!(blocks[0].close_collapsed);
@@ -914,13 +919,13 @@ mod tests {
                 .iter()
                 .any(|d| d.range == (0..3) && d.style.color == Some(palette.syntax))
         );
-        let blocks = code_blocks(&doc, &(2..2), true);
+        let blocks = code_blocks(&doc, &(2..2), true, true);
         assert!(!blocks[0].open_collapsed_empty);
         assert!(blocks[0].close_collapsed);
 
         // Language-tagged fence keeps its top row inside the backdrop even when caret is in body.
         let tagged = Doc::from("```rust\nlet x = 1;\n```");
-        let blocks = code_blocks(&tagged, &(10..10), true);
+        let blocks = code_blocks(&tagged, &(10..10), true, true);
         assert_eq!(blocks.len(), 1);
         assert!(!blocks[0].open_collapsed_empty);
         assert!(blocks[0].close_collapsed);
@@ -930,11 +935,11 @@ mod tests {
     fn inline_code_spans_tracks_revealed_and_collapsed_ranges() {
         let doc = Doc::from("see `foo` ok");
         // Caret outside (`0..0`): backticks hidden, backdrop wraps `foo` (5..8).
-        assert_eq!(inline_code_spans(&doc, &(0..0), true), vec![5..8]);
+        assert_eq!(inline_code_spans(&doc, &(0..0), true, true), vec![5..8]);
         // Caret inside (`6..6`): backticks revealed, backdrop wraps `` `foo` `` (4..9).
-        assert_eq!(inline_code_spans(&doc, &(6..6), true), vec![4..9]);
+        assert_eq!(inline_code_spans(&doc, &(6..6), true, true), vec![4..9]);
         // Blurred with caret inside: backticks hidden, wraps `foo` (5..8).
-        assert_eq!(inline_code_spans(&doc, &(6..6), false), vec![5..8]);
+        assert_eq!(inline_code_spans(&doc, &(6..6), false, true), vec![5..8]);
     }
 
     #[test]
@@ -1075,12 +1080,40 @@ mod tests {
         doc.append("see `foo` ok");
         // `foo` outer = 4..9, inner = 5..8.
         // Non-empty selection ending at opening backtick (0..4) touches outer -> revealed (4..9).
-        assert_eq!(inline_code_spans(&doc, &(0..4), true), vec![4..9]);
+        assert_eq!(inline_code_spans(&doc, &(0..4), true, true), vec![4..9]);
         // Non-empty selection starting at closing backtick (9..12) touches outer -> revealed (4..9).
-        assert_eq!(inline_code_spans(&doc, &(9..12), true), vec![4..9]);
+        assert_eq!(inline_code_spans(&doc, &(9..12), true, true), vec![4..9]);
         // Non-empty selection strictly outside (0..3) -> collapsed (5..8).
-        assert_eq!(inline_code_spans(&doc, &(0..3), true), vec![5..8]);
+        assert_eq!(inline_code_spans(&doc, &(0..3), true, true), vec![5..8]);
         // Unfocused -> always collapsed (5..8).
-        assert_eq!(inline_code_spans(&doc, &(0..4), false), vec![5..8]);
+        assert_eq!(inline_code_spans(&doc, &(0..4), false, true), vec![5..8]);
+    }
+
+    #[test]
+    fn code_backdrop_spans_keeps_delimiters_revealed_in_markup_mode() {
+        let doc = Doc::from("hello\n```\nlet x = 1;\n```\nsee `code` end");
+        let end = doc.text().len();
+        let inline_start = doc.text().find("`code`").expect("inline code");
+        let inline_outer = inline_start..(inline_start + "`code`".len());
+
+        // With format_markup = false and caret away from both constructs (focused or blurred),
+        // fences stay revealed and inline code backdrop wraps outer backticks.
+        for focused in [true, false] {
+            let (blocks, inline_spans) = code_backdrop_spans(&doc, &(end..end), focused, false);
+            assert_eq!(blocks.len(), 1);
+            assert!(!blocks[0].open_collapsed_empty);
+            assert!(!blocks[0].close_collapsed);
+            assert_eq!(inline_spans, vec![inline_outer.clone()]);
+        }
+
+        // Contrast with format_markup = true: fences collapse and inline pill wraps inner `code`.
+        let (blocks, inline_spans) = code_backdrop_spans(&doc, &(end..end), true, true);
+        assert_eq!(blocks.len(), 1);
+        assert!(blocks[0].open_collapsed_empty);
+        assert!(blocks[0].close_collapsed);
+        assert_eq!(
+            inline_spans,
+            vec![(inline_outer.start + 1)..(inline_outer.end - 1)]
+        );
     }
 }
