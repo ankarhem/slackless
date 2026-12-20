@@ -396,6 +396,7 @@ pub(super) fn sync_launch_at_login(enabled: bool) {
 /// Whether `text` (Slack's mrkdwn) is for `me`: it mentions them (`<@U…>`), broadcasts
 /// (`@here`, `@channel`, `@everyone`), or holds one of the comma-separated notification
 /// `keywords` (case-insensitive).
+#[cfg(test)]
 pub(super) fn mentions_me(text: &str, me: &UserId, keywords: &str) -> bool {
     mentions_me_for_notifications(text, me, &HashSet::new(), keywords, true)
 }

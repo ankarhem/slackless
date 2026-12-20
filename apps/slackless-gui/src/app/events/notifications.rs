@@ -32,6 +32,7 @@ impl OwnedRuleContext {
 impl App {
     /// A system notification (a macOS banner) with the notification sound, as Slack's desktop
     /// notifications come.
+    #[cfg(test)]
     pub(in crate::app) fn system_notification(
         &mut self,
         tag: &str,
@@ -42,6 +43,7 @@ impl App {
         self.system_notification_kind(tag, title, body, false, cx);
     }
 
+    #[cfg(test)]
     pub(in crate::app) fn system_notification_kind(
         &mut self,
         tag: &str,
@@ -60,6 +62,7 @@ impl App {
         );
     }
 
+    #[cfg(test)]
     pub(in crate::app) fn system_notification_with_breakthrough(
         &mut self,
         tag: &str,

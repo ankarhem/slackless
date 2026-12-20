@@ -1150,7 +1150,6 @@ impl Composer {
     }
 
     /// The files staged for the next send, in strip order.
-    #[cfg(test)]
     pub fn attachments(&self) -> &[PendingAttachment] {
         &self.attachments
     }
