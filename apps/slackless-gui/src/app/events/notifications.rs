@@ -192,7 +192,8 @@ impl App {
         self.post_notification(&tag, title, body, window, cx);
     }
 
-    /// A notification mirrored as an in-app toast (Daily Catch-Up, demo).
+    /// A notification mirrored as an in-app toast (Daily Catch-Up, demo), honoring DND, focus,
+    /// quiet hours, and `desktop_notifications` suppression.
     pub(in crate::app) fn post_notification(
         &mut self,
         tag: &str,
@@ -201,12 +202,22 @@ impl App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.system_notification(tag, title, body, cx);
-        notify(title, body.to_owned(), window, cx);
+        self.post_notification_for_workspace(self.workspace, tag, title, body, window, cx);
     }
 
-    /// A notification mirrored as an in-app toast (Later reminders), checking DND and focus
-    /// suppression against `ws_index` instead of the currently active workspace.
+    /// Self usergroup memberships for the currently active workspace (falling back to fixture
+    /// usergroups when tests populate `fixtures.self_usergroups` directly).
+    fn active_self_usergroups(&self) -> &HashSet<slackless_core::types::UsergroupId> {
+        if self.ws.self_usergroups.is_empty() {
+            &self.fixtures.self_usergroups
+        } else {
+            &self.ws.self_usergroups
+        }
+    }
+
+    /// A notification mirrored as an in-app toast (Later reminders), checking DND, focus, quiet
+    /// hours, and `desktop_notifications` suppression against `ws_index` instead of the currently
+    /// active workspace.
     pub(in crate::app) fn post_notification_for_workspace(
         &mut self,
         ws_index: usize,
@@ -216,8 +227,9 @@ impl App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.system_notification_with_sound(ws_index, tag, title, body, false, false, None, cx);
-        notify(title, body.to_owned(), window, cx);
+        if self.system_notification_with_sound(ws_index, tag, title, body, false, false, None, cx) {
+            notify(title, body.to_owned(), window, cx);
+        }
     }
 
     /// Someone started or kept typing: show them until [`TYPING_TTL`] after their last
@@ -303,8 +315,7 @@ impl App {
             .thread_ts
             .as_ref()
             .is_some_and(|ts| *ts != message.ts);
-        let broadcast =
-            message.subtype == Some(slackless_core::types::MessageSubtype::ThreadBroadcast);
+        let broadcast = helpers::is_thread_broadcast(message.subtype.as_ref());
         let counts_in_channel = !message.hidden && !message.is_ephemeral && (!reply || broadcast);
         if !self.fixtures.sample && counts_in_channel {
             let from_self = message.user.as_ref() == Some(&self.fixtures.self_user);
@@ -321,7 +332,13 @@ impl App {
                 let me = &self.fixtures.self_user;
                 super::unread_arrival(
                     self.conversation_kind(channel, message),
-                    mentions_me(&message.text, me, &settings.keywords),
+                    helpers::mentions_me_for_notifications(
+                        &message.text,
+                        me,
+                        self.active_self_usergroups(),
+                        &settings.keywords,
+                        settings.notify_channel_mentions,
+                    ),
                 )
             };
             let unread = matches!(arrival, Arrival::Unread { .. });
@@ -466,14 +483,12 @@ impl App {
         } else {
             raw_title
         };
-        let tag = match message
-            .thread_ts
-            .as_ref()
-            .filter(|t| !t.as_str().is_empty() && **t != message.ts)
-        {
-            Some(thread_ts) => format!("msg:{channel}:{}:{thread_ts}", message.ts),
-            None => format!("msg:{channel}:{}", message.ts),
-        };
+        let tag = helpers::message_notification_tag(
+            self.workspace,
+            channel,
+            &message.ts,
+            message.thread_ts.as_ref(),
+        );
         let vip_sound = decision
             .sender_is_vip
             .then(|| self.preferences.read(cx).settings().vip_sound);
@@ -523,7 +538,13 @@ impl App {
             .thread_ts
             .as_ref()
             .is_some_and(|ts| *ts != message.ts);
-        let mentioned = mentions_me(&message.text, &self.fixtures.self_user, &settings.keywords);
+        let mentioned = helpers::mentions_me_for_notifications(
+            &message.text,
+            &self.fixtures.self_user,
+            self.active_self_usergroups(),
+            &settings.keywords,
+            settings.notify_channel_mentions,
+        );
         (
             settings.smart_notification_rules.clone(),
             OwnedRuleContext {
@@ -571,7 +592,13 @@ impl App {
             .thread_ts
             .as_ref()
             .is_some_and(|ts| *ts != message.ts);
-        let mentioned = mentions_me(&message.text, &self.fixtures.self_user, &settings.keywords);
+        let mentioned = helpers::mentions_me_for_notifications(
+            &message.text,
+            &self.fixtures.self_user,
+            self.active_self_usergroups(),
+            &settings.keywords,
+            settings.notify_channel_mentions,
+        );
         let ctx = slackless_core::rules::RuleContext {
             sender_id,
             sender_handle,
@@ -643,8 +670,7 @@ impl App {
             .thread_ts
             .as_ref()
             .is_some_and(|ts| *ts != message.ts);
-        let broadcast =
-            message.subtype == Some(slackless_core::types::MessageSubtype::ThreadBroadcast);
+        let broadcast = helpers::is_thread_broadcast(message.subtype.as_ref());
         let channel_visible = self.channel == *channel && self.transcript_visible(cx);
         let on_screen = if reply {
             (broadcast && channel_visible)
@@ -661,6 +687,7 @@ impl App {
         };
         super::decide_message_notification(&super::NotificationInput {
             self_user: &self.fixtures.self_user,
+            self_usergroups: self.active_self_usergroups(),
             channel,
             message,
             sender: message.user.as_ref().and_then(|u| self.fixtures.user(u)),
@@ -1101,6 +1128,174 @@ mod tests {
                 assert!(
                     a.ws.counts.get(&ch).is_some_and(|c| c.has_unreads),
                     "message while channel is in explicit_unread must fold as Unread"
+                );
+            });
+        });
+    }
+
+    #[::gpui::test]
+    fn post_notification_for_workspace_gates_toast_and_reply_broadcast_and_ws_scoped_dedup(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use slackless_core::types::MessageSubtype;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new(
+                Arc::new(fixtures::load()),
+                CoreBridge::offline(),
+                window,
+                cx,
+            );
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted app");
+        vcx.run_until_parked();
+
+        let recorder = helpers::TestRecordingPlatform::default();
+        let notified = recorder.notified.clone();
+
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.os = Rc::new(recorder);
+                app.recent_notified_tags.clear();
+                app.preferences.update(cx, |prefs, cx| {
+                    let mut s = prefs.settings().clone();
+                    s.desktop_notifications = false;
+                    s.schedule_enabled = false;
+                    s.mute_sounds = true;
+                    s.notify_level = 0;
+                    s.thread_replies = false;
+                    prefs.load_settings(s, window, cx);
+                });
+
+                // 1. `post_notification_for_workspace` suppresses in-app toast when desktop
+                //    notifications are off, under Focus mode, or under DND.
+                let base_toasts = window.notifications(cx).len();
+                app.post_notification_for_workspace(
+                    0,
+                    "later:0:C0ENG:1.0",
+                    "Reminder",
+                    "desktop off",
+                    window,
+                    cx,
+                );
+                assert_eq!(window.notifications(cx).len(), base_toasts);
+
+                app.preferences.update(cx, |prefs, cx| {
+                    let mut s = prefs.settings().clone();
+                    s.desktop_notifications = true;
+                    prefs.load_settings(s, window, cx);
+                });
+                app.ws.self_state.start_focus_with_status(
+                    FOCUS_UNTIL_OFF,
+                    false,
+                    crate::messages::now_secs(),
+                );
+                app.post_notification_for_workspace(
+                    0,
+                    "later:0:C0ENG:2.0",
+                    "Reminder",
+                    "focus suppressed",
+                    window,
+                    cx,
+                );
+                assert_eq!(window.notifications(cx).len(), base_toasts);
+                app.ws.self_state.end_focus();
+
+                app.post_notification_for_workspace(
+                    0,
+                    "later:0:C0ENG:3.0",
+                    "Reminder",
+                    "allowed",
+                    window,
+                    cx,
+                );
+                assert_eq!(window.notifications(cx).len(), base_toasts + 1);
+                assert_eq!(
+                    notified.lock().unwrap_or_else(PoisonError::into_inner).len(),
+                    1
+                );
+
+                // 2. ReplyBroadcast follows channel visibility & notification policy even with
+                //    `thread_replies = false`.
+                let eng = ChannelId::from("C0ENG");
+                let peer = app
+                    .fixtures
+                    .people()
+                    .find(|u| u.id != app.fixtures.self_user && !u.is_bot)
+                    .expect("peer")
+                    .id
+                    .clone();
+                let reply_broadcast = Message {
+                    ts: Ts::from("1760000400.000100"),
+                    thread_ts: Some(Ts::from("1760000300.000100")),
+                    parent_user_id: Some(peer.clone()),
+                    subtype: Some(MessageSubtype::ReplyBroadcast),
+                    user: Some(peer.clone()),
+                    text: "legacy reply broadcast".into(),
+                    ..Default::default()
+                };
+                app.select(eng.clone(), cx);
+                assert!(
+                    !app.should_notify_with_window_active(&eng, &reply_broadcast, true, cx),
+                    "visible active channel must suppress ReplyBroadcast"
+                );
+                assert!(
+                    app.should_notify_with_window_active(&eng, &reply_broadcast, false, cx),
+                    "inactive window must notify ReplyBroadcast under channel Everything policy"
+                );
+
+                // 3. Foreground message notification uses workspace-scoped tag (`ws:0:msg:...`)
+                //    so the same channel+ts on workspace 1 does NOT collide, while a duplicate
+                //    for workspace 0 DOES deduplicate.
+                app.select(ChannelId::from("C0DESIGN"), cx);
+                app.window_active = false;
+                let shared_msg = Message {
+                    ts: Ts::from("1760000500.000100"),
+                    user: Some(peer),
+                    text: "shared connect message".into(),
+                    ..Default::default()
+                };
+                app.message_posted(&eng, &shared_msg, window, cx);
+                let expected_tag = format!("ws:0:msg:{eng}:{}", shared_msg.ts);
+                assert!(
+                    app.recent_notified_tags
+                        .iter()
+                        .any(|(t, _)| *t == expected_tag),
+                    "foreground notification must record workspace-scoped tag {expected_tag}, got {:?}",
+                    app.recent_notified_tags
+                );
+                let before_ws1 = notified
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .len();
+                // Same channel + ts in workspace 1 has a distinct tag (`ws:1:msg:...`) -> allowed!
+                let ws1_tag =
+                    helpers::message_notification_tag(1, &eng, &shared_msg.ts, None);
+                assert!(
+                    app.system_notification_with_sound(
+                        1, &ws1_tag, "WS1", "Body", false, false, None, cx
+                    ),
+                    "cross-workspace Slack Connect channel must not collide with ws 0 dedup tag"
+                );
+                assert_eq!(
+                    notified.lock().unwrap_or_else(PoisonError::into_inner).len(),
+                    before_ws1 + 1
+                );
+                // Replaying ws 0's tag (e.g. after switching workspaces) must deduplicate.
+                assert!(
+                    !app.system_notification_with_sound(
+                        0, &expected_tag, "WS0", "Body", false, false, None, cx
+                    ),
+                    "same workspace+channel+ts must deduplicate across foreground/background"
                 );
             });
         });

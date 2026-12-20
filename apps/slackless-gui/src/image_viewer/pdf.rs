@@ -396,7 +396,7 @@ impl ImageViewer {
         let fetcher = if pdf.local_path.is_some() {
             None
         } else {
-            let Some(fetcher) = crate::media::active_fetcher(cx) else {
+            let Some(fetcher) = crate::media::fetcher_for_url(&pdf.url, cx) else {
                 self.playback = Some(Playback::Pdf(Box::new(PdfPlayback {
                     loading_doc: false,
                     doc: None,
@@ -1574,5 +1574,114 @@ mod tests {
         });
         vcx.run_until_parked();
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[gpui::test]
+    fn viewer_pdf_routes_private_url_to_owning_workspace_while_offline(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let team_a = "T0PDFROUTEA";
+        let session = slackless_core::auth::Session {
+            team_id: slackless_core::types::TeamId::from(team_a),
+            user_id: slackless_core::types::UserId::from("U0PDF"),
+            workspace_url: "https://acme.slack.com".into(),
+            xoxc_token: "xoxc-test".into(),
+            d_cookie: "xoxd-pdf-a".into(),
+        };
+        let store = slackless_core::store::Store::open_in_memory().expect("store");
+        let handle = slackless_core::Client::start_with_endpoints(
+            session,
+            store,
+            "http://127.0.0.1:1/api/",
+            "ws://127.0.0.1:1/",
+        )
+        .expect("start core");
+        let fetcher_a = handle.fetcher();
+        let _ = handle.shutdown();
+
+        let url_a = format!("https://files.slack.com/files-pri/{team_a}-FPDF1/spec.pdf");
+        let url_other = "https://files.slack.com/files-pri/T0PDFOTHER-FPDF2/other.pdf".to_owned();
+        let tok_a =
+            crate::media::CoreHttp::register_workspace_fetcher(team_a.to_owned(), fetcher_a);
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+            crate::media::disable_downloads(cx);
+        });
+
+        let items = Rc::new(vec![
+            ViewerImage {
+                source: empty_placeholder_source(),
+                name: "spec.pdf".into(),
+                user: None,
+                taken_at: None,
+                download: None,
+                media: ViewerMedia::Pdf(ViewerPdf {
+                    file_id: "FPDF_ROUTE_A".into(),
+                    url: url_a,
+                    local_path: None,
+                }),
+            },
+            ViewerImage {
+                source: empty_placeholder_source(),
+                name: "other.pdf".into(),
+                user: None,
+                taken_at: None,
+                download: None,
+                media: ViewerMedia::Pdf(ViewerPdf {
+                    file_id: "FPDF_ROUTE_OTHER".into(),
+                    url: url_other,
+                    local_path: None,
+                }),
+            },
+        ]);
+
+        let (host, vcx) = cx.add_window_view(|window, cx| {
+            let entity = ImageViewer::new(
+                Arc::new(crate::fixtures::load()),
+                "#eng".into(),
+                items,
+                0,
+                window,
+                cx,
+            );
+            struct Host(Entity<ImageViewer>);
+            impl Render for Host {
+                fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                    self.0.clone()
+                }
+            }
+            Host(entity)
+        });
+
+        vcx.update(|window, cx| {
+            let iv = host.read(cx).0.clone();
+            {
+                let pb = iv.read(cx).pdf_playback().expect("pdf playback for team A");
+                assert!(
+                    pb.loading_doc && pb.error.is_none(),
+                    "team A private PDF must route through team A's fetcher even when active workspace is offline"
+                );
+            }
+
+            // Stepping to the unregistered team's PDF cancels item 0's pending load task and
+            // immediately reports offline because no registered workspace owns that URL.
+            iv.update(cx, |v, cx| v.step(1, window, cx));
+            {
+                let pb = iv
+                    .read(cx)
+                    .pdf_playback()
+                    .expect("pdf playback for unregistered team");
+                assert!(
+                    !pb.loading_doc && pb.error.is_some(),
+                    "unregistered team private PDF must not borrow another workspace's fetcher"
+                );
+            }
+
+            iv.update(cx, |v, cx| v.evict_assets(window, cx));
+        });
+
+        crate::media::CoreHttp::unregister_workspace_fetcher(team_a, Some(tok_a));
     }
 }

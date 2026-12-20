@@ -1,6 +1,7 @@
 //! Local FTS5 search execution, remote Slack query formatting, fixture archive seeding,
 //! and client-side channel / people / DM matching.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -584,7 +585,8 @@ impl SearchView {
         }
     }
 
-    /// Build the remote query string, appending any active filter-chip modifiers.
+    /// Build the remote query string, appending any active filter-chip modifiers and default
+    /// excluded channels (when no positive `in:` channel filter is active).
     pub(super) fn remote_query_string(&self) -> String {
         let is_slack_user_id = |s: &str| {
             s.len() >= 2
@@ -594,6 +596,7 @@ impl SearchView {
                     .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
                 && s.bytes().skip(1).any(|b| b.is_ascii_digit())
         };
+        let parsed = SearchQuery::parse(&self.query);
         let mut out = rewrite_remote_query(&self.fixtures, &self.query);
         let mut push_tok = |tok: String| {
             if !out.is_empty() {
@@ -601,11 +604,37 @@ impl SearchView {
             }
             out.push_str(&tok);
         };
+        let mut seen_excluded: HashSet<String> = HashSet::new();
+        for ch in &parsed.filters.exclude_channels {
+            let modifier = if ch.starts_with("<@") && ch.ends_with('>') {
+                format!("-in:{ch}")
+            } else {
+                remote_in_modifier(&self.fixtures, "-in:", ch)
+            };
+            seen_excluded.insert(modifier.to_ascii_lowercase());
+        }
         for ch in &self.filters.in_channels {
             push_tok(remote_in_modifier(&self.fixtures, "in:", ch));
         }
         for ch in &self.filters.exclude_channels {
-            push_tok(remote_in_modifier(&self.fixtures, "-in:", ch));
+            let modifier = remote_in_modifier(&self.fixtures, "-in:", ch);
+            seen_excluded.insert(modifier.to_ascii_lowercase());
+            push_tok(modifier);
+        }
+        if self.has_active_query()
+            && parsed.filters.in_channels.is_empty()
+            && self.filters.in_channels.is_empty()
+        {
+            for ch in &self.excluded_channels {
+                let normalized = normalize_excluded_channel(&self.fixtures, ch);
+                if normalized.is_empty() {
+                    continue;
+                }
+                let modifier = remote_in_modifier(&self.fixtures, "-in:", &normalized);
+                if seen_excluded.insert(modifier.to_ascii_lowercase()) {
+                    push_tok(modifier);
+                }
+            }
         }
         for u in &self.filters.from_users {
             if is_slack_user_id(u) {
@@ -996,8 +1025,33 @@ fn remote_in_modifier(fixtures: &Fixtures, prefix: &str, ch: &str) -> String {
     }
 }
 
-/// Rewrite a single unquoted `in:<#D...>` / `in:<#D...|name>` / `in:#D...` (or `-in:...`) token
-/// to `in:<@peer_user_id>` when the channel resolves to a 1:1 DM with a known peer.
+/// Normalize a configured excluded-channel entry (trimming whitespace, `#`, or `<#ID|name>`) and
+/// restore uppercase Slack ID casing when `set_excluded_channels` lowercased a known conversation
+/// ID so `remote_in_modifier` formats it as `<#ID>` or `<@peer_user_id>`.
+fn normalize_excluded_channel<'a>(fixtures: &Fixtures, raw: &'a str) -> Cow<'a, str> {
+    let trimmed = raw.trim();
+    let unwrapped =
+        if let Some(inner) = trimmed.strip_prefix("<#").and_then(|s| s.strip_suffix('>')) {
+            inner.split_once('|').map_or(inner, |(id, _)| id)
+        } else {
+            trimmed.trim_start_matches('#')
+        };
+    if !is_slack_channel_id(unwrapped) {
+        let upper = unwrapped.to_ascii_uppercase();
+        if is_slack_channel_id(&upper)
+            && fixtures
+                .conversation(&ChannelId::from(upper.as_str()))
+                .is_some()
+        {
+            return Cow::Owned(upper);
+        }
+    }
+    Cow::Borrowed(unwrapped)
+}
+
+/// Rewrite a single unquoted `in:<#D...>` / `in:<#D...|name>` / `in:#D...` / `in:D...`
+/// (or `-in:...`) token to `in:<@peer_user_id>` when the channel resolves to a 1:1 DM with a
+/// known peer.
 fn rewrite_remote_in_token(fixtures: &Fixtures, token: &str) -> Option<String> {
     let (prefix, rest) = if let Some(after_dash) = token.strip_prefix('-')
         && after_dash.len() >= 3
@@ -1013,7 +1067,7 @@ fn rewrite_remote_in_token(fixtures: &Fixtures, token: &str) -> Option<String> {
     {
         inner.split_once('|').map_or(inner, |(id, _)| id)
     } else {
-        rest.strip_prefix('#')?
+        rest.strip_prefix('#').unwrap_or(rest)
     };
     let peer = dm_peer_user_id(fixtures, channel_id)?;
     Some(format!("{prefix}<@{peer}>"))
@@ -1175,6 +1229,144 @@ mod tests {
             assert_eq!(
                 v.remote_query_string(),
                 "in:<@U0ALICE> deploy in:<#C0ENG>"
+            );
+
+            // Bare DM IDs without `#` (`in:D0ALICE`, `-in:D0ALICE`, mixed-case `IN:`) rewrite
+            // identically to `<#D0ALICE>` and `#D0ALICE`, while quoted or non-1:1 IDs stay intact.
+            v.run("in:D0ALICE deploy".into(), cx);
+            assert_eq!(v.remote_query_string(), "in:<@U0ALICE> deploy");
+
+            v.run("-in:D0ALICE deploy".into(), cx);
+            assert_eq!(v.remote_query_string(), "-in:<@U0ALICE> deploy");
+
+            v.run("IN:D0ALICE -IN:D0ALICE in:#D0ALICE -in:#D0ALICE deploy".into(), cx);
+            assert_eq!(
+                v.remote_query_string(),
+                "in:<@U0ALICE> -in:<@U0ALICE> in:<@U0ALICE> -in:<@U0ALICE> deploy"
+            );
+
+            v.run(r#""in:D0ALICE" in:C0ENG in:G0PRIV in:G0MPIM in:D0NOPEER in:general"#.into(), cx);
+            assert_eq!(
+                v.remote_query_string(),
+                r#""in:D0ALICE" in:C0ENG in:G0PRIV in:G0MPIM in:D0NOPEER in:general"#
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn remote_query_string_applies_and_deduplicates_excluded_channels_like_local_search(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut fx = crate::fixtures::load();
+        fx.channels = vec![
+            Conversation {
+                id: ChannelId::from("C0ENG"),
+                name: Some("engineering".into()),
+                is_channel: true,
+                ..Default::default()
+            },
+            Conversation {
+                id: ChannelId::from("C0NOISE"),
+                name: Some("alerts-bot".into()),
+                is_channel: true,
+                ..Default::default()
+            },
+        ];
+        fx.dms = vec![Conversation {
+            id: ChannelId::from("D0ALICE"),
+            is_im: true,
+            user: Some(UserId::from("U0ALICE")),
+            ..Default::default()
+        }];
+        fx.directory.clear();
+        fx.hidden_dms.clear();
+        fx.archived.clear();
+
+        let view = cx.update(|cx| SearchView::new(Arc::new(fx), None, cx));
+
+        view.update(cx, |v, cx| {
+            // Configure exclusions containing channel name, channel ID, DM ID, and duplicates.
+            v.set_excluded_channels("#alerts-bot, C0NOISE, D0ALICE, alerts-bot");
+
+            // Inactive empty search must not emit orphan `-in:` modifiers.
+            assert_eq!(v.remote_query_string(), "");
+
+            // Normal text query with no positive `in:` emits deduplicated `-in:` modifiers and
+            // rewrites the 1:1 DM ID to `<@peer>` and known channel ID to `<#C...>`.
+            v.run("deploy".into(), cx);
+            assert_eq!(
+                v.remote_query_string(),
+                "deploy -in:#alerts-bot -in:<#C0NOISE> -in:<@U0ALICE>"
+            );
+
+            // Filter-only query with no positive `in:` still emits default exclusions.
+            v.run_with_filters(
+                String::new(),
+                SearchFilters {
+                    from_users: vec!["U0ALICE".into()],
+                    ..Default::default()
+                },
+                cx,
+            );
+            assert_eq!(
+                v.remote_query_string(),
+                "-in:#alerts-bot -in:<#C0NOISE> -in:<@U0ALICE> from:<@U0ALICE>"
+            );
+
+            // Deduplicates against `filters.exclude_channels` (case-insensitively and across DM
+            // ID rewriting) as well as `-in:` tokens already present in the query text.
+            v.run_with_filters(
+                "-in:#alerts-bot deploy".into(),
+                SearchFilters {
+                    exclude_channels: vec!["D0ALICE".into(), "spam".into()],
+                    ..Default::default()
+                },
+                cx,
+            );
+            assert_eq!(
+                v.remote_query_string(),
+                "-in:#alerts-bot deploy -in:<@U0ALICE> -in:#spam -in:<#C0NOISE>"
+            );
+
+            // Also deduplicates against explicit `-in:D0ALICE` / `-in:<@U0ALICE>` in query text.
+            v.run("-in:D0ALICE deploy".into(), cx);
+            assert_eq!(
+                v.remote_query_string(),
+                "-in:<@U0ALICE> deploy -in:#alerts-bot -in:<#C0NOISE>"
+            );
+            v.run("-in:<@U0ALICE> deploy".into(), cx);
+            assert_eq!(
+                v.remote_query_string(),
+                "-in:<@U0ALICE> deploy -in:#alerts-bot -in:<#C0NOISE>"
+            );
+
+            // Any positive `in:` in the query text suppresses `excluded_channels` (matching
+            // `run_local`), including bare IDs and DM IDs.
+            v.run("in:#engineering deploy".into(), cx);
+            assert_eq!(v.remote_query_string(), "in:#engineering deploy");
+
+            v.run("in:C0ENG deploy".into(), cx);
+            assert_eq!(v.remote_query_string(), "in:C0ENG deploy");
+
+            v.run("in:D0ALICE deploy".into(), cx);
+            assert_eq!(v.remote_query_string(), "in:<@U0ALICE> deploy");
+
+            // Any positive `filters.in_channels` suppresses `excluded_channels`.
+            v.run_with_filters(
+                "deploy".into(),
+                SearchFilters {
+                    in_channels: vec!["C0ENG".into()],
+                    ..Default::default()
+                },
+                cx,
+            );
+            assert_eq!(v.remote_query_string(), "deploy in:<#C0ENG>");
+
+            // Quoted `"in:C0ENG"` is literal text, not an active `in:` filter, so exclusions apply.
+            v.run(r#""in:C0ENG" deploy"#.into(), cx);
+            assert_eq!(
+                v.remote_query_string(),
+                r#""in:C0ENG" deploy -in:#alerts-bot -in:<#C0NOISE> -in:<@U0ALICE>"#
             );
         });
     }

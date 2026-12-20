@@ -116,9 +116,9 @@ impl ImageViewer {
         let hls = crate::media::is_hls_url(&video.url);
 
         let fetcher = if hls {
-            crate::media::active_fetcher(cx)
+            crate::media::fetcher_for_url(&video.url, cx)
         } else {
-            let Some(fetcher) = crate::media::active_fetcher(cx) else {
+            let Some(fetcher) = crate::media::fetcher_for_url(&video.url, cx) else {
                 self.playback = Some(Playback::Video(VideoPlayback {
                     loading: false,
                     player: None,
@@ -580,5 +580,128 @@ mod tests {
             });
         });
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[gpui::test]
+    fn viewer_video_and_media_fetcher_route_private_urls_by_owning_workspace(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let team_a = "T0VIDROUTEA";
+        let session = slackless_core::auth::Session {
+            team_id: slackless_core::types::TeamId::from(team_a),
+            user_id: slackless_core::types::UserId::from("U0VID"),
+            workspace_url: "https://acme.slack.com".into(),
+            xoxc_token: "xoxc-test".into(),
+            d_cookie: "xoxd-vid-a".into(),
+        };
+        let store = slackless_core::store::Store::open_in_memory().expect("store");
+        let handle = slackless_core::Client::start_with_endpoints(
+            session,
+            store,
+            "http://127.0.0.1:1/api/",
+            "ws://127.0.0.1:1/",
+        )
+        .expect("start core");
+        let fetcher_a = handle.fetcher();
+        let _ = handle.shutdown();
+
+        let url_a = format!("https://files.slack.com/files-pri/{team_a}-FVID1/clip.mp4");
+        let url_other = "https://files.slack.com/files-pri/T0VIDOTHER-FVID2/other.mp4".to_owned();
+        let tok_a =
+            crate::media::CoreHttp::register_workspace_fetcher(team_a.to_owned(), fetcher_a);
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+            crate::media::disable_downloads(cx);
+
+            let routed = crate::media::fetcher_for_url(&url_a, cx)
+                .expect("crate::media::fetcher_for_url must route private URL to owning workspace");
+            assert_eq!(
+                routed.file_cookie_header(&url_a).as_deref(),
+                Some("d=xoxd-vid-a")
+            );
+            assert!(
+                crate::media::fetcher_for_url(&url_other, cx).is_none(),
+                "unregistered team URL must return None while active workspace is offline"
+            );
+        });
+
+        let items = Rc::new(vec![
+            ViewerImage {
+                source: crate::image_viewer::item::empty_placeholder_source(),
+                name: "clip.mp4".into(),
+                user: None,
+                taken_at: None,
+                download: None,
+                media: ViewerMedia::Video(ViewerVideo {
+                    file_id: "FVID_ROUTE_A".into(),
+                    url: url_a,
+                    ext: "mp4".into(),
+                    duration_ms: Some(4_000),
+                    inline_transcript: None,
+                    vtt_url: None,
+                }),
+            },
+            ViewerImage {
+                source: crate::image_viewer::item::empty_placeholder_source(),
+                name: "other.mp4".into(),
+                user: None,
+                taken_at: None,
+                download: None,
+                media: ViewerMedia::Video(ViewerVideo {
+                    file_id: "FVID_ROUTE_OTHER".into(),
+                    url: url_other,
+                    ext: "mp4".into(),
+                    duration_ms: Some(4_000),
+                    inline_transcript: None,
+                    vtt_url: None,
+                }),
+            },
+        ]);
+
+        let (host, vcx) = cx.add_window_view(|window, cx| {
+            let entity = ImageViewer::new(
+                Arc::new(crate::fixtures::load()),
+                "#eng".into(),
+                items,
+                0,
+                window,
+                cx,
+            );
+            struct Host(Entity<ImageViewer>);
+            impl Render for Host {
+                fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                    self.0.clone()
+                }
+            }
+            Host(entity)
+        });
+
+        vcx.update(|window, cx| {
+            let iv = host.read(cx).0.clone();
+            {
+                let st = iv.read(cx).video_state();
+                assert!(
+                    st.loading && st.error.is_none(),
+                    "team A private video must start loading via team A's fetcher even while offline"
+                );
+            }
+
+            // Stepping to item 1 cancels item 0's pending load task and verifies an unregistered
+            // team video reports offline instead of borrowing another workspace's fetcher.
+            iv.update(cx, |v, cx| v.step(1, window, cx));
+            {
+                let st = iv.read(cx).video_state();
+                assert!(
+                    !st.loading && st.error.is_some(),
+                    "unregistered team private video must fail offline without borrowing team A's fetcher"
+                );
+            }
+
+            iv.update(cx, |v, cx| v.evict_assets(window, cx));
+        });
+
+        crate::media::CoreHttp::unregister_workspace_fetcher(team_a, Some(tok_a));
     }
 }

@@ -1975,8 +1975,9 @@ impl<B: Backend> ReplySweepSink for BackfillSweep<'_, B> {
     }
 }
 
-/// Runs `fetch` until it stops hitting a rate limit, waiting Slack's `retry_after` each time
-/// (on top of the API client's own retries; at most [`MAX_RATE_LIMIT_WAITS`] waits).
+/// Runs `fetch` until it stops hitting a rate limit, waiting Slack's `retry_after` (at least
+/// [`RETRY_BACKOFF_MIN`]) each time (on top of the API client's own retries; at most
+/// [`MAX_RATE_LIMIT_WAITS`] waits).
 pub async fn wait_out_rate_limits<T, F, Fut>(mut fetch: F) -> Result<T, ApiError>
 where
     F: FnMut() -> Fut,
@@ -1987,7 +1988,7 @@ where
         match fetch().await {
             Err(ApiError::RateLimited { retry_after }) if waits < MAX_RATE_LIMIT_WAITS => {
                 waits += 1;
-                tokio::time::sleep(retry_after).await;
+                tokio::time::sleep(retry_after.max(RETRY_BACKOFF_MIN)).await;
             }
             other => return other,
         }
@@ -4316,5 +4317,51 @@ mod tests {
             floor.tail_verified,
             "deleting newest message 20.0 must not unverify tail_verified"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_out_rate_limits_floors_zero_retry_after_and_honors_longer_waits() {
+        // Retry-After: 0 must be floored to RETRY_BACKOFF_MIN so callers never tight-loop.
+        let started = tokio::time::Instant::now();
+        let mut attempts = 0u32;
+        let out = wait_out_rate_limits(|| {
+            attempts += 1;
+            let n = attempts;
+            async move {
+                if n <= 2 {
+                    Err(ApiError::RateLimited {
+                        retry_after: Duration::ZERO,
+                    })
+                } else {
+                    Ok("recovered")
+                }
+            }
+        })
+        .await
+        .expect("should recover after floored waits");
+        assert_eq!(out, "recovered");
+        assert_eq!(attempts, 3);
+        assert_eq!(started.elapsed(), RETRY_BACKOFF_MIN * 2);
+
+        // Longer Retry-After durations remain intact without truncation.
+        let started_long = tokio::time::Instant::now();
+        let mut long_attempts = 0u32;
+        let out_long = wait_out_rate_limits(|| {
+            long_attempts += 1;
+            let n = long_attempts;
+            async move {
+                if n == 1 {
+                    Err(ApiError::RateLimited {
+                        retry_after: Duration::from_secs(7),
+                    })
+                } else {
+                    Ok(7u32)
+                }
+            }
+        })
+        .await
+        .expect("should recover after 7s wait");
+        assert_eq!(out_long, 7);
+        assert_eq!(started_long.elapsed(), Duration::from_secs(7));
     }
 }

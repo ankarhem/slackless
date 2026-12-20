@@ -202,12 +202,92 @@ impl App {
                 }
             }
             Event::AuthExpired(error) => {
+                slot.state.auth_expired = Some(error.clone());
                 tracing::warn!(
                     workspace = %slot.team.id,
                     error = %error,
                     "Slack rejected the saved session for background workspace"
                 );
+                cx.notify();
             }
+            Event::CommandResponse {
+                channel,
+                command,
+                response_type,
+                text,
+                thread_ts,
+            } => {
+                let is_ephemeral = !response_type
+                    .as_deref()
+                    .is_some_and(|rt| rt.eq_ignore_ascii_case("in_channel"));
+                if let Some(parked) = &slot.parked {
+                    let mut msg =
+                        parked
+                            .fixtures
+                            .local_message(channel, text.clone(), thread_ts.clone());
+                    msg.user = None;
+                    msg.username = Some(command.clone());
+                    msg.is_ephemeral = is_ephemeral;
+                    if let Some(root_ts) = thread_ts {
+                        parked.views.thread.update(cx, |panel, cx| {
+                            panel.append_ephemeral(channel, root_ts, msg, cx);
+                        });
+                    } else {
+                        parked
+                            .views
+                            .messages
+                            .update(cx, |list, cx| list.append(channel.clone(), msg, cx));
+                    }
+                }
+                if !text.trim().is_empty() {
+                    let title = if slot.team.name.is_empty() {
+                        command.clone()
+                    } else {
+                        format!("{command} — {}", slot.team.name)
+                    };
+                    notify(&title, text.clone(), window, cx);
+                }
+            }
+            Event::CommandFailed { command, error }
+                if command == "subscriptions.thread.getView" =>
+            {
+                tracing::warn!(
+                    workspace = %slot.team.id,
+                    command = %command,
+                    error = %error,
+                    "background thread view command failed"
+                );
+            }
+            Event::CommandFailed { command, error } => {
+                let (title, detail) = crate::slash::format_command_error(command, error);
+                tracing::warn!(
+                    workspace = %slot.team.id,
+                    command = %command,
+                    error = %error,
+                    "background workspace command failed"
+                );
+                notify(&title, detail, window, cx);
+            }
+            Event::GifResults { query, gifs } => {
+                crate::popout::notify_gif_results(query.clone(), gifs.clone(), cx);
+            }
+            Event::CallInfoLoaded { call_id, call } => match call {
+                Ok(info) => {
+                    let call_info = (**info).clone();
+                    if let Some(parked) = &slot.parked {
+                        parked.views.messages.update(cx, |list, cx| {
+                            list.set_call_info(call_id.clone(), call_info.clone(), cx);
+                        });
+                        parked.views.thread.update(cx, |panel, cx| {
+                            panel.set_call_info(call_id.clone(), call_info.clone(), cx);
+                        });
+                    }
+                    crate::popout::notify_call_info_loaded(call_id.clone(), call_info, cx);
+                }
+                Err(err) => {
+                    notify("Call update failed", err.clone(), window, cx);
+                }
+            },
             Event::UsersChanged(users) => {
                 if slot.parked.is_some() && !users.is_empty() {
                     let next = Reload::Users(users.iter().cloned().collect());
@@ -297,13 +377,15 @@ impl App {
             }
             Event::AppCommands(commands) => slot.state.app_commands = commands.clone(),
             Event::Connection(state) => {
-                let became_connected = matches!(
+                let is_connected = matches!(
                     state,
                     slackless_core::rtm::ConnectionState::Connected { .. }
-                ) && !matches!(
-                    slot.state.connection,
-                    Some(slackless_core::rtm::ConnectionState::Connected { .. })
                 );
+                let became_connected = is_connected
+                    && !matches!(
+                        slot.state.connection,
+                        Some(slackless_core::rtm::ConnectionState::Connected { .. })
+                    );
                 let was_offline = matches!(
                     slot.state.connection,
                     Some(
@@ -316,8 +398,23 @@ impl App {
                 {
                     slot.state.connection = Some(state.clone());
                 }
+                if is_connected && slot.state.auth_expired.take().is_some() {
+                    cx.notify();
+                }
                 if became_connected {
+                    let has_live_bridge = slot.bridge.is_some();
+                    let team = slot
+                        .bridge
+                        .as_ref()
+                        .and_then(CoreBridge::team_id)
+                        .cloned()
+                        .or_else(|| {
+                            (!slot.team.id.as_str().is_empty()).then(|| slot.team.id.clone())
+                        });
                     self.dnd_connected(ws_index, cx);
+                    if has_live_bridge {
+                        crate::popout::resync_on_reconnect(ws_index, team.as_ref(), cx);
+                    }
                 }
             }
             Event::OfflineQueueChanged(count) => slot.state.offline_queued = *count,
@@ -336,18 +433,34 @@ impl App {
                 }
             }
             Event::BotProfileLoaded { bot_id, profile } => {
+                let team = slot
+                    .bridge
+                    .as_ref()
+                    .and_then(CoreBridge::team_id)
+                    .cloned()
+                    .or_else(|| (!slot.team.id.as_str().is_empty()).then(|| slot.team.id.clone()));
                 slot.state
                     .bots
                     .write()
                     .unwrap_or_else(PoisonError::into_inner)
                     .insert(bot_id.clone(), profile.clone());
+                crate::popout::notify_workspace_popouts(ws_index, team.as_ref(), cx);
             }
             Event::Presence { users, presence } => {
+                let team = slot
+                    .bridge
+                    .as_ref()
+                    .and_then(CoreBridge::team_id)
+                    .cloned()
+                    .or_else(|| (!slot.team.id.as_str().is_empty()).then(|| slot.team.id.clone()));
                 slot.state
                     .presence
                     .write()
                     .unwrap_or_else(PoisonError::into_inner)
                     .extend(users.iter().map(|u| (u.clone(), presence.clone())));
+                if !users.is_empty() {
+                    crate::popout::notify_workspace_popouts(ws_index, team.as_ref(), cx);
+                }
             }
             Event::ReadMarker { channel, ts } => {
                 // The workspace's snapshot knows the conversation once visited, else its store.
@@ -385,9 +498,23 @@ impl App {
                 let bg_ctx = (slot.bridge.as_ref())
                     .and_then(|b| b.bg_message_context(channel, message.user.as_ref()));
                 let (mentioned, notifications_on) = {
+                    let empty_ugs = HashSet::new();
+                    let bg_ugs = if !slot.state.self_usergroups.is_empty() {
+                        &slot.state.self_usergroups
+                    } else if let Some(parked) = &slot.parked {
+                        &parked.fixtures.self_usergroups
+                    } else {
+                        &empty_ugs
+                    };
                     let settings = self.preferences.read(cx).settings();
                     let mentioned = (bg_ctx.as_ref()).is_some_and(|ctx| {
-                        mentions_me(&message.text, &ctx.self_user, &settings.keywords)
+                        helpers::mentions_me_for_notifications(
+                            &message.text,
+                            &ctx.self_user,
+                            bg_ugs,
+                            &settings.keywords,
+                            settings.notify_channel_mentions,
+                        )
                     });
                     (mentioned, settings.desktop_notifications)
                 };
@@ -395,8 +522,7 @@ impl App {
                     .thread_ts
                     .as_ref()
                     .is_some_and(|ts| *ts != message.ts);
-                let broadcast =
-                    message.subtype == Some(slackless_core::types::MessageSubtype::ThreadBroadcast);
+                let broadcast = helpers::is_thread_broadcast(message.subtype.as_ref());
                 let counts_in_channel =
                     !message.hidden && !message.is_ephemeral && (!reply || broadcast);
                 if counts_in_channel {
@@ -567,9 +693,24 @@ impl App {
         cx: &mut Context<Self>,
     ) {
         let decision = {
+            let empty_ugs = HashSet::new();
+            let bg_ugs = self
+                .slots
+                .get(ws_index)
+                .map(|slot| {
+                    if !slot.state.self_usergroups.is_empty() {
+                        &slot.state.self_usergroups
+                    } else if let Some(parked) = &slot.parked {
+                        &parked.fixtures.self_usergroups
+                    } else {
+                        &empty_ugs
+                    }
+                })
+                .unwrap_or(&empty_ugs);
             let settings = self.preferences.read(cx).settings();
             super::decide_message_notification(&super::NotificationInput {
                 self_user,
+                self_usergroups: bg_ugs,
                 channel,
                 message,
                 sender: sender_user,
@@ -676,14 +817,12 @@ impl App {
         } else {
             raw_title
         };
-        let tag = match message
-            .thread_ts
-            .as_ref()
-            .filter(|t| !t.as_str().is_empty() && **t != message.ts)
-        {
-            Some(thread_ts) => format!("bg:{ws_index}:{channel}:{}:{thread_ts}", message.ts),
-            None => format!("bg:{ws_index}:{channel}:{}", message.ts),
-        };
+        let tag = helpers::message_notification_tag(
+            ws_index,
+            channel,
+            &message.ts,
+            message.thread_ts.as_ref(),
+        );
         let vip_sound = decision
             .sender_is_vip
             .then(|| self.preferences.read(cx).settings().vip_sound);
@@ -1756,5 +1895,358 @@ mod bg_notification_tests {
             )],
             "unmuting a parked background channel must deliver live notifications without falling back to stale parked.fixtures"
         );
+    }
+
+    #[::gpui::test]
+    fn bg_auth_expired_connection_clear_and_popout_event_forwarding(cx: &mut gpui::TestAppContext) {
+        use slackless_core::api::{CallInfo, GifItem};
+        use slackless_core::rtm::ConnectionState;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+
+        let (b0, c0) = cx.update(|cx| make_live_workspace_bridge("T0WS0", "Alpha", "C0ALPHA", cx));
+        let (b1, c1) = cx.update(|cx| make_live_workspace_bridge("T0WS1", "Beta", "C0BETA", cx));
+        let mut fx0 = b0.snapshot(&HashMap::new()).expect("ws0 snapshot");
+        fx0.set_rail_workspaces(vec![
+            b0.team_summary().expect("ws0 team"),
+            b1.team_summary().expect("ws1 team"),
+        ]);
+
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new_multi(Arc::new(fx0), vec![b0, b1], window, cx);
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted app");
+        vcx.run_until_parked();
+        let _ = c0.drain_commands();
+        let _ = c1.drain_commands();
+
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                // 1. Background `Event::AuthExpired` records `slot.state.auth_expired` without
+                //    affecting the active workspace, and `ConnectionState::Connected` clears it
+                //    even when the slot was already Connected.
+                a.slots[1].state.connection = Some(ConnectionState::Connected {
+                    fast_reconnect: false,
+                });
+                assert_eq!(a.slots[1].state.auth_expired, None);
+                a.on_workspace_event(
+                    1,
+                    &Event::AuthExpired("token_revoked".to_owned()),
+                    window,
+                    cx,
+                );
+                assert_eq!(
+                    a.slots[1].state.auth_expired.as_deref(),
+                    Some("token_revoked"),
+                    "background AuthExpired must populate slot.state.auth_expired"
+                );
+                assert_eq!(
+                    a.ws.auth_expired, None,
+                    "background AuthExpired must not taint active workspace auth_expired"
+                );
+
+                a.on_workspace_event(
+                    1,
+                    &Event::Connection(ConnectionState::Connected {
+                        fast_reconnect: true,
+                    }),
+                    window,
+                    cx,
+                );
+                assert_eq!(
+                    a.slots[1].state.auth_expired, None,
+                    "Connected on background slot must clear auth_expired"
+                );
+
+                // 2. Background `CommandResponse`, `CommandFailed`, `GifResults`, and
+                //    `CallInfoLoaded` deliver user feedback / popout updates without corrupting
+                //    active-workspace state.
+                let toasts_before = window.notifications(cx).len();
+                a.on_workspace_event(
+                    1,
+                    &Event::CommandResponse {
+                        channel: ChannelId::from("C0BETA"),
+                        command: "/jira".to_owned(),
+                        response_type: Some("ephemeral".to_owned()),
+                        text: "Created PROJ-99".to_owned(),
+                        thread_ts: None,
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(
+                    window.notifications(cx).len(),
+                    toasts_before + 1,
+                    "background CommandResponse must surface a toast"
+                );
+
+                a.on_workspace_event(
+                    1,
+                    &Event::CommandFailed {
+                        command: "subscriptions.thread.getView".to_owned(),
+                        error: "offline".to_owned(),
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(
+                    window.notifications(cx).len(),
+                    toasts_before + 1,
+                    "internal background thread-view failure must not spam toast"
+                );
+
+                a.on_workspace_event(
+                    1,
+                    &Event::CommandFailed {
+                        command: "/jira".to_owned(),
+                        error: "not_allowed".to_owned(),
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(
+                    window.notifications(cx).len(),
+                    toasts_before + 2,
+                    "background CommandFailed must show formatted toast"
+                );
+
+                // Background GifResults & CallInfoLoaded(Ok) must not crash or toast; Err toasts.
+                a.on_workspace_event(
+                    1,
+                    &Event::GifResults {
+                        query: "cats".to_owned(),
+                        gifs: vec![GifItem {
+                            id: "g1".to_owned(),
+                            title: "Cat".to_owned(),
+                            still_url: "https://example.com/cat-still.gif".to_owned(),
+                            preview_url: "https://example.com/cat-prev.gif".to_owned(),
+                            url: "https://example.com/cat.gif".to_owned(),
+                        }],
+                    },
+                    window,
+                    cx,
+                );
+                a.on_workspace_event(
+                    1,
+                    &Event::CallInfoLoaded {
+                        call_id: "R0BG1".to_owned(),
+                        call: Ok(Box::new(CallInfo {
+                            id: "R0BG1".to_owned(),
+                            title: Some("Standup".to_owned()),
+                            ..Default::default()
+                        })),
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(window.notifications(cx).len(), toasts_before + 2);
+                a.on_workspace_event(
+                    1,
+                    &Event::CallInfoLoaded {
+                        call_id: "R0BG2".to_owned(),
+                        call: Err("call_not_found".to_owned()),
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(
+                    window.notifications(cx).len(),
+                    toasts_before + 3,
+                    "background CallInfoLoaded(Err) must surface error toast"
+                );
+            });
+        });
+    }
+
+    #[::gpui::test]
+    fn bg_reply_broadcast_channel_mentions_and_switch_dedup(cx: &mut gpui::TestAppContext) {
+        use slackless_core::types::{MessageSubtype, TeamId, User};
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+
+        let (b0, c0) = cx.update(|cx| make_live_workspace_bridge("T0WS0", "Alpha", "C0SHARED", cx));
+        let (b1, c1) = cx.update(|cx| make_live_workspace_bridge("T0WS1", "Beta", "C0SHARED", cx));
+        for (handle, tid) in [(&c0, "T0WS0"), (&c1, "T0WS1")] {
+            handle
+                .store()
+                .lock()
+                .expect("store lock")
+                .upsert_users(
+                    &TeamId::from(tid),
+                    &[User {
+                        id: UserId::from("U0PEER"),
+                        name: "peer".into(),
+                        real_name: Some("Peer".into()),
+                        ..Default::default()
+                    }],
+                )
+                .expect("upsert peer");
+        }
+        let mut fx0 = b0.snapshot(&HashMap::new()).expect("ws0 snapshot");
+        fx0.set_rail_workspaces(vec![
+            b0.team_summary().expect("ws0 team"),
+            b1.team_summary().expect("ws1 team"),
+        ]);
+
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new_multi(Arc::new(fx0), vec![b0, b1], window, cx);
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted app");
+        vcx.run_until_parked();
+        let _ = c0.drain_commands();
+        let _ = c1.drain_commands();
+
+        let recorder = helpers::TestRecordingPlatform::default();
+        let notified = recorder.notified.clone();
+
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.os = Rc::new(recorder);
+                a.window_active = false;
+                a.recent_notified_tags.clear();
+                a.preferences.update(cx, |prefs, cx| {
+                    let mut s = prefs.settings().clone();
+                    s.desktop_notifications = true;
+                    s.schedule_enabled = false;
+                    s.mute_sounds = true;
+                    s.notify_level = 1; // Mentions
+                    s.notify_channel_mentions = false;
+                    s.thread_replies = false;
+                    prefs.load_settings(s, window, cx);
+                });
+
+                // 1. Background `<!here>` is suppressed when `notify_channel_mentions = false`,
+                //    while direct `<@U0ME>` still notifies.
+                a.on_workspace_event(
+                    1,
+                    &Event::MessagePosted {
+                        channel: ChannelId::from("C0SHARED"),
+                        message: Box::new(Message {
+                            ts: Ts::from("1760000900.000100"),
+                            user: Some(UserId::from("U0PEER")),
+                            text: "<!here> noisy broadcast".into(),
+                            ..Default::default()
+                        }),
+                    },
+                    window,
+                    cx,
+                );
+                assert!(
+                    notified
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .is_empty(),
+                    "notify_channel_mentions=false must suppress background <!here> notification"
+                );
+
+                // 2. Background `ReplyBroadcast` folds unread into channel and notifies under
+                //    Everything even when `thread_replies = false` and parent != self.
+                a.preferences.update(cx, |prefs, cx| {
+                    let mut s = prefs.settings().clone();
+                    s.notify_level = 0; // Everything
+                    prefs.load_settings(s, window, cx);
+                });
+                let reply_bcast = Message {
+                    ts: Ts::from("1760000901.000100"),
+                    thread_ts: Some(Ts::from("1760000800.000100")),
+                    parent_user_id: Some(UserId::from("U0OTHER")),
+                    subtype: Some(MessageSubtype::ReplyBroadcast),
+                    user: Some(UserId::from("U0PEER")),
+                    text: "shared across channel".into(),
+                    ..Default::default()
+                };
+                a.on_workspace_event(
+                    1,
+                    &Event::MessagePosted {
+                        channel: ChannelId::from("C0SHARED"),
+                        message: Box::new(reply_bcast.clone()),
+                    },
+                    window,
+                    cx,
+                );
+                assert!(
+                    a.slots[1]
+                        .state
+                        .counts
+                        .get(&ChannelId::from("C0SHARED"))
+                        .is_some_and(|c| c.has_unreads),
+                    "background ReplyBroadcast must fold unread into channel counts"
+                );
+                assert_eq!(
+                    notified.lock().unwrap_or_else(PoisonError::into_inner).len(),
+                    1,
+                    "background ReplyBroadcast must notify under channel Everything policy"
+                );
+
+                // 3. Same Slack Connect channel + ts in workspace 0 (foreground) does NOT collide
+                //    with workspace 1's dedup tag; switching to workspace 1 and replaying ws1's
+                //    message in foreground DOES deduplicate. Park on C0SHARED2 so C0SHARED is
+                //    off-screen in both workspaces regardless of window focus state.
+                a.select(ChannelId::from("C0SHARED2"), cx);
+                a.message_posted(&ChannelId::from("C0SHARED"), &reply_bcast, window, cx);
+                assert_eq!(
+                    notified.lock().unwrap_or_else(PoisonError::into_inner).len(),
+                    2,
+                    "workspace 0 foreground tag must not collide with workspace 1 tag on shared channel"
+                );
+
+                a.switch_workspace(1, window, cx);
+            });
+        });
+        vcx.executor().advance_clock(RELOAD_DEBOUNCE);
+        vcx.run_until_parked();
+
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                assert_eq!(a.workspace, 1);
+                a.select(ChannelId::from("C0SHARED2"), cx);
+                let reply_bcast = Message {
+                    ts: Ts::from("1760000901.000100"),
+                    thread_ts: Some(Ts::from("1760000800.000100")),
+                    parent_user_id: Some(UserId::from("U0OTHER")),
+                    subtype: Some(MessageSubtype::ReplyBroadcast),
+                    user: Some(UserId::from("U0PEER")),
+                    text: "shared across channel".into(),
+                    ..Default::default()
+                };
+                a.message_posted(&ChannelId::from("C0SHARED"), &reply_bcast, window, cx);
+                assert_eq!(
+                    notified.lock().unwrap_or_else(PoisonError::into_inner).len(),
+                    2,
+                    "switching to workspace 1 and replaying the same message must deduplicate via ws:1:msg:..."
+                );
+
+                // Control: a distinct message on workspace 1 in the same channel DOES notify,
+                // confirming workspace 1 fixtures are hydrated and only the duplicate was suppressed.
+                let fresh_ws1 = Message {
+                    ts: Ts::from("1760000902.000100"),
+                    user: Some(UserId::from("U0PEER")),
+                    text: "new message on ws1".into(),
+                    ..Default::default()
+                };
+                a.message_posted(&ChannelId::from("C0SHARED"), &fresh_ws1, window, cx);
+                assert_eq!(
+                    notified.lock().unwrap_or_else(PoisonError::into_inner).len(),
+                    3,
+                    "control: fresh message on workspace 1 must notify"
+                );
+            });
+        });
     }
 }

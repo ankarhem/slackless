@@ -153,6 +153,7 @@ fn search_view_local_fts_exclusions_remote_query_pagination_and_channel_dedup(
             slackless_core::store::SearchSort::Relevant
         ));
         v.sort = slackless_core::store::SearchSort::Recent;
+        v.set_excluded_channels("");
         v.run("deploy".into(), cx);
         let make_hit = |ts: &str| RemoteMessageHit {
             channel: ChannelId::from("C0ENG"),

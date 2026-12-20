@@ -27,7 +27,7 @@ use slackless_core::huddle::{
 use slackless_core::types::{ChannelId, FileId, Ts, UserId};
 
 use super::audio_player::fetch_cached_media;
-use super::downloads::active_fetcher;
+use super::downloads::fetcher_for_url;
 
 #[cfg(target_os = "macos")]
 pub type VideoSurface = slackless_core::huddle::MacVideoSurface;
@@ -628,9 +628,9 @@ pub fn play_inline_video_with_meta(
     let ext = meta.ext.clone();
     let hls = is_hls_url(&url);
     let fetcher = if hls {
-        active_fetcher(cx)
+        fetcher_for_url(&url, cx)
     } else {
-        let Some(fetcher) = active_fetcher(cx) else {
+        let Some(fetcher) = fetcher_for_url(&url, cx) else {
             crate::actions::notify(
                 "Video playback",
                 "Playback needs a signed-in workspace.",
@@ -1029,7 +1029,7 @@ pub fn transcribe_media(
         return;
     };
 
-    let Some(fetcher) = active_fetcher(cx) else {
+    let Some(fetcher) = fetcher_for_url(&url, cx) else {
         if !auto {
             crate::actions::notify(
                 "Transcription",

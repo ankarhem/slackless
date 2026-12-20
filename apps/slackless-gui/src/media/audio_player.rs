@@ -15,7 +15,7 @@ use slackless_core::maintenance::{
 };
 use slackless_core::types::FileId;
 
-use super::downloads::active_fetcher;
+use super::downloads::fetcher_for_url;
 use super::video_player::{refresh_media_views, sanitize_secs, transcribe_media};
 
 /// User-configurable byte cap for `$TMPDIR/slackless-media/` (`0` = unlimited), set from
@@ -647,7 +647,7 @@ pub fn toggle_audio(
         Some((true, false)) => return,
         _ => {}
     }
-    let Some(fetcher) = active_fetcher(cx) else {
+    let Some(fetcher) = fetcher_for_url(&url, cx) else {
         crate::actions::notify(
             "Audio playback",
             "Playback needs a signed-in workspace.",

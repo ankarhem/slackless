@@ -170,12 +170,62 @@ pub(super) enum NotificationTarget {
     },
 }
 
-/// Decode a system notification tag (`msg:<channel>:<ts>[:<thread_ts>]`,
-/// `bg:<workspace_index>:<channel>:<ts>[:<thread_ts>]`,
+/// Build a workspace-scoped notification tag for a message or thread reply
+/// (`ws:<workspace_index>:msg:<channel>:<ts>[:<thread_ts>]`), shared across foreground and
+/// background dispatch so cross-workspace Slack Connect channels never collide and workspace
+/// switches never double-notify.
+pub(super) fn message_notification_tag(
+    ws_index: usize,
+    channel: &ChannelId,
+    ts: &Ts,
+    thread_ts: Option<&Ts>,
+) -> String {
+    match thread_ts.filter(|t| !t.as_str().is_empty() && *t != ts) {
+        Some(root) => format!("ws:{ws_index}:msg:{channel}:{ts}:{root}"),
+        None => format!("ws:{ws_index}:msg:{channel}:{ts}"),
+    }
+}
+
+/// Whether a message subtype is a thread reply broadcast to the main channel timeline
+/// (`thread_broadcast` or legacy `reply_broadcast`).
+pub(super) fn is_thread_broadcast(subtype: Option<&slackless_core::types::MessageSubtype>) -> bool {
+    matches!(
+        subtype,
+        Some(
+            slackless_core::types::MessageSubtype::ThreadBroadcast
+                | slackless_core::types::MessageSubtype::ReplyBroadcast
+        )
+    )
+}
+
+/// Decode a system notification tag (`ws:<workspace_index>:msg:<channel>:<ts>[:<thread_ts>]`,
+/// legacy `msg:<channel>:<ts>[:<thread_ts>]`,
+/// legacy `bg:<workspace_index>:<channel>:<ts>[:<thread_ts>]`,
 /// `later:<workspace_index>:<channel>:<ts>`, legacy `later:<channel>:<ts>`,
 /// `huddle-invite:<workspace_index>:<channel>:<call_id>`, or legacy
 /// `huddle-invite:<channel>:<call_id>`) (`F-SHELL-171`).
 pub(super) fn parse_notification_target(tag: &str) -> Option<NotificationTarget> {
+    if let Some(rest) = tag.strip_prefix("ws:") {
+        let mut parts = rest.split(':');
+        let ws_str = parts.next()?;
+        let ws: usize = ws_str.parse().ok()?;
+        if parts.next()? != "msg" {
+            return None;
+        }
+        let channel = parts.next()?;
+        let ts = parts.next()?;
+        let thread_ts = match (parts.next(), parts.next()) {
+            (None, None) => None,
+            (Some(root), None) if !root.is_empty() => Some(Ts::from(root)),
+            _ => return None,
+        };
+        return (!channel.is_empty() && !ts.is_empty()).then(|| NotificationTarget::Message {
+            workspace: Some(ws),
+            channel: ChannelId::from(channel),
+            ts: Ts::from(ts),
+            thread_ts,
+        });
+    }
     if let Some(rest) = tag.strip_prefix("huddle-invite:") {
         let mut parts = rest.splitn(3, ':');
         let first = parts.next()?;
@@ -347,16 +397,44 @@ pub(super) fn sync_launch_at_login(enabled: bool) {
 /// (`@here`, `@channel`, `@everyone`), or holds one of the comma-separated notification
 /// `keywords` (case-insensitive).
 pub(super) fn mentions_me(text: &str, me: &UserId, keywords: &str) -> bool {
+    mentions_me_for_notifications(text, me, &HashSet::new(), keywords, true)
+}
+
+/// Notification-policy variant of [`mentions_me`]: matches direct `<@U…>`, member usergroups
+/// (`<!subteam^S…>`), comma-separated `keywords` (case-insensitive), and — only when
+/// `include_channel_mentions` is true — channel-wide broadcasts (`<!here>`, `<!channel>`,
+/// `<!everyone>`).
+pub(super) fn mentions_me_for_notifications(
+    text: &str,
+    me: &UserId,
+    self_usergroups: &HashSet<slackless_core::types::UsergroupId>,
+    keywords: &str,
+    include_channel_mentions: bool,
+) -> bool {
     let mention = format!("<@{me}");
     let tagged = text
         .match_indices(&mention)
         .any(|(at, _)| matches!(text[at + mention.len()..].chars().next(), Some('>' | '|')));
-    if tagged
-        || ["<!here", "<!channel", "<!everyone"]
-            .iter()
-            .any(|b| text.contains(b))
+    if tagged {
+        return true;
+    }
+    if include_channel_mentions
+        && ["<!here", "<!channel", "<!everyone"].iter().any(|b| {
+            text.match_indices(b)
+                .any(|(at, _)| matches!(text[at + b.len()..].chars().next(), Some('>' | '|')))
+        })
     {
         return true;
+    }
+    if !self_usergroups.is_empty() && text.contains("<!subteam^") {
+        let subteam_tagged = self_usergroups.iter().any(|ug| {
+            let token = format!("<!subteam^{ug}");
+            text.match_indices(&token)
+                .any(|(at, _)| matches!(text[at + token.len()..].chars().next(), Some('>' | '|')))
+        });
+        if subteam_tagged {
+            return true;
+        }
     }
     let lower = text.to_lowercase();
     (keywords.split(',').map(str::trim))
@@ -915,5 +993,111 @@ mod notification_tag_tests {
                 "expected None for malformed/non-message permalink: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn workspace_scoped_message_tags_mentions_policy_and_thread_broadcast_helper() {
+        use super::{is_thread_broadcast, mentions_me_for_notifications, message_notification_tag};
+        use slackless_core::types::{MessageSubtype, UserId, UsergroupId};
+        use std::collections::HashSet;
+
+        // 1. Workspace-scoped message tags format and round-trip cleanly.
+        let ch = ChannelId::from("C0CONNECT");
+        let ts = Ts::from("1700000001.000100");
+        let root = Ts::from("1700000000.000100");
+        let plain_tag = message_notification_tag(0, &ch, &ts, None);
+        assert_eq!(plain_tag, "ws:0:msg:C0CONNECT:1700000001.000100");
+        assert_eq!(
+            parse_notification_target(&plain_tag),
+            Some(NotificationTarget::Message {
+                workspace: Some(0),
+                channel: ch.clone(),
+                ts: ts.clone(),
+                thread_ts: None,
+            })
+        );
+        let reply_tag = message_notification_tag(2, &ch, &ts, Some(&root));
+        assert_eq!(
+            reply_tag,
+            "ws:2:msg:C0CONNECT:1700000001.000100:1700000000.000100"
+        );
+        assert_eq!(
+            parse_notification_target(&reply_tag),
+            Some(NotificationTarget::Message {
+                workspace: Some(2),
+                channel: ch.clone(),
+                ts: ts.clone(),
+                thread_ts: Some(root),
+            })
+        );
+        // Self-root (`thread_ts == ts`) collapses to non-reply tag.
+        assert_eq!(
+            message_notification_tag(1, &ch, &ts, Some(&ts)),
+            "ws:1:msg:C0CONNECT:1700000001.000100"
+        );
+        for bad in [
+            "ws:bad:msg:C0:1.0",
+            "ws:0:other:C0:1.0",
+            "ws:0:msg::1.0",
+            "ws:0:msg:C0:",
+            "ws:0:msg:C0:1.0:",
+            "ws:0:msg:C0:1.0:0.9:extra",
+        ] {
+            assert_eq!(parse_notification_target(bad), None, "malformed tag {bad}");
+        }
+
+        // 2. `mentions_me_for_notifications` honors `include_channel_mentions` while preserving
+        //    direct `<@self>`, self usergroups, and keywords.
+        let me = UserId::from("U0ME");
+        let ugs: HashSet<UsergroupId> = [UsergroupId::from("S0ENG")].into_iter().collect();
+        for broadcast in [
+            "<!here> standup",
+            "<!here|here> standup",
+            "<!channel> deploy",
+            "<!everyone> all hands",
+        ] {
+            assert!(
+                mentions_me_for_notifications(broadcast, &me, &ugs, "", true),
+                "{broadcast} must match when include_channel_mentions=true"
+            );
+            assert!(
+                !mentions_me_for_notifications(broadcast, &me, &ugs, "", false),
+                "{broadcast} must be suppressed when include_channel_mentions=false"
+            );
+        }
+        assert!(mentions_me_for_notifications(
+            "hi <@U0ME> check this",
+            &me,
+            &ugs,
+            "",
+            false
+        ));
+        assert!(mentions_me_for_notifications(
+            "paging <!subteam^S0ENG|@eng> now",
+            &me,
+            &ugs,
+            "",
+            false
+        ));
+        assert!(!mentions_me_for_notifications(
+            "paging <!subteam^S0OTHER|@design> now",
+            &me,
+            &ugs,
+            "",
+            false
+        ));
+        assert!(mentions_me_for_notifications(
+            "prod incident escalated",
+            &me,
+            &ugs,
+            "deploy, incident",
+            false
+        ));
+
+        // 3. `is_thread_broadcast` matches both `ThreadBroadcast` and `ReplyBroadcast`.
+        assert!(is_thread_broadcast(Some(&MessageSubtype::ThreadBroadcast)));
+        assert!(is_thread_broadcast(Some(&MessageSubtype::ReplyBroadcast)));
+        assert!(!is_thread_broadcast(None));
+        assert!(!is_thread_broadcast(Some(&MessageSubtype::ChannelJoin)));
     }
 }

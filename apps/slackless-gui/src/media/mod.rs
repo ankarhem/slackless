@@ -22,7 +22,7 @@ pub use audio_player::{
 pub use cache::{BoundedImageCache, DEFAULT_MEDIA_IMAGE_CACHE_BYTES, TRANSIENT_IMAGE_CACHE_BYTES};
 pub(crate) use cache::{default_image_cache, evict_resource_from_caches, set_default_image_cache};
 pub use clipboard::image_context_menu;
-pub(crate) use downloads::active_fetcher;
+pub(crate) use downloads::fetcher_for_url;
 #[cfg(test)]
 pub(crate) use downloads::seed_downloads_for_test;
 pub use downloads::{

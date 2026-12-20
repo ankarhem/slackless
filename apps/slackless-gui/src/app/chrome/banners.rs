@@ -17,6 +17,20 @@ fn update_error_banner_text(is_install_error: bool, msg: &str) -> String {
     }
 }
 
+/// Whether a terminal RTM [`slackless_core::rtm::ConnectionState::Disconnected`] reason indicates
+/// an expired or rejected Slack session (HTTP 401/403 handshake rejection or in-band 401 auth error).
+fn is_auth_disconnected_reason(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    lower.contains("401")
+        || lower.contains("403")
+        || lower.contains("unauthorized")
+        || lower.contains("forbidden")
+        || lower.contains("invalid auth")
+        || lower.contains("invalid_auth")
+        || lower.contains("token_revoked")
+        || lower.contains("token_expired")
+}
+
 impl App {
     fn set_update_install_error(&self, install_failed: bool, cx: &mut Context<Self>) {
         crate::preferences::set_update_install_error(install_failed, cx);
@@ -423,11 +437,145 @@ impl App {
         }
     }
 
+    /// Spawn the out-of-process `--sign-in` WebKit helper so the user can re-authenticate an
+    /// expired Slack session without blocking GPUI's event loop.
+    pub(in crate::app) fn launch_reauth(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        if let Some(hook) = cx.try_global::<tests::SignInLaunchHook>() {
+            hook.0.set(hook.0.get() + 1);
+            return;
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    std::env::current_exe().and_then(|exe| {
+                        std::process::Command::new(exe)
+                            .arg(crate::sign_in::FLAG)
+                            .status()
+                    })
+                })
+                .await;
+            let _ = this.update_in(cx, |_, window, cx| match result {
+                Ok(status) if status.success() => {
+                    notify(
+                        "Signed in",
+                        "Your Slack session was refreshed. Restart Slackless to reconnect.",
+                        window,
+                        cx,
+                    );
+                }
+                Ok(status) if status.code() == Some(2) => {
+                    tracing::debug!("sign-in helper cancelled by user");
+                }
+                Ok(_) => {
+                    notify(
+                        "Sign-in failed",
+                        "Couldn't complete sign-in. Run `slackless-gui --sign-in` to reconnect.",
+                        window,
+                        cx,
+                    );
+                }
+                Err(err) => {
+                    notify(
+                        "Couldn't open sign-in window",
+                        format!("Run `slackless-gui --sign-in` to reconnect ({err})."),
+                        window,
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// High-priority session-expired banner shown when `Event::AuthExpired` fired or the RTM
+    /// handshake was terminally rejected with HTTP 401/403.
+    pub(in crate::app) fn auth_expired_banner(&self, cx: &Context<Self>) -> Option<Div> {
+        use slackless_core::rtm::ConnectionState;
+        let reason =
+            self.ws
+                .auth_expired
+                .as_deref()
+                .or_else(|| match self.ws.connection.as_ref() {
+                    Some(ConnectionState::Disconnected { reason })
+                        if is_auth_disconnected_reason(reason) =>
+                    {
+                        Some(reason.as_str())
+                    }
+                    _ => None,
+                })?;
+        let trimmed = reason.trim();
+        let detail = if trimmed.is_empty() {
+            None
+        } else {
+            let short: String = trimmed.chars().take(80).collect();
+            let ellipsis = if trimmed.chars().count() > 80 {
+                "…"
+            } else {
+                ""
+            };
+            Some(format!("({short}{ellipsis})"))
+        };
+        let theme = cx.theme();
+        let (danger, fg, muted) = (theme.danger, theme.foreground, theme.muted_foreground);
+        Some(
+            h_flex()
+                .debug_selector(|| "auth-expired-banner".to_owned())
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .px_4()
+                .py_1p5()
+                .bg(danger.opacity(0.14))
+                .border_b_1()
+                .border_color(danger.opacity(0.35))
+                .child(
+                    Icon::new(IconName::TriangleAlert)
+                        .size(px(14.))
+                        .text_color(danger),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(fg)
+                        .child("Your Slack session expired. Sign in again to reconnect."),
+                )
+                .when_some(detail, |row, detail| {
+                    row.child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(detail),
+                    )
+                })
+                .child(
+                    Button::new("auth-expired-sign-in")
+                        .debug_selector(|| "auth-expired-sign-in".to_owned())
+                        .primary()
+                        .with_size(Size::XSmall)
+                        .label("Sign in again")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.launch_reauth(window, cx);
+                        })),
+                ),
+        )
+    }
+
     /// Offline / reconnecting notice at the top of the conversation column while Slack's RTM
     /// socket is dropped (`F-SHELL-169`). Also displays the number of queued outgoing mutations
     /// that will automatically flush on reconnect. Hidden once connected and drained.
     pub(in crate::app) fn connection_banner(&self, cx: &Context<Self>) -> Option<Div> {
         use slackless_core::rtm::ConnectionState;
+        if let Some(banner) = self.auth_expired_banner(cx) {
+            return Some(banner);
+        }
         let queued = self.ws.offline_queued;
         let queue_suffix = if queued == 1 {
             " (1 queued change will send when reconnected)".to_owned()
@@ -636,6 +784,10 @@ mod tests {
     pub(super) struct SkipUpdaterIoHook;
     impl gpui::Global for SkipUpdaterIoHook {}
 
+    /// Counts `"Sign in again"` launches without spawning a child `--sign-in` helper process.
+    pub(super) struct SignInLaunchHook(pub(super) Rc<Cell<usize>>);
+    impl gpui::Global for SignInLaunchHook {}
+
     #[test]
     fn update_error_banner_text_distinguishes_install_and_check_errors() {
         assert_eq!(
@@ -797,5 +949,146 @@ mod tests {
             assert_eq!(a.update_state, UpdateState::Idle);
             assert!(!crate::preferences::update_install_error(cx));
         });
+    }
+
+    #[test]
+    fn is_auth_disconnected_reason_detects_401_403_and_ignores_normal_close() {
+        assert!(is_auth_disconnected_reason(
+            "handshake rejected: 401 Unauthorized"
+        ));
+        assert!(is_auth_disconnected_reason(
+            "handshake rejected: 403 Forbidden"
+        ));
+        assert!(is_auth_disconnected_reason("invalid auth: bad token"));
+        assert!(!is_auth_disconnected_reason("closed by client"));
+        assert!(!is_auth_disconnected_reason("network timeout"));
+    }
+
+    #[::gpui::test]
+    fn auth_expired_event_renders_reauth_banner_launches_sign_in_and_clears_on_connected(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use slackless_core::rtm::ConnectionState;
+
+        let launches = Rc::new(Cell::new(0usize));
+        let launches_in = Rc::clone(&launches);
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            cx.set_global(SignInLaunchHook(launches_in));
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+        let slot: Rc<RefCell<Option<Entity<App>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new(
+                Arc::new(crate::fixtures::load()),
+                CoreBridge::offline(),
+                window,
+                cx,
+            );
+            *slot_in.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = slot.borrow_mut().take().expect("App");
+        vcx.run_until_parked();
+
+        // 1. Event::AuthExpired sets ws.auth_expired, toasts on first transition only, and renders
+        //    the actionable re-auth banner.
+        vcx.update(|window, cx| {
+            let before_notifs = window.notifications(cx).len();
+            app.update(cx, |a, cx| {
+                a.on_core_event(&Event::AuthExpired("invalid_auth".into()), window, cx);
+                assert_eq!(a.ws.auth_expired.as_deref(), Some("invalid_auth"));
+            });
+            assert_eq!(
+                window.notifications(cx).len(),
+                before_notifs + 1,
+                "first AuthExpired transition must show an immediate notification"
+            );
+            app.update(cx, |a, cx| {
+                a.on_core_event(&Event::AuthExpired("token_revoked".into()), window, cx);
+                assert_eq!(a.ws.auth_expired.as_deref(), Some("token_revoked"));
+            });
+            assert_eq!(
+                window.notifications(cx).len(),
+                before_notifs + 1,
+                "repeated AuthExpired events must not spam duplicate notifications"
+            );
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("auth-expired-banner").is_some(),
+            "Event::AuthExpired must render the auth-expired banner"
+        );
+        let sign_in_pt = vcx
+            .debug_bounds("auth-expired-sign-in")
+            .expect("Sign in again button must render")
+            .center();
+        vcx.simulate_click(sign_in_pt, Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(
+            launches.get(),
+            1,
+            "clicking 'Sign in again' must invoke the re-auth flow"
+        );
+
+        // 2. ConnectionState::Connected clears auth_expired and hides the banner.
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.on_core_event(
+                    &Event::Connection(ConnectionState::Connected {
+                        fast_reconnect: false,
+                    }),
+                    window,
+                    cx,
+                );
+                assert_eq!(a.ws.auth_expired, None);
+            });
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("auth-expired-banner").is_none(),
+            "ConnectionState::Connected must clear auth_expired and hide the banner"
+        );
+
+        // 3. Terminal Disconnected with HTTP 401/403 handshake rejection also renders the re-auth
+        //    banner, while a non-auth Disconnected renders the normal connection banner.
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.on_core_event(
+                    &Event::Connection(ConnectionState::Disconnected {
+                        reason: "handshake rejected: 403 Forbidden".into(),
+                    }),
+                    window,
+                    cx,
+                );
+            });
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("auth-expired-banner").is_some(),
+            "Disconnected with HTTP 403 handshake rejection must render the auth-expired banner"
+        );
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.on_core_event(
+                    &Event::Connection(ConnectionState::Disconnected {
+                        reason: "closed by client".into(),
+                    }),
+                    window,
+                    cx,
+                );
+            });
+            let _ = window.draw(cx);
+        });
+        assert!(
+            vcx.debug_bounds("auth-expired-banner").is_none(),
+            "non-auth Disconnected must not render the auth-expired banner"
+        );
+        assert!(
+            vcx.debug_bounds("connection-banner").is_some(),
+            "non-auth Disconnected must render the standard connection banner"
+        );
     }
 }

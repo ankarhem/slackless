@@ -3,6 +3,87 @@
 use super::super::*;
 use super::{action_base, dispatch_action};
 
+fn is_valid_email(trimmed: &str) -> bool {
+    if trimmed.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Some((local, domain)) = trimmed.split_once('@') else {
+        return false;
+    };
+    if local.is_empty()
+        || domain.is_empty()
+        || domain.contains('@')
+        || local.starts_with('.')
+        || local.ends_with('.')
+        || local.contains("..")
+        || domain.starts_with('.')
+        || domain.ends_with('.')
+        || domain.contains("..")
+    {
+        return false;
+    }
+    let labels: Vec<&str> = domain.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    let all_labels_valid = labels.iter().all(|label| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    });
+    let tld_valid = labels
+        .last()
+        .is_some_and(|tld| tld.len() >= 2 && tld.chars().any(|c| c.is_ascii_alphabetic()));
+    all_labels_valid && tld_valid
+}
+
+fn is_valid_http_url(trimmed: &str) -> bool {
+    if trimmed.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return false;
+    };
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        || rest.is_empty()
+        || rest.starts_with(['/', '\\'])
+    {
+        return false;
+    }
+    let Ok(parsed) = gpui_kit::gpui::http_client::Url::parse(trimmed) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    if host.is_empty() {
+        return false;
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if host.starts_with('[') && host.ends_with(']') {
+        return host[1..host.len() - 1]
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok();
+    }
+    if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return true;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    labels.len() >= 2
+        && labels.iter().all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+}
+
 /// Validate a Block Kit text input element's current value (`F-COLLAB-747`, `776`, `778`, `791`).
 pub(in crate::blockkit) fn validate_text_input(element: &Json, value: &str) -> Option<String> {
     if value.is_empty() {
@@ -29,25 +110,10 @@ pub(in crate::blockkit) fn validate_text_input(element: &Json, value: &str) -> O
     }
     match kind {
         "email_text_input" => {
-            let valid = trimmed.split_once('@').is_some_and(|(local, domain)| {
-                !local.is_empty()
-                    && !local.contains(char::is_whitespace)
-                    && !domain.contains(char::is_whitespace)
-                    && domain.contains('.')
-                    && !domain.starts_with('.')
-                    && !domain.ends_with('.')
-            });
-            (!valid).then(|| "Enter a valid email address.".to_owned())
+            (!is_valid_email(trimmed)).then(|| "Enter a valid email address.".to_owned())
         }
-        "url_text_input" => {
-            let valid = (trimmed.starts_with("https://") || trimmed.starts_with("http://"))
-                && !trimmed.contains(char::is_whitespace)
-                && trimmed.split("://").nth(1).is_some_and(|rest| {
-                    let host = rest.split('/').next().unwrap_or_default();
-                    !host.is_empty() && host.contains('.')
-                });
-            (!valid).then(|| "Enter a valid URL starting with http:// or https://.".to_owned())
-        }
+        "url_text_input" => (!is_valid_http_url(trimmed))
+            .then(|| "Enter a valid URL starting with http:// or https://.".to_owned()),
         "number_input" => {
             let decimal_ok = element["is_decimal_allowed"].as_bool().unwrap_or(false);
             let parsed = if decimal_ok {
@@ -89,6 +155,7 @@ pub(in crate::blockkit) fn validate_text_input(element: &Json, value: &str) -> O
 pub(in crate::blockkit) fn apply_file_input_selection(
     kit: &Entity<BlockKitState>,
     key: String,
+    block_id: &str,
     paths: Vec<std::path::PathBuf>,
     max_files: usize,
     cx: &mut App,
@@ -99,9 +166,7 @@ pub(in crate::blockkit) fn apply_file_input_selection(
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
     kit.update(cx, |state, cx| {
-        if let Some(block_id) = key.split('/').nth(1) {
-            state.clear_block_error(block_id);
-        }
+        state.clear_block_error(block_id);
         state.files.insert(key, names);
         cx.notify();
     });
@@ -121,10 +186,13 @@ pub(in crate::blockkit) fn file_input_element(
         .kit
         .and_then(|kit| kit.read(cx).files.get(key).cloned())
         .unwrap_or_default();
+    let block_id = resolve_block_id(None, element, key, kcx.ts);
     let kit_pick = kcx.kit.cloned();
     let key_pick = key.to_owned();
+    let block_id_pick = block_id.clone();
     let kit_clear = kcx.kit.cloned();
     let key_clear = key.to_owned();
+    let block_id_clear = block_id;
     let multiple = max_files > 1;
 
     v_flex()
@@ -153,12 +221,15 @@ pub(in crate::blockkit) fn file_input_element(
                             });
                             let kit = kit_pick.clone();
                             let key = key_pick.clone();
+                            let block_id = block_id_pick.clone();
                             cx.spawn(async move |cx| {
                                 if let Ok(Ok(Some(paths))) = rx.await
                                     && let Some(kit) = kit
                                 {
                                     cx.update(|cx| {
-                                        apply_file_input_selection(&kit, key, paths, max_files, cx);
+                                        apply_file_input_selection(
+                                            &kit, key, &block_id, paths, max_files, cx,
+                                        );
                                     });
                                 }
                             })
@@ -177,9 +248,7 @@ pub(in crate::blockkit) fn file_input_element(
                                 if let Some(kit) = &kit_clear {
                                     kit.update(cx, |state, cx| {
                                         state.files.remove(&key_clear);
-                                        if let Some(block_id) = key_clear.split('/').nth(1) {
-                                            state.clear_block_error(block_id);
-                                        }
+                                        state.clear_block_error(&block_id_clear);
                                         cx.notify();
                                     });
                                 }
@@ -218,13 +287,10 @@ pub(in crate::blockkit) fn text_input(
         .and_then(|kit| kit.read(cx).inputs.get(key).cloned())
     {
         let value = input.value(cx);
-        let block_id = block["block_id"]
-            .as_str()
-            .or_else(|| key.split('/').nth(1))
-            .unwrap_or_default();
+        let block_id = resolve_block_id(Some(block), element, key, kcx.ts);
         let has_block_error = kcx
             .kit
-            .and_then(|kit| kit.read(cx).block_error(block_id))
+            .and_then(|kit| kit.read(cx).block_error(&block_id))
             .is_some();
         let error = validate_text_input(element, &value);
         let danger = cx.theme().danger;

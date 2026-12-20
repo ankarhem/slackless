@@ -64,6 +64,7 @@ fn unread_arrival(kind: Option<ConversationKind>, mentioned: bool) -> Arrival {
 /// Inputs to the single notification policy shared by shown and background workspaces.
 pub(super) struct NotificationInput<'a> {
     pub(super) self_user: &'a UserId,
+    pub(super) self_usergroups: &'a HashSet<slackless_core::types::UsergroupId>,
     pub(super) channel: &'a ChannelId,
     pub(super) message: &'a Message,
     pub(super) sender: Option<&'a slackless_core::types::User>,
@@ -127,7 +128,13 @@ pub(super) fn decide_message_notification(input: &NotificationInput<'_>) -> Noti
     if input.level == Some(NotifyLevel::Muted) && !breakthrough {
         return suppress;
     }
-    let mentioned = mentions_me(&input.message.text, input.self_user, &settings.keywords);
+    let mentioned = helpers::mentions_me_for_notifications(
+        &input.message.text,
+        input.self_user,
+        input.self_usergroups,
+        &settings.keywords,
+        settings.notify_channel_mentions,
+    );
     let is_direct_or_mention =
         breakthrough || input.rule_eval.is_priority_highlight() || dm || mentioned;
     if breakthrough || input.rule_eval.is_priority_highlight() {
@@ -151,15 +158,21 @@ pub(super) fn decide_message_notification(input: &NotificationInput<'_>) -> Noti
         .thread_ts
         .as_ref()
         .is_some_and(|ts| *ts != input.message.ts);
-    let notify = if reply && !dm && !mentioned {
+    let broadcast = helpers::is_thread_broadcast(input.message.subtype.as_ref());
+    let notify = if reply && !broadcast && !dm && !mentioned {
+        let channel_allows_threads = match (input.level, settings.notify_level) {
+            (Some(NotifyLevel::Muted), _) => false,
+            (Some(NotifyLevel::Everything | NotifyLevel::Mentions), _) => true,
+            (None, 0 | 1) => true,
+            (None, _) => false,
+        };
         let channel_followed = settings
             .follow_all_threads_channels
             .iter()
             .any(|id| id == input.channel.as_str());
-        (wanted
-            && settings.thread_replies
-            && input.message.parent_user_id.as_ref() == Some(input.self_user))
-            || channel_followed
+        let is_own_thread = input.message.parent_user_id.as_ref() == Some(input.self_user);
+        settings.thread_replies
+            && ((wanted && is_own_thread) || (channel_allows_threads && channel_followed))
     } else {
         wanted
     };
@@ -524,6 +537,9 @@ impl App {
         let due = self
             .later
             .update(cx, |later, cx| later.take_due(now_secs(), cx));
+        if due.is_empty() || !self.preferences.read(cx).settings().notify_reminders {
+            return;
+        }
         for item in due {
             let title = format!("Reminder: {} in {}", item.author, item.label);
             let tag = if item.is_file() {
@@ -871,6 +887,373 @@ mod tests {
                     later.thread_root_for(0, &ch, &root_ts),
                     None,
                     "apply_saved_loaded must not record self-root when thread_ts == ts"
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn decide_message_notification_channel_mentions_broadcast_replies_and_follow_threads_policy() {
+        use slackless_core::NotifyLevel;
+        use slackless_core::rules::RuleEvaluation;
+        use slackless_core::types::{ConversationKind, MessageSubtype, UsergroupId};
+        use std::collections::HashSet;
+
+        use super::{NotificationInput, decide_message_notification};
+
+        let me = UserId::from("U0ME");
+        let peer = UserId::from("U0PEER");
+        let other = UserId::from("U0OTHER");
+        let ch = ChannelId::from("C0ENG");
+        let ugs: HashSet<UsergroupId> = [UsergroupId::from("S0ENG")].into_iter().collect();
+        let eval = RuleEvaluation::default();
+
+        let mut base_settings = crate::preferences::Settings {
+            desktop_notifications: true,
+            schedule_enabled: false,
+            ..Default::default()
+        };
+        base_settings.keywords.clear();
+
+        let decide =
+            |msg: &Message, level: Option<NotifyLevel>, settings: &crate::preferences::Settings| {
+                decide_message_notification(&NotificationInput {
+                    self_user: &me,
+                    self_usergroups: &ugs,
+                    channel: &ch,
+                    message: msg,
+                    sender: None,
+                    kind: Some(ConversationKind::PublicChannel),
+                    level,
+                    on_screen_active: false,
+                    paused: false,
+                    focused: false,
+                    settings,
+                    rule_eval: &eval,
+                })
+            };
+
+        // 1. `notify_channel_mentions = false` suppresses `<!here>`, `<!channel>`, `<!everyone>`
+        //    under Mentions while direct `<@self>` and member usergroup still notify.
+        let mut s = base_settings.clone();
+        s.notify_level = 1; // Mentions
+        s.notify_channel_mentions = false;
+        for text in [
+            "<!here> standup now",
+            "<!channel> release cut",
+            "<!everyone> company update",
+        ] {
+            let msg = Message {
+                ts: Ts::from("1700000100.000100"),
+                user: Some(peer.clone()),
+                text: text.to_owned(),
+                ..Default::default()
+            };
+            assert!(
+                !decide(&msg, None, &s).notify,
+                "notify_channel_mentions=false must suppress {text}"
+            );
+        }
+        let direct = Message {
+            ts: Ts::from("1700000101.000100"),
+            user: Some(peer.clone()),
+            text: "hey <@U0ME> please check".to_owned(),
+            ..Default::default()
+        };
+        assert!(
+            decide(&direct, None, &s).notify,
+            "direct <@self> must still notify when notify_channel_mentions=false"
+        );
+        let subteam = Message {
+            ts: Ts::from("1700000102.000100"),
+            user: Some(peer.clone()),
+            text: "cc <!subteam^S0ENG|@eng>".to_owned(),
+            ..Default::default()
+        };
+        assert!(
+            decide(&subteam, None, &s).notify,
+            "member usergroup mention must still notify when notify_channel_mentions=false"
+        );
+
+        // 2. Both ThreadBroadcast and ReplyBroadcast follow channel-level rules rather than
+        //    thread-reply-only suppression (notifying on Everything even for another user's
+        //    thread with thread_replies=false, while respecting Mentions / Muted / Nothing).
+        for subtype in [
+            MessageSubtype::ThreadBroadcast,
+            MessageSubtype::ReplyBroadcast,
+        ] {
+            let bcast = Message {
+                ts: Ts::from("1700000200.000100"),
+                thread_ts: Some(Ts::from("1700000100.000100")),
+                parent_user_id: Some(other.clone()),
+                subtype: Some(subtype.clone()),
+                user: Some(peer.clone()),
+                text: "broadcasting to channel".to_owned(),
+                ..Default::default()
+            };
+
+            let mut all_no_threads = base_settings.clone();
+            all_no_threads.notify_level = 0; // All
+            all_no_threads.thread_replies = false;
+            assert!(
+                decide(&bcast, None, &all_no_threads).notify,
+                "{subtype:?} must follow channel Everything policy even when not own thread and thread_replies=false"
+            );
+
+            let mut mentions_only = base_settings.clone();
+            mentions_only.notify_level = 1; // Mentions
+            assert!(
+                !decide(&bcast, None, &mentions_only).notify,
+                "{subtype:?} without mention must respect channel Mentions policy"
+            );
+
+            let mut bcast_mention = bcast.clone();
+            bcast_mention.text = "broadcasting <@U0ME>".to_owned();
+            assert!(
+                decide(&bcast_mention, None, &mentions_only).notify,
+                "{subtype:?} with direct mention must notify under Mentions policy"
+            );
+
+            assert!(
+                !decide(&bcast, Some(NotifyLevel::Muted), &all_no_threads).notify,
+                "{subtype:?} must respect Muted channel"
+            );
+
+            let mut global_nothing = base_settings.clone();
+            global_nothing.notify_level = 2; // Nothing
+            assert!(
+                !decide(&bcast, None, &global_nothing).notify,
+                "{subtype:?} must respect global Nothing policy"
+            );
+        }
+
+        // 3. `follow_all_threads_channels` must respect global Nothing, channel Muted, and
+        //    `thread_replies = false`, while notifying under All/Mentions with `thread_replies = true`.
+        let other_reply = Message {
+            ts: Ts::from("1700000300.000100"),
+            thread_ts: Some(Ts::from("1700000100.000100")),
+            parent_user_id: Some(other.clone()),
+            user: Some(peer.clone()),
+            text: "thread reply on someone else's thread".to_owned(),
+            ..Default::default()
+        };
+
+        let mut followed = base_settings.clone();
+        followed.follow_all_threads_channels = vec![ch.as_str().to_owned()];
+        followed.thread_replies = true;
+
+        followed.notify_level = 2; // Nothing
+        assert!(
+            !decide(&other_reply, None, &followed).notify,
+            "follow_all_threads_channels must not bypass global Nothing (notify_level=2)"
+        );
+
+        followed.notify_level = 0; // All
+        assert!(
+            !decide(&other_reply, Some(NotifyLevel::Muted), &followed).notify,
+            "follow_all_threads_channels must not bypass Muted channel"
+        );
+
+        followed.thread_replies = false;
+        assert!(
+            !decide(&other_reply, None, &followed).notify,
+            "follow_all_threads_channels must respect thread_replies=false"
+        );
+
+        followed.thread_replies = true;
+        followed.notify_level = 1; // Mentions (Slack default)
+        assert!(
+            decide(&other_reply, None, &followed).notify,
+            "follow_all_threads_channels must notify under Mentions when thread_replies=true"
+        );
+    }
+
+    #[gpui_kit::gpui::test]
+    fn fire_reminders_respects_notify_reminders_and_dnd_and_quiet_hours_for_os_and_toasts(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::later::SaveRequest;
+        use gpui_kit::component::WindowExt as _;
+        use std::sync::PoisonError;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new(
+                Arc::new(crate::fixtures::load()),
+                CoreBridge::offline(),
+                window,
+                cx,
+            );
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted App");
+        vcx.run_until_parked();
+
+        let recorder = crate::app::helpers::TestRecordingPlatform::default();
+        let notified = recorder.notified.clone();
+
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.os = Rc::new(recorder);
+                a.recent_notified_tags.clear();
+                let ch = ChannelId::from("C0ENG");
+                let past_due = crate::drafts::now_secs().saturating_sub(10);
+
+                // 1. `notify_reminders = false`: consumes due reminder (marks fired) without
+                //    posting OS notification or in-app toast; re-enabling does NOT fire it later.
+                a.preferences.update(cx, |prefs, cx| {
+                    let mut s = prefs.settings().clone();
+                    s.desktop_notifications = true;
+                    s.schedule_enabled = false;
+                    s.mute_sounds = true;
+                    s.notify_reminders = false;
+                    prefs.load_settings(s, window, cx);
+                });
+                a.later.update(cx, |later, cx| {
+                    later.save(
+                        SaveRequest {
+                            channel: ch.clone(),
+                            ts: Ts::from("1700080001.000100"),
+                            author: "Alice".into(),
+                            text: "Suppressed reminder".into(),
+                            saved: true,
+                            due: Some(past_due),
+                        },
+                        0,
+                        "#engineering".into(),
+                        cx,
+                    );
+                });
+                let toasts_before = window.notifications(cx).len();
+                a.fire_reminders(window, cx);
+                assert_eq!(
+                    notified.lock().unwrap_or_else(PoisonError::into_inner).len(),
+                    0,
+                    "notify_reminders=false must suppress OS notification"
+                );
+                assert_eq!(
+                    window.notifications(cx).len(),
+                    toasts_before,
+                    "notify_reminders=false must suppress in-app toast"
+                );
+                // Re-enabling notify_reminders must not re-fire the already-consumed reminder.
+                a.preferences.update(cx, |prefs, cx| {
+                    let mut s = prefs.settings().clone();
+                    s.notify_reminders = true;
+                    prefs.load_settings(s, window, cx);
+                });
+                a.fire_reminders(window, cx);
+                assert_eq!(
+                    notified.lock().unwrap_or_else(PoisonError::into_inner).len(),
+                    0,
+                    "consumed reminder must not fire retroactively after re-enabling notify_reminders"
+                );
+                assert_eq!(window.notifications(cx).len(), toasts_before);
+
+                // 2. DND suppresses both OS notification and in-app toast for due reminders.
+                a.ws.self_state.paused_until = Some(i64::MAX);
+                a.later.update(cx, |later, cx| {
+                    later.save(
+                        SaveRequest {
+                            channel: ch.clone(),
+                            ts: Ts::from("1700080002.000100"),
+                            author: "Bob".into(),
+                            text: "DND reminder".into(),
+                            saved: true,
+                            due: Some(past_due),
+                        },
+                        0,
+                        "#engineering".into(),
+                        cx,
+                    );
+                });
+                a.fire_reminders(window, cx);
+                assert_eq!(
+                    notified.lock().unwrap_or_else(PoisonError::into_inner).len(),
+                    0,
+                    "DND must suppress reminder OS notification"
+                );
+                assert_eq!(
+                    window.notifications(cx).len(),
+                    toasts_before,
+                    "DND must suppress reminder in-app toast"
+                );
+                a.ws.self_state.paused_until = None;
+
+                // 3. Quiet hours suppress both OS notification and in-app toast for due reminders.
+                a.preferences.update(cx, |prefs, cx| {
+                    let mut s = prefs.settings().clone();
+                    s.schedule_enabled = true;
+                    s.schedule_days = 2; // Custom days
+                    s.schedule_custom_days = [false; 7];
+                    prefs.load_settings(s, window, cx);
+                });
+                a.later.update(cx, |later, cx| {
+                    later.save(
+                        SaveRequest {
+                            channel: ch.clone(),
+                            ts: Ts::from("1700080003.000100"),
+                            author: "Cara".into(),
+                            text: "Quiet hours reminder".into(),
+                            saved: true,
+                            due: Some(past_due),
+                        },
+                        0,
+                        "#engineering".into(),
+                        cx,
+                    );
+                });
+                a.fire_reminders(window, cx);
+                assert_eq!(
+                    notified.lock().unwrap_or_else(PoisonError::into_inner).len(),
+                    0,
+                    "quiet hours must suppress reminder OS notification"
+                );
+                assert_eq!(
+                    window.notifications(cx).len(),
+                    toasts_before,
+                    "quiet hours must suppress reminder in-app toast"
+                );
+
+                // 4. When allowed, due reminder posts BOTH OS notification and in-app toast.
+                a.preferences.update(cx, |prefs, cx| {
+                    let mut s = prefs.settings().clone();
+                    s.schedule_enabled = false;
+                    prefs.load_settings(s, window, cx);
+                });
+                a.later.update(cx, |later, cx| {
+                    later.save(
+                        SaveRequest {
+                            channel: ch,
+                            ts: Ts::from("1700080004.000100"),
+                            author: "Dana".into(),
+                            text: "Allowed reminder".into(),
+                            saved: true,
+                            due: Some(past_due),
+                        },
+                        0,
+                        "#engineering".into(),
+                        cx,
+                    );
+                });
+                a.fire_reminders(window, cx);
+                assert_eq!(
+                    notified.lock().unwrap_or_else(PoisonError::into_inner).len(),
+                    1,
+                    "allowed reminder must deliver OS notification"
+                );
+                assert_eq!(
+                    window.notifications(cx).len(),
+                    toasts_before + 1,
+                    "allowed reminder must show in-app toast"
                 );
             });
         });

@@ -1307,6 +1307,7 @@ impl App {
         let incoming_search_history = incoming.search_history;
         let incoming_palette = incoming.palette;
         state.explicit_palette = incoming_palette;
+        state.pending_deep_link = None;
         let outgoing = Parked {
             fixtures: mem::replace(&mut self.fixtures, incoming.fixtures),
             channel: mem::replace(&mut self.channel, incoming.channel),
@@ -1318,6 +1319,7 @@ impl App {
             palette: outgoing_palette,
         };
         self.ws.later_hydration_in_flight = None;
+        self.ws.pending_deep_link = None;
         let outgoing_state = mem::replace(&mut self.ws, state);
         let left = &mut self.slots[self.workspace];
         left.parked = Some(outgoing);

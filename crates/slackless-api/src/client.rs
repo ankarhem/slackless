@@ -134,6 +134,9 @@ pub(crate) fn record_net_log(
 /// How many times a request is retried after HTTP 429 before giving up with
 /// [`ApiError::RateLimited`].
 pub const MAX_RATE_LIMIT_RETRIES: u32 = 3;
+/// Minimum wait for any 429 `Retry-After` (even `Retry-After: 0` or a past HTTP-date) so
+/// retry loops never tight-loop with `Duration::ZERO`.
+const MIN_RETRY_AFTER: Duration = Duration::from_secs(1);
 /// Wait used when a 429 carries no usable `Retry-After` (slackdump uses the same 5s default).
 const DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(5);
 /// Upper bound on a single `Retry-After` wait.
@@ -213,6 +216,10 @@ pub struct SlackApi {
     /// `not_allowed_token_type` (standard on `xoxc-` web-client tokens), routing subsequent
     /// scheduled-message operations straight through `drafts.{create,list,delete}`.
     drafts_schedule_fallback: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Workspace-wide HTTP 429 cooldown deadline shared across all clones of this client:
+    /// whenever any request receives 429, concurrent requests wait until this instant before
+    /// sending again so parallel callers do not keep hammering Slack during a rate-limit window.
+    rate_limit_until: std::sync::Arc<Mutex<Option<tokio::time::Instant>>>,
 }
 
 impl fmt::Debug for SlackApi {
@@ -282,6 +289,7 @@ impl SlackApi {
             drafts_schedule_fallback: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
                 false,
             )),
+            rate_limit_until: std::sync::Arc::new(Mutex::new(None)),
         })
     }
 
@@ -592,6 +600,39 @@ impl SlackApi {
         url.origin() == self.base.origin() || is_trusted_slack_https_url(url)
     }
 
+    /// Records a workspace-wide 429 cooldown for `retry_after`, extending any earlier deadline
+    /// without shortening an already longer active cooldown.
+    fn note_rate_limit_cooldown(&self, retry_after: Duration) {
+        let deadline = tokio::time::Instant::now() + retry_after;
+        let mut guard = self
+            .rate_limit_until
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.is_none_or(|existing| deadline > existing) {
+            *guard = Some(deadline);
+        }
+    }
+
+    /// Waits out any active workspace-wide 429 cooldown before sending a request, re-checking in
+    /// case a concurrent request extended the cooldown while this task was sleeping.
+    async fn wait_for_rate_limit_cooldown(&self) {
+        loop {
+            let deadline = {
+                let guard = self
+                    .rate_limit_until
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *guard
+            };
+            match deadline {
+                Some(until) if until > tokio::time::Instant::now() => {
+                    tokio::time::sleep_until(until).await;
+                }
+                _ => return,
+            }
+        }
+    }
+
     /// Sends the request built by `build` on `self.http`, retrying on HTTP 429 after
     /// `Retry-After`, at most [`MAX_RATE_LIMIT_RETRIES`] times.
     async fn send_with_retry(&self, build: impl Fn() -> Result<Request>) -> Result<Response> {
@@ -607,6 +648,7 @@ impl SlackApi {
     ) -> Result<Response> {
         let mut attempt = 0;
         loop {
+            self.wait_for_rate_limit_cooldown().await;
             let req = build()?;
             let capture = NET_LOG_ENABLED.load(Ordering::Relaxed);
             let meta =
@@ -641,11 +683,11 @@ impl SlackApi {
                 return Ok(resp);
             }
             let retry_after = retry_after(&resp);
+            self.note_rate_limit_cooldown(retry_after);
             if attempt >= MAX_RATE_LIMIT_RETRIES {
                 return Err(ApiError::RateLimited { retry_after });
             }
             attempt += 1;
-            tokio::time::sleep(retry_after).await;
         }
     }
 }
@@ -666,17 +708,111 @@ async fn decode_api_response<T: DeserializeOwned>(resp: Response) -> Result<ApiR
     }
 }
 
-/// `Retry-After` in seconds, defaulted when missing/unparseable and capped.
+/// `Retry-After` in seconds or IMF-fixdate HTTP-date, defaulted when missing/unparseable and
+/// clamped to `[MIN_RETRY_AFTER, MAX_RETRY_AFTER]`.
 fn retry_after(resp: &Response) -> Duration {
     parse_retry_after(resp.headers().get(RETRY_AFTER))
 }
 
-fn parse_retry_after(header: Option<&HeaderValue>) -> Duration {
-    header
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .map_or(DEFAULT_RETRY_AFTER, Duration::from_secs)
-        .min(MAX_RETRY_AFTER)
+pub(crate) fn parse_retry_after(header: Option<&HeaderValue>) -> Duration {
+    parse_retry_after_at(header, SystemTime::now())
+}
+
+fn parse_retry_after_at(header: Option<&HeaderValue>, now: SystemTime) -> Duration {
+    let Some(raw) = header.and_then(|v| v.to_str().ok()).map(str::trim) else {
+        return DEFAULT_RETRY_AFTER;
+    };
+    if let Ok(secs) = raw.parse::<u64>() {
+        return Duration::from_secs(secs).clamp(MIN_RETRY_AFTER, MAX_RETRY_AFTER);
+    }
+    if let Some(target) = parse_http_date(raw) {
+        let wait = target.duration_since(now).unwrap_or(Duration::ZERO);
+        return wait.clamp(MIN_RETRY_AFTER, MAX_RETRY_AFTER);
+    }
+    DEFAULT_RETRY_AFTER
+}
+
+/// Parses an RFC 9110 IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) into a UTC [`SystemTime`].
+fn parse_http_date(raw: &str) -> Option<SystemTime> {
+    let (dow, rest) = raw.trim().split_once(',')?;
+    if !matches!(
+        dow.trim(),
+        "Mon" | "Tue" | "Wed" | "Thu" | "Fri" | "Sat" | "Sun"
+    ) {
+        return None;
+    }
+    let mut parts = rest.split_ascii_whitespace();
+    let day: u32 = parts.next()?.parse().ok()?;
+    let month = match parts.next()? {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year_str = parts.next()?;
+    if year_str.len() != 4 {
+        return None;
+    }
+    let year: i64 = year_str.parse().ok()?;
+    if year < 1970 || day == 0 || day > days_in_month(year, month) {
+        return None;
+    }
+    let time_str = parts.next()?;
+    let tz = parts.next()?;
+    if !tz.eq_ignore_ascii_case("GMT") || parts.next().is_some() {
+        return None;
+    }
+    let mut hms = time_str.split(':');
+    let hour: u64 = hms.next()?.parse().ok()?;
+    let minute: u64 = hms.next()?.parse().ok()?;
+    let second: u64 = hms.next()?.parse().ok()?;
+    if hms.next().is_some() || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    if days < 0 {
+        return None;
+    }
+    let secs = (days as u64)
+        .checked_mul(86_400)?
+        .checked_add(hour * 3_600 + minute * 60 + second.min(59))?;
+    UNIX_EPOCH.checked_add(Duration::from_secs(secs))
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Days since the Unix epoch (`1970-01-01`) for a valid proleptic Gregorian date `(year, month, day)`.
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
 }
 
 fn status_error(status: StatusCode, body: &[u8]) -> ApiError {
@@ -916,16 +1052,10 @@ mod tests {
     }
 
     #[test]
-    fn retry_after_defaults_on_missing_or_invalid_and_clamps_to_max() {
+    fn retry_after_defaults_on_missing_or_invalid_and_clamps_to_bounds() {
         assert_eq!(parse_retry_after(None), Duration::from_secs(5));
         assert_eq!(
             parse_retry_after(Some(&HeaderValue::from_static("not-a-number"))),
-            Duration::from_secs(5)
-        );
-        assert_eq!(
-            parse_retry_after(Some(&HeaderValue::from_static(
-                "Wed, 21 Oct 2015 07:28:00 GMT"
-            ))),
             Duration::from_secs(5)
         );
         assert_eq!(
@@ -938,7 +1068,7 @@ mod tests {
         );
         assert_eq!(
             parse_retry_after(Some(&HeaderValue::from_static("0"))),
-            Duration::from_secs(0)
+            MIN_RETRY_AFTER
         );
         assert_eq!(
             parse_retry_after(Some(&HeaderValue::from_static("120"))),
@@ -948,6 +1078,143 @@ mod tests {
             parse_retry_after(Some(&HeaderValue::from_static("999999"))),
             MAX_RETRY_AFTER
         );
+
+        // RFC 9110 IMF-fixdate HTTP-date handling (deterministic anchor: Wed, 21 Oct 2015 07:28:00 GMT).
+        let anchor = UNIX_EPOCH + Duration::from_secs(1_445_412_480);
+        assert_eq!(
+            parse_http_date("Wed, 21 Oct 2015 07:28:00 GMT"),
+            Some(anchor)
+        );
+        // Past date and exact-now date both floor to MIN_RETRY_AFTER (>= 1s).
+        assert_eq!(
+            parse_retry_after(Some(&HeaderValue::from_static(
+                "Wed, 21 Oct 2015 07:28:00 GMT"
+            ))),
+            MIN_RETRY_AFTER
+        );
+        assert_eq!(
+            parse_retry_after_at(
+                Some(&HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT")),
+                anchor
+            ),
+            MIN_RETRY_AFTER
+        );
+        // Future HTTP-date computes exact remaining delay and clamps to MAX_RETRY_AFTER.
+        assert_eq!(
+            parse_retry_after_at(
+                Some(&HeaderValue::from_static("Wed, 21 Oct 2015 07:28:12 GMT")),
+                anchor
+            ),
+            Duration::from_secs(12)
+        );
+        assert_eq!(
+            parse_retry_after_at(
+                Some(&HeaderValue::from_static("Wed, 21 Oct 2015 07:35:00 GMT")),
+                anchor
+            ),
+            MAX_RETRY_AFTER
+        );
+        // Leap day parses validly while impossible dates or non-GMT zones fall back to default.
+        let leap_anchor = parse_http_date("Thu, 29 Feb 2024 12:00:00 GMT").expect("leap day");
+        assert_eq!(
+            parse_retry_after_at(
+                Some(&HeaderValue::from_static("Thu, 29 Feb 2024 12:00:09 GMT")),
+                leap_anchor
+            ),
+            Duration::from_secs(9)
+        );
+        for bad in [
+            "Thu, 29 Feb 2025 12:00:00 GMT",
+            "Wed, 32 Oct 2015 07:28:00 GMT",
+            "Wed, 21 Oct 2015 07:28:00 PST",
+            "Foo, 21 Oct 2015 07:28:00 GMT",
+            "Wed, 21 Oct 2015 24:00:00 GMT",
+        ] {
+            assert_eq!(
+                parse_retry_after_at(Some(&HeaderValue::from_static(bad)), anchor),
+                DEFAULT_RETRY_AFTER,
+                "malformed HTTP-date should fall back to default: {bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_rate_limit_cooldown_delays_concurrent_calls() {
+        install_default_crypto_provider();
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/api/first.call"))
+            .respond_with(wiremock::ResponseTemplate::new(429).insert_header("retry-after", "1"))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/api/first.call"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/api/second.call"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client");
+        let api = SlackApi::with_http_client(
+            http,
+            &format!("{}/api/", server.uri()),
+            "xoxc-test",
+            "xoxd-test",
+        )
+        .expect("api");
+        let api_clone = api.clone();
+
+        // Start a call that hits HTTP 429 (Retry-After: 1), wait until the shared cooldown is
+        // recorded, then issue a second call on a clone and confirm it waits out the cooldown.
+        let first_task = tokio::spawn(async move { api.call_ok("first.call", Vec::new()).await });
+        let cooldown_seen = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let active = api_clone
+                    .rate_limit_until
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_some();
+                if active {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            cooldown_seen.is_ok(),
+            "first 429 must record shared cooldown"
+        );
+
+        let second_started = Instant::now();
+        api_clone
+            .call_ok("second.call", Vec::new())
+            .await
+            .expect("second call succeeds after shared cooldown");
+        let second_elapsed = second_started.elapsed();
+        assert!(
+            second_elapsed >= Duration::from_millis(750),
+            "concurrent call on cloned SlackApi must wait out shared 429 cooldown (elapsed: {second_elapsed:?})"
+        );
+        first_task
+            .await
+            .expect("join first task")
+            .expect("first call succeeds on retry");
     }
 
     #[test]

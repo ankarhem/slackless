@@ -5,14 +5,17 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use reqwest::StatusCode;
+use reqwest::header::{HeaderValue, RETRY_AFTER};
 use tokio::io::AsyncWriteExt as _;
 use url::Url;
 
 use crate::client::{
-    DEFAULT_REQUEST_TIMEOUT, build_http_client, net_log_enabled, proxy_url, record_net_log,
+    DEFAULT_REQUEST_TIMEOUT, build_http_client, net_log_enabled, parse_retry_after, proxy_url,
+    record_net_log,
 };
 use crate::{ApiError, DownloadError, Result};
 
@@ -22,6 +25,13 @@ use crate::{ApiError, DownloadError, Result};
 const MAX_ASSET_BYTES: u64 = 32 * 1024 * 1024;
 /// Bytes [`stream_to_path`] writes between two progress reports.
 const PROGRESS_STEP: u64 = 256 * 1024;
+/// Bounded retries on HTTP 429 from public asset CDNs so throttled images recover smoothly
+/// without stalling forever.
+const MAX_ASSET_RATE_LIMIT_RETRIES: u32 = 2;
+/// Floor on a single asset 429 retry wait.
+const ASSET_RETRY_AFTER_MIN: Duration = Duration::from_secs(1);
+/// Cap on a single asset 429 retry wait.
+const ASSET_RETRY_AFTER_MAX: Duration = Duration::from_secs(10);
 
 /// Cheap to clone: the inner `reqwest::Client` is reference-counted.
 #[derive(Clone, Debug)]
@@ -89,45 +99,63 @@ impl AssetClient {
         stream_to_path(response, dest, max_bytes, on_progress).await
     }
 
-    /// GETs `url`, recording it in the net log; a non-2xx answer is [`ApiError::Status`].
+    /// GETs `url`, recording it in the net log; retries boundedly on HTTP 429 honoring
+    /// `Retry-After` (clamped to [`ASSET_RETRY_AFTER_MIN`]..=[`ASSET_RETRY_AFTER_MAX`]); any other
+    /// non-2xx answer is [`ApiError::Status`].
     async fn send_get(&self, url: &str) -> Result<reqwest::Response> {
         let parsed = Url::parse(url)?;
-        let started = net_log_enabled().then(Instant::now);
-        let response = match self.http.get(parsed.clone()).send().await {
-            Ok(resp) => {
-                if let Some(started) = started {
-                    record_net_log(
-                        "GET",
-                        &parsed,
-                        Some(resp.status().as_u16()),
-                        started.elapsed(),
-                        None,
-                    );
+        let mut attempt = 0;
+        loop {
+            let started = net_log_enabled().then(Instant::now);
+            let response = match self.http.get(parsed.clone()).send().await {
+                Ok(resp) => {
+                    if let Some(started) = started {
+                        record_net_log(
+                            "GET",
+                            &parsed,
+                            Some(resp.status().as_u16()),
+                            started.elapsed(),
+                            None,
+                        );
+                    }
+                    resp
                 }
-                resp
-            }
-            Err(err) => {
-                if let Some(started) = started {
-                    record_net_log(
-                        "GET",
-                        &parsed,
-                        None,
-                        started.elapsed(),
-                        Some(err.to_string()),
-                    );
+                Err(err) => {
+                    if let Some(started) = started {
+                        record_net_log(
+                            "GET",
+                            &parsed,
+                            None,
+                            started.elapsed(),
+                            Some(err.to_string()),
+                        );
+                    }
+                    return Err(err.into());
                 }
-                return Err(err.into());
+            };
+            let status = response.status();
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                let retry_after = asset_retry_after(response.headers().get(RETRY_AFTER));
+                if attempt >= MAX_ASSET_RATE_LIMIT_RETRIES {
+                    return Err(ApiError::RateLimited { retry_after });
+                }
+                attempt += 1;
+                tokio::time::sleep(retry_after).await;
+                continue;
             }
-        };
-        let status = response.status();
-        if !status.is_success() {
-            return Err(ApiError::Status {
-                status: status.as_u16(),
-                body: String::new(),
-            });
+            if !status.is_success() {
+                return Err(ApiError::Status {
+                    status: status.as_u16(),
+                    body: String::new(),
+                });
+            }
+            return Ok(response);
         }
-        Ok(response)
     }
+}
+
+fn asset_retry_after(header: Option<&HeaderValue>) -> Duration {
+    parse_retry_after(header).clamp(ASSET_RETRY_AFTER_MIN, ASSET_RETRY_AFTER_MAX)
 }
 
 /// A response body that fails with [`ApiError::BodyTooLarge`] as soon as it announces
@@ -493,5 +521,68 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn asset_retry_after_clamps_between_floor_and_cap() {
+        assert_eq!(
+            asset_retry_after(Some(&HeaderValue::from_static("0"))),
+            ASSET_RETRY_AFTER_MIN
+        );
+        assert_eq!(
+            asset_retry_after(Some(&HeaderValue::from_static("3"))),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            asset_retry_after(Some(&HeaderValue::from_static("60"))),
+            ASSET_RETRY_AFTER_MAX
+        );
+        assert_eq!(asset_retry_after(None), Duration::from_secs(5));
+        assert_eq!(
+            asset_retry_after(Some(&HeaderValue::from_static("not-a-date"))),
+            Duration::from_secs(5)
+        );
+    }
+
+    #[tokio::test]
+    async fn get_retries_http_429_and_recovers_or_returns_rate_limited() {
+        let server = MockServer::start().await;
+        Mock::given(path("/throttled.png"))
+            .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "0"))
+            .up_to_n_times(2)
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(path("/throttled.png"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"PNG!".to_vec()))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let total_attempts = u64::from(MAX_ASSET_RATE_LIMIT_RETRIES) + 1;
+        Mock::given(path("/always-429.png"))
+            .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "0"))
+            .expect(total_attempts)
+            .mount(&server)
+            .await;
+
+        let client = AssetClient::with_proxy(None).expect("asset client");
+        let recovered = client
+            .get(&format!("{}/throttled.png", server.uri()))
+            .await
+            .expect("asset get should recover after bounded 429 retries");
+        assert_eq!(recovered, b"PNG!");
+
+        let exhausted = client
+            .get(&format!("{}/always-429.png", server.uri()))
+            .await
+            .expect_err("persistent 429 must fail after bounded retries");
+        assert!(
+            matches!(
+                exhausted,
+                ApiError::RateLimited { retry_after } if retry_after == ASSET_RETRY_AFTER_MIN
+            ),
+            "expected RateLimited with floor wait, got {exhausted:?}"
+        );
     }
 }

@@ -11,7 +11,7 @@ use gpui_kit::gpui::{
 use slackless_core::huddle::{PdfDoc, PdfPageText, RenderedPdfBgra};
 
 use super::audio_player::fetch_cached_media;
-use super::downloads::active_fetcher;
+use super::downloads::fetcher_for_url;
 
 /// Maximum rendered PDF page textures kept in memory simultaneously across all open documents.
 const MAX_CACHED_PDF_PAGES: usize = 32;
@@ -347,7 +347,7 @@ pub fn request_pdf_inline_thumb(file_id: String, url: String, window: &mut Windo
             return;
         }
     }
-    let Some(fetcher) = active_fetcher(cx) else {
+    let Some(fetcher) = fetcher_for_url(&url, cx) else {
         return;
     };
     let owner_view = window.current_view();

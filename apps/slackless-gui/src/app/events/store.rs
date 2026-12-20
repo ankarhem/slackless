@@ -224,8 +224,14 @@ impl App {
         if let Some(state) = &self.huddle_state
             && self.huddle_owner == Some(self.workspace)
         {
-            state.update(cx, |state, cx| state.set_fixtures(fixtures, cx));
+            state.update(cx, |state, cx| state.set_fixtures(fixtures.clone(), cx));
         }
+        let team = self
+            .bridge
+            .team_id()
+            .or_else(|| fixtures.own_team_id())
+            .cloned();
+        crate::popout::update_fixtures_for_workspace(self.workspace, team.as_ref(), fixtures, cx);
     }
 
     /// Fast in-memory update pushing `self.ws.counts` (and updated per-conversation `last_read`
@@ -334,6 +340,11 @@ impl App {
                 .flat_map(|dm| dm.user.iter().chain(&dm.members).cloned()),
         );
         self.keep_or_pick_conversation(cx);
+        if (!self.fixtures.channels.is_empty() || !self.fixtures.dms.is_empty())
+            && let Some(url) = self.ws.pending_deep_link.take()
+        {
+            self.replay_pending_deep_link(&url, window, cx);
+        }
         self.sync_composer_placeholder(cx);
         self.sync_badge(cx);
         if self.page == MainPage::Unreads {

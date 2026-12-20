@@ -225,7 +225,7 @@ pub fn copy_image_to_clipboard_with_cache(
         }
         ImageSource::Resource(Resource::Uri(uri)) => {
             let fetch_url = original_url.unwrap_or_else(|| uri.to_string());
-            if let Some(fetcher) = super::active_fetcher(cx) {
+            if let Some(fetcher) = super::fetcher_for_url(&fetch_url, cx) {
                 let pending = fetcher.get(fetch_url);
                 window
                     .spawn(cx, async move |cx| {

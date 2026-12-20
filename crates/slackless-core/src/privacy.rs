@@ -73,6 +73,27 @@ pub fn strip_tracking_params(raw: &str) -> String {
     parsed.into()
 }
 
+/// Scan from the start of an `http://` or `https://` URL to its end delimiter, allowing balanced
+/// parentheses inside the URL (e.g. Wikipedia links) while excluding a trailing unbalanced `)`
+/// from surrounding prose or Markdown links.
+fn scan_url_end(after: &str) -> usize {
+    let mut paren_depth: usize = 0;
+    for (idx, c) in after.char_indices() {
+        if c.is_whitespace() || matches!(c, '<' | '>' | '|' | '"' | '\'') {
+            return idx;
+        }
+        if c == '(' {
+            paren_depth += 1;
+        } else if c == ')' {
+            if paren_depth == 0 {
+                return idx;
+            }
+            paren_depth -= 1;
+        }
+    }
+    after.len()
+}
+
 /// Strip tracking parameters from every `http://` or `https://` URL embedded in `text`.
 pub fn strip_tracking_params_in_text(text: &str) -> String {
     if !text.contains("http://") && !text.contains("https://") {
@@ -88,9 +109,7 @@ pub fn strip_tracking_params_in_text(text: &str) -> String {
     {
         out.push_str(&rest[..pos]);
         let after = &rest[pos..];
-        let end = after
-            .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '|' | '"' | '\'' | ')'))
-            .unwrap_or(after.len());
+        let end = scan_url_end(after);
         let candidate = &after[..end];
         // Keep trailing sentence punctuation (`.` / `,` / `;`) outside the URL.
         let trimmed = candidate.trim_end_matches(['.', ',', ';']);
@@ -254,31 +273,35 @@ pub fn detect_secrets(text: &str) -> Vec<SecretMatch> {
     });
 
     // 5. Database / cache URLs with embedded passwords (`scheme://user:pass@host`).
-    for scheme in [
-        "postgres://",
-        "postgresql://",
-        "mysql://",
-        "mongodb://",
-        "mongodb+srv://",
-        "redis://",
-        "rediss://",
-        "amqp://",
-        "amqps://",
-    ] {
-        let mut search_from = 0;
-        while let Some(rel) = text[search_from..].find(scheme) {
-            let start = search_from + rel;
-            let rest = &text[start..];
-            let end = rest
-                .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | ')'))
-                .unwrap_or(rest.len());
-            let candidate = rest[..end].trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']']);
-            if let Ok(parsed) = Url::parse(candidate)
-                && parsed.password().is_some_and(|p| !p.is_empty())
-            {
-                push_unique(&mut hits, "Database URL with password", candidate);
+    if text.contains("://") {
+        let lower = text.to_ascii_lowercase();
+        for scheme in [
+            "postgres://",
+            "postgresql://",
+            "mysql://",
+            "mongodb://",
+            "mongodb+srv://",
+            "redis://",
+            "rediss://",
+            "amqp://",
+            "amqps://",
+        ] {
+            let mut search_from = 0;
+            while let Some(rel) = lower[search_from..].find(scheme) {
+                let start = search_from + rel;
+                let rest = &text[start..];
+                let end = rest
+                    .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | ')'))
+                    .unwrap_or(rest.len());
+                let candidate =
+                    rest[..end].trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']']);
+                if let Ok(parsed) = Url::parse(candidate)
+                    && parsed.password().is_some_and(|p| !p.is_empty())
+                {
+                    push_unique(&mut hits, "Database URL with password", candidate);
+                }
+                search_from = start + scheme.len();
             }
-            search_from = start + scheme.len();
         }
     }
 
@@ -431,5 +454,81 @@ mod tests {
         // Short and multibyte secrets mask without panicking.
         assert_eq!(mask_secret("short"), "shor…");
         assert_eq!(mask_secret("åäöåäö1234567890"), "åäöåäö…7890");
+    }
+
+    #[test]
+    fn strip_tracking_params_in_text_tracks_balanced_parentheses() {
+        // Balanced parens in Wikipedia-style URLs must not truncate before `?utm_source=x`.
+        assert_eq!(
+            strip_tracking_params_in_text(
+                "https://en.wikipedia.org/wiki/Rust_(programming_language)?utm_source=x"
+            ),
+            "https://en.wikipedia.org/wiki/Rust_(programming_language)"
+        );
+        assert_eq!(
+            strip_tracking_params_in_text(
+                "See https://en.wikipedia.org/wiki/Rust_(programming_language)?utm_source=x&oldid=123#History."
+            ),
+            "See https://en.wikipedia.org/wiki/Rust_(programming_language)?oldid=123#History."
+        );
+        // Trailing unbalanced `)` from surrounding prose or Markdown links stays outside the URL.
+        assert_eq!(
+            strip_tracking_params_in_text("(see https://example.com/?utm_source=x)"),
+            "(see https://example.com/)"
+        );
+        assert_eq!(
+            strip_tracking_params_in_text(
+                "[Rust](https://en.wikipedia.org/wiki/Rust_(programming_language)?utm_source=x)"
+            ),
+            "[Rust](https://en.wikipedia.org/wiki/Rust_(programming_language))"
+        );
+        // Nested balanced parens inside prose with trailing sentence punctuation.
+        assert_eq!(
+            strip_tracking_params_in_text("(see https://example.com/a_(b_(c))?utm_source=x&id=1.)"),
+            "(see https://example.com/a_(b_(c))?id=1.)"
+        );
+        // Slack mrkdwn escaped link with balanced parens and `&amp;`.
+        assert_eq!(
+            strip_tracking_params_in_text(
+                "<https://en.wikipedia.org/wiki/Rust_(programming_language)?utm_source=x&amp;id=2|Rust>"
+            ),
+            "<https://en.wikipedia.org/wiki/Rust_(programming_language)?id=2|Rust>"
+        );
+    }
+
+    #[test]
+    fn detect_secrets_matches_database_url_schemes_case_insensitively() {
+        for raw in [
+            "POSTGRES://admin:supersecret@db.internal:5432/prod",
+            "PostgreSQL://admin:supersecret@db.internal:5432/prod",
+            "MYSQL://root:p4ssw0rd@mysql.local:3306/app",
+            "MongoDB://svc:secret123@mongo.local:27017/db",
+            "MongoDB+SRV://svc:secret123@cluster.example.net/db",
+            "REDIS://default:topsecret@cache.internal:6379/0",
+            "REDISS://default:topsecret@cache.internal:6380/0",
+            "AMQP://worker:rabbitpass@mq.internal:5672/vhost",
+            "AmQpS://worker:rabbitpass@mq.internal:5671/vhost",
+            "Hej åäö (POSTGRES://admin:supersecret@db.internal:5432/prod)!",
+        ] {
+            let hits = detect_secrets(raw);
+            assert_eq!(
+                hits.len(),
+                1,
+                "expected 1 database URL secret for {raw:?}, got {hits:?}"
+            );
+            assert_eq!(hits[0].kind, "Database URL with password");
+        }
+
+        // Uppercase DB URLs without a non-empty password remain benign.
+        for benign in [
+            "POSTGRES://readonly@localhost:5432/dev",
+            "POSTGRES://user:@localhost:5432/dev",
+            "REDIS://localhost:6379/0",
+        ] {
+            assert!(
+                detect_secrets(benign).is_empty(),
+                "unexpected secret match for {benign:?}"
+            );
+        }
     }
 }

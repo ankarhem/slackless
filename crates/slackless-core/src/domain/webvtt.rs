@@ -37,18 +37,43 @@ pub fn inline_clip_transcript(file: &File) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+/// Validate that `raw` is a trimmed `http://` or `https://` URL (case-insensitive) with a
+/// non-empty host component.
+fn valid_http_vtt_url(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let rest = if trimmed
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
+        &trimmed[8..]
+    } else if trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+    {
+        &trimmed[7..]
+    } else {
+        return None;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if host.is_empty() || host.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some(trimmed)
+}
+
 /// Optional WebVTT URL (`vtt` or `transcription.vtt`) for lazy transcript loading.
 pub fn clip_vtt_url(file: &File) -> Option<String> {
     file.extra
         .get("vtt")
         .and_then(|v| v.as_str())
+        .and_then(valid_http_vtt_url)
         .or_else(|| {
             file.extra
                 .get("transcription")
                 .and_then(|t| t.get("vtt"))
                 .and_then(|v| v.as_str())
+                .and_then(valid_http_vtt_url)
         })
-        .filter(|s| s.starts_with("http"))
         .map(ToOwned::to_owned)
 }
 
@@ -332,6 +357,78 @@ Second cue after an hour.
         // Non-http URL is ignored.
         file.extra.insert("vtt".into(), json!("file:///etc/passwd"));
         assert_eq!(clip_vtt_url(&file), None);
+    }
+
+    #[test]
+    fn clip_vtt_url_validates_http_urls_before_falling_back_to_transcription_vtt() {
+        let fallback = "https://files.slack.com/fallback.vtt";
+        for invalid_top_level in [
+            "",
+            "   ",
+            "http-not-a-url",
+            "https-not-a-url",
+            "http:files.slack.com/clip.vtt",
+            "http://",
+            "https://",
+            "https:///path-only.vtt",
+            "https://?query=only",
+            "https://#frag",
+            "https://   /clip.vtt",
+            "file:///etc/passwd",
+            "ftp://files.slack.com/clip.vtt",
+            "javascript:alert(1)",
+            "åäöåäöåäö",
+        ] {
+            let mut file = File::default();
+            file.extra.insert("vtt".into(), json!(invalid_top_level));
+            file.extra
+                .insert("transcription".into(), json!({ "vtt": fallback }));
+            assert_eq!(
+                clip_vtt_url(&file).as_deref(),
+                Some(fallback),
+                "invalid top-level vtt {invalid_top_level:?} must fall through to transcription.vtt"
+            );
+
+            // Without a valid fallback, the invalid URL returns None.
+            file.extra.remove("transcription");
+            assert_eq!(
+                clip_vtt_url(&file),
+                None,
+                "invalid standalone vtt {invalid_top_level:?} must be rejected"
+            );
+        }
+
+        // Invalid transcription.vtt is also rejected.
+        let mut bad_nested = File::default();
+        bad_nested.extra.insert("vtt".into(), json!(""));
+        bad_nested
+            .extra
+            .insert("transcription".into(), json!({ "vtt": "http-not-a-url" }));
+        assert_eq!(clip_vtt_url(&bad_nested), None);
+
+        // Case-insensitive HTTP/HTTPS schemes and surrounding whitespace are accepted, and a
+        // valid top-level `vtt` wins over `transcription.vtt`.
+        let mut valid_both = File::default();
+        valid_both
+            .extra
+            .insert("vtt".into(), json!("  HTTPS://cdn.slack.com/top.vtt  "));
+        valid_both
+            .extra
+            .insert("transcription".into(), json!({ "vtt": fallback }));
+        assert_eq!(
+            clip_vtt_url(&valid_both).as_deref(),
+            Some("HTTPS://cdn.slack.com/top.vtt")
+        );
+
+        let mut upper_http = File::default();
+        upper_http.extra.insert(
+            "transcription".into(),
+            json!({ "vtt": "HTTP://files.slack.com:8080/clip.vtt?sig=1" }),
+        );
+        assert_eq!(
+            clip_vtt_url(&upper_http).as_deref(),
+            Some("HTTP://files.slack.com:8080/clip.vtt?sig=1")
+        );
     }
 
     #[test]

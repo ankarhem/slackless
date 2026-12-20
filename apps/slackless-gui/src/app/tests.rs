@@ -1986,7 +1986,7 @@ fn should_notify_and_system_notification_dedup_cover_all_rules(cx: &mut gpui::Te
             let new_dm = ChannelId::from("D0NEW");
             let opener = plain_msg(&peer, "hi");
             app.message_posted(&new_dm, &opener, window, cx);
-            let tag = format!("msg:{new_dm}:{}", opener.ts);
+            let tag = format!("ws:{}:msg:{new_dm}:{}", app.workspace, opener.ts);
             assert!(
                 app.recent_notified_tags.iter().any(|(t, _)| *t == tag),
                 "a new DM's first message posts its banner"

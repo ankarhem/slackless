@@ -398,6 +398,33 @@ impl TestCoreHandle {
     }
 }
 
+/// RAII guard for a live workspace's entry in the process-wide multi-workspace media fetcher
+/// registry (`CoreHttp::register_workspace_fetcher`). Unregisters with its generation token on
+/// explicit shutdown or drop so a retiring bridge never evicts a newer live bridge for the same
+/// `team_id`.
+struct WorkspaceFetcherRegistration {
+    team_id: String,
+    token: u64,
+}
+
+impl WorkspaceFetcherRegistration {
+    fn register(team_id: &TeamId, fetcher: slackless_core::Fetcher) -> Self {
+        let team_id = team_id.as_str().to_owned();
+        let token = CoreHttp::register_workspace_fetcher(team_id.clone(), fetcher);
+        Self { team_id, token }
+    }
+
+    fn unregister(&self) {
+        CoreHttp::unregister_workspace_fetcher(&self.team_id, Some(self.token));
+    }
+}
+
+impl Drop for WorkspaceFetcherRegistration {
+    fn drop(&mut self) {
+        self.unregister();
+    }
+}
+
 pub struct CoreBridge {
     /// Live mode: forwards commands into the core's command loop. Fixture mode: `None`.
     commands: Option<UnboundedSender<Command>>,
@@ -413,6 +440,8 @@ pub struct CoreBridge {
     session: Option<Session>,
     /// Live mode: authenticated HTTP fetcher for remote images and file downloads.
     fetcher: Option<slackless_core::Fetcher>,
+    /// Live mode: registration of `fetcher` in the process-wide per-team routing table.
+    fetcher_reg: Option<WorkspaceFetcherRegistration>,
     /// Created by [`CoreBridge::start`], or lazily by [`CoreBridge::subscribe_in`] in fixture
     /// mode (where nothing will ever emit on it).
     hub: Option<Entity<EventHub>>,
@@ -431,6 +460,7 @@ impl CoreBridge {
             readers: Readers::default(),
             session: None,
             fetcher: None,
+            fetcher_reg: None,
             hub: None,
             media_hub: None,
         }
@@ -481,6 +511,7 @@ impl CoreBridge {
             readers: Readers::default(),
             session: Some(session),
             fetcher: None,
+            fetcher_reg: None,
             hub: Some(hub.clone()),
             media_hub: Some(media_hub.clone()),
         };
@@ -521,6 +552,7 @@ impl CoreBridge {
             fetcher,
             thread,
         } = handle.into_parts();
+        let fetcher_reg = WorkspaceFetcherRegistration::register(&session.team_id, fetcher.clone());
         let bridge = Self {
             commands: Some(commands),
             core_thread: Some(Arc::new(Mutex::new(Some(thread)))),
@@ -528,6 +560,7 @@ impl CoreBridge {
             readers,
             session: Some(session),
             fetcher: Some(fetcher),
+            fetcher_reg: Some(fetcher_reg),
             hub: Some(hub.clone()),
             media_hub: Some(media_hub.clone()),
         };
@@ -589,6 +622,9 @@ impl CoreBridge {
     /// Immediately enqueue [`Command::Shutdown`] on this workspace's core without blocking, so
     /// multi-workspace app quit can signal every core before joining any thread.
     pub fn send_shutdown(&self) {
+        if let Some(reg) = &self.fetcher_reg {
+            reg.unregister();
+        }
         if let Some(commands) = &self.commands {
             let _ = commands.unbounded_send(Command::Shutdown);
         }
@@ -2012,5 +2048,61 @@ mod tests {
                 .is_none()
         );
         assert!(CoreBridge::offline().history_sync_tail(&ch, 20).is_none());
+    }
+
+    #[test]
+    fn workspace_fetcher_registration_unregisters_on_shutdown_and_drop_without_evicting_newer() {
+        let team = TeamId::from("T0BRIDGEREG");
+        let url = format!("https://files.slack.com/files-pri/{team}-F1/shot.png");
+        let make_fetcher = |cookie: &str| {
+            let session = Session {
+                team_id: team.clone(),
+                user_id: UserId::from("U0ME"),
+                workspace_url: "https://acme.slack.com".into(),
+                xoxc_token: "xoxc-test".into(),
+                d_cookie: cookie.into(),
+            };
+            let store = Store::open_in_memory().expect("in-memory store");
+            let handle = Client::start_with_endpoints(
+                session,
+                store,
+                "http://127.0.0.1:1/api/",
+                "ws://127.0.0.1:1/",
+            )
+            .expect("start test core");
+            let fetcher = handle.fetcher();
+            let _ = handle.shutdown();
+            fetcher
+        };
+
+        assert!(CoreHttp::workspace_fetcher_for_url(&url).is_none());
+
+        let reg1 = WorkspaceFetcherRegistration::register(&team, make_fetcher("xoxd-first"));
+        assert_eq!(
+            CoreHttp::workspace_fetcher_for_url(&url)
+                .and_then(|f| f.file_cookie_header(&url))
+                .as_deref(),
+            Some("d=xoxd-first")
+        );
+
+        // A newer bridge for the same team takes over; shutting down and dropping the older
+        // bridge must leave the newer registration intact.
+        let reg2 = WorkspaceFetcherRegistration::register(&team, make_fetcher("xoxd-second"));
+        reg1.unregister();
+        drop(reg1);
+        assert_eq!(
+            CoreHttp::workspace_fetcher_for_url(&url)
+                .and_then(|f| f.file_cookie_header(&url))
+                .as_deref(),
+            Some("d=xoxd-second"),
+            "retiring older bridge must not evict newer registration for same team"
+        );
+
+        // Dropping the active registration clears it cleanly.
+        drop(reg2);
+        assert!(
+            CoreHttp::workspace_fetcher_for_url(&url).is_none(),
+            "dropping active bridge registration must remove team from routing table"
+        );
     }
 }

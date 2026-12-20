@@ -2,6 +2,17 @@
 
 use super::super::*;
 
+/// Outcome of resolving a deep link's target workspace.
+enum DeepLinkWorkspace {
+    /// Target workspace is active and hydrated (or sample mode), ready for immediate navigation.
+    Ready,
+    /// Target workspace is an unvisited live placeholder awaiting its initial snapshot;
+    /// the deep link was queued in `ws.pending_deep_link` and must not fall through.
+    Deferred,
+    /// Target workspace is not signed in (user already notified).
+    Missing,
+}
+
 impl App {
     /// A link in message text was activated. Slack resolves its own targets in-app:
     /// profiles, channels and threads open their panes, and Slack permalinks open the
@@ -121,10 +132,32 @@ impl App {
     /// Route a `slack://`, `https://app.slack.com/client/...`, or `https://*.slack.com/archives/...`
     /// deep link into the matching workspace, conversation, thread, message, file, or user profile
     /// (`F-SHELL-182..187`). Returns `true` when the URL was handled in-app (including when a clear
-    /// "Workspace not signed in" toast was surfaced for an unrecognized target workspace).
+    /// "Workspace not signed in" toast was surfaced for an unrecognized target workspace, or when
+    /// the target live workspace is an unvisited placeholder awaiting its initial snapshot).
     pub fn handle_deep_link(
         &mut self,
         url: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.handle_deep_link_inner(url, true, window, cx)
+    }
+
+    /// Replay a deferred deep link once its target live workspace snapshot has hydrated. Never
+    /// re-defers, preventing any re-queue loop if the target genuinely does not exist.
+    pub(in crate::app) fn replay_pending_deep_link(
+        &mut self,
+        url: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.handle_deep_link_inner(url, false, window, cx)
+    }
+
+    fn handle_deep_link_inner(
+        &mut self,
+        url: &str,
+        allow_defer: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -132,10 +165,11 @@ impl App {
         let Ok(link) = parse_deep_link(url) else {
             return false;
         };
+        let defer_url = allow_defer.then_some(url);
         match link {
             DeepLink::Slack(slack) => match slack.kind {
                 SlackLinkKind::Team { team_id } => {
-                    self.resolve_deep_link_workspace(Some(&team_id), None, None, window, cx);
+                    self.resolve_deep_link_workspace(Some(&team_id), None, None, None, window, cx);
                     true
                 }
                 SlackLinkKind::Channel {
@@ -145,12 +179,16 @@ impl App {
                     thread_ts,
                 } => {
                     let ch = ChannelId::from(channel_id.as_str());
-                    if !self.resolve_deep_link_workspace(
-                        team_id.as_deref(),
-                        None,
-                        Some(&ch),
-                        window,
-                        cx,
+                    if !matches!(
+                        self.resolve_deep_link_workspace(
+                            team_id.as_deref(),
+                            None,
+                            Some(&ch),
+                            defer_url,
+                            window,
+                            cx,
+                        ),
+                        DeepLinkWorkspace::Ready
                     ) {
                         return true;
                     }
@@ -164,12 +202,16 @@ impl App {
                 }
                 SlackLinkKind::User { user_id, team_id } => {
                     let domain = slack.extra.get("workspace_domain").map(String::as_str);
-                    if !self.resolve_deep_link_workspace(
-                        team_id.as_deref(),
-                        domain,
-                        None,
-                        window,
-                        cx,
+                    if !matches!(
+                        self.resolve_deep_link_workspace(
+                            team_id.as_deref(),
+                            domain,
+                            None,
+                            defer_url,
+                            window,
+                            cx,
+                        ),
+                        DeepLinkWorkspace::Ready
                     ) {
                         return true;
                     }
@@ -178,8 +220,17 @@ impl App {
                     true
                 }
                 SlackLinkKind::File { file_id, team_id } => {
-                    if !self.resolve_deep_link_workspace(team_id.as_deref(), None, None, window, cx)
-                    {
+                    if !matches!(
+                        self.resolve_deep_link_workspace(
+                            team_id.as_deref(),
+                            None,
+                            None,
+                            defer_url,
+                            window,
+                            cx,
+                        ),
+                        DeepLinkWorkspace::Ready
+                    ) {
                         return true;
                     }
                     self.navigate_file_target(&file_id, window, cx);
@@ -192,12 +243,17 @@ impl App {
                             !t.starts_with('U') && !t.starts_with('W') && !t.starts_with('F')
                         })
                         .map(ChannelId::from);
-                    if !self.resolve_deep_link_workspace(
-                        team_id.as_deref(),
-                        None,
-                        ch_hint.as_ref(),
-                        window,
-                        cx,
+                    let open_defer = target_id.is_some().then_some(()).and(defer_url);
+                    if !matches!(
+                        self.resolve_deep_link_workspace(
+                            team_id.as_deref(),
+                            None,
+                            ch_hint.as_ref(),
+                            open_defer,
+                            window,
+                            cx,
+                        ),
+                        DeepLinkWorkspace::Ready
                     ) {
                         return true;
                     }
@@ -244,12 +300,17 @@ impl App {
             },
             DeepLink::WebClient(web) => {
                 let ch_opt = web.channel_id.as_deref().map(ChannelId::from);
-                if !self.resolve_deep_link_workspace(
-                    web.team_id.as_deref(),
-                    web.workspace_domain.as_deref(),
-                    ch_opt.as_ref(),
-                    window,
-                    cx,
+                let web_defer = ch_opt.is_some().then_some(()).and(defer_url);
+                if !matches!(
+                    self.resolve_deep_link_workspace(
+                        web.team_id.as_deref(),
+                        web.workspace_domain.as_deref(),
+                        ch_opt.as_ref(),
+                        web_defer,
+                        window,
+                        cx,
+                    ),
+                    DeepLinkWorkspace::Ready
                 ) {
                     return true;
                 }
@@ -269,12 +330,16 @@ impl App {
                 ..
             } => {
                 let ch = ChannelId::from(channel_id.as_str());
-                if !self.resolve_deep_link_workspace(
-                    team_id.as_deref(),
-                    None,
-                    Some(&ch),
-                    window,
-                    cx,
+                if !matches!(
+                    self.resolve_deep_link_workspace(
+                        team_id.as_deref(),
+                        None,
+                        Some(&ch),
+                        defer_url,
+                        window,
+                        cx,
+                    ),
+                    DeepLinkWorkspace::Ready
                 ) {
                     return true;
                 }
@@ -298,12 +363,16 @@ impl App {
                 tab,
                 ..
             } => {
-                if !self.resolve_deep_link_workspace(
-                    team_id.as_deref(),
-                    workspace_domain.as_deref(),
-                    None,
-                    window,
-                    cx,
+                if !matches!(
+                    self.resolve_deep_link_workspace(
+                        team_id.as_deref(),
+                        workspace_domain.as_deref(),
+                        None,
+                        defer_url,
+                        window,
+                        cx,
+                    ),
+                    DeepLinkWorkspace::Ready
                 ) {
                     return true;
                 }
@@ -337,16 +406,18 @@ impl App {
     }
 
     /// Resolve the target workspace for a deep link by `team_id` or `<domain>.slack.com` subdomain.
-    /// Switches to the matching workspace when signed in; returns `false` and surfaces a clear
-    /// toast when the target workspace is not signed in.
+    /// Switches to the matching workspace when signed in; defers when the target is an unvisited
+    /// live placeholder awaiting its initial snapshot; returns [`DeepLinkWorkspace::Missing`] and
+    /// surfaces a clear toast when the target workspace is not signed in.
     fn resolve_deep_link_workspace(
         &mut self,
         team_id: Option<&str>,
         workspace_domain: Option<&str>,
         fallback_channel: Option<&ChannelId>,
+        defer_url: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) -> DeepLinkWorkspace {
         if let Some(tid) = team_id {
             let idx = (self.slots.iter())
                 .position(|slot| slot.team.id.as_str().eq_ignore_ascii_case(tid));
@@ -354,7 +425,15 @@ impl App {
                 if ix != self.workspace {
                     self.switch_workspace(ix, window, cx);
                 }
-                return true;
+                if let Some(url) = defer_url
+                    && !self.fixtures.sample
+                    && self.fixtures.channels.is_empty()
+                    && self.fixtures.dms.is_empty()
+                {
+                    self.ws.pending_deep_link = Some(url.to_owned());
+                    return DeepLinkWorkspace::Deferred;
+                }
+                return DeepLinkWorkspace::Ready;
             }
             notify(
                 "Workspace not signed in",
@@ -362,7 +441,7 @@ impl App {
                 window,
                 cx,
             );
-            return false;
+            return DeepLinkWorkspace::Missing;
         }
         if let Some(domain) = workspace_domain {
             let idx = self.slots.iter().position(|slot| {
@@ -372,12 +451,20 @@ impl App {
                 if ix != self.workspace {
                     self.switch_workspace(ix, window, cx);
                 }
-                return true;
+                if let Some(url) = defer_url
+                    && !self.fixtures.sample
+                    && self.fixtures.channels.is_empty()
+                    && self.fixtures.dms.is_empty()
+                {
+                    self.ws.pending_deep_link = Some(url.to_owned());
+                    return DeepLinkWorkspace::Deferred;
+                }
+                return DeepLinkWorkspace::Ready;
             }
             // If no workspace domain matched, still allow permalinks whose channel exists in the
             // active workspace (e.g. fixture/offline mode or workspaces with unpopulated domains).
             if fallback_channel.is_some_and(|ch| self.fixtures.conversation(ch).is_some()) {
-                return true;
+                return DeepLinkWorkspace::Ready;
             }
             notify(
                 "Workspace not signed in",
@@ -385,9 +472,18 @@ impl App {
                 window,
                 cx,
             );
-            return false;
+            return DeepLinkWorkspace::Missing;
         }
-        true
+        if let Some(url) = defer_url
+            && !self.fixtures.sample
+            && self.fixtures.channels.is_empty()
+            && self.fixtures.dms.is_empty()
+            && matches!(self.ws.reload, Some(Reload::Full))
+        {
+            self.ws.pending_deep_link = Some(url.to_owned());
+            return DeepLinkWorkspace::Deferred;
+        }
+        DeepLinkWorkspace::Ready
     }
 
     /// Select `channel` and jump to an exact thread reply, thread root, or message timestamp.
@@ -902,6 +998,168 @@ mod tests {
                 let url = format!("https://acme.slack.com/archives/{}", other.as_str());
                 app.open_link(LinkTarget::Url(url.into()), window, cx);
                 assert_eq!(app.channel, other);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn deep_link_to_unvisited_live_workspace_defers_until_snapshot_hydrates_and_never_loops(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::{App, ChannelId, CoreBridge, RELOAD_DEBOUNCE};
+        use gpui_kit::base::Root;
+        use gpui_kit::component::WindowExt as _;
+        use slackless_core::SharedStore;
+        use slackless_core::auth::Session;
+        use slackless_core::store::Store;
+        use slackless_core::types::{Conversation, Team, TeamId, UserId};
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+        use std::rc::Rc;
+        use std::sync::{Arc, Mutex};
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let make_bridge =
+            |tid: &str, domain: &str, channels: &[(&str, &str)], cx: &mut gpui::App| {
+                let mut store = Store::open_in_memory().expect("in-memory store");
+                let team_id = TeamId::from(tid);
+                let team = Team {
+                    id: team_id.clone(),
+                    name: domain.to_owned(),
+                    domain: domain.to_owned(),
+                    ..Default::default()
+                };
+                store.upsert_team(&team_id, &team).expect("upsert team");
+                for &(cid, cname) in channels {
+                    store
+                        .upsert_conversation(
+                            &team_id,
+                            &Conversation {
+                                id: ChannelId::from(cid),
+                                name: Some(cname.to_owned()),
+                                is_channel: true,
+                                is_member: true,
+                                ..Default::default()
+                            },
+                        )
+                        .expect("upsert channel");
+                }
+                let shared: SharedStore = Arc::new(Mutex::new(store));
+                let session = Session {
+                    team_id,
+                    user_id: UserId::from("U0ME"),
+                    workspace_url: format!("https://{domain}.slack.com"),
+                    xoxc_token: "xoxc-test".into(),
+                    d_cookie: "xoxd-test".into(),
+                };
+                (CoreBridge::test_harness(session, shared, cx).0, team)
+            };
+
+        let ((b0, t0), (b1, t1), (b2, t2), (b3, t3)) = cx.update(|cx| {
+            (
+                make_bridge("T0ALPHA", "alpha", &[("C0GEN", "general")], cx),
+                make_bridge(
+                    "T1BETA",
+                    "beta",
+                    &[("C1GEN", "general"), ("C1TARGET", "releases")],
+                    cx,
+                ),
+                make_bridge("T2GAMMA", "gamma", &[("C2REAL", "general")], cx),
+                make_bridge("T3DELTA", "delta", &[("C3TARGET", "ops")], cx),
+            )
+        });
+        let mut fx0 = b0.snapshot(&HashMap::new()).expect("snapshot ws0");
+        fx0.set_rail_workspaces(vec![t0, t1, t2, t3]);
+        let fx0 = Arc::new(fx0);
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new_multi(fx0, vec![b0, b1, b2, b3], window, cx);
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted App");
+        vcx.run_until_parked();
+
+        // 1. Deep link targeting unvisited live workspace 1 (by domain) queues pending_deep_link
+        //    instead of falling through or toasting "Conversation not found", then navigates
+        //    cleanly once reload_snapshot hydrates.
+        let url_beta = "https://beta.slack.com/archives/C1TARGET/p1700000001000100";
+        vcx.update(|window, cx| {
+            let before_notifs = window.notifications(cx).len();
+            app.update(cx, |a, cx| {
+                assert!(
+                    a.handle_deep_link(url_beta, window, cx),
+                    "deep link to unvisited live workspace must be handled in-app"
+                );
+                assert_eq!(a.workspace, 1);
+                assert!(a.fixtures.channels.is_empty() && a.fixtures.dms.is_empty());
+                assert_eq!(a.ws.pending_deep_link.as_deref(), Some(url_beta));
+            });
+            assert_eq!(
+                window.notifications(cx).len(),
+                before_notifs,
+                "deferring on placeholder workspace must not toast 'Conversation not found'"
+            );
+        });
+        vcx.executor().advance_clock(RELOAD_DEBOUNCE);
+        vcx.run_until_parked();
+        vcx.read(|cx| {
+            let a = app.read(cx);
+            assert_eq!(a.workspace, 1);
+            assert_eq!(a.ws.pending_deep_link, None);
+            assert_eq!(
+                a.channel,
+                ChannelId::from("C1TARGET"),
+                "replayed deep link must navigate to the target channel once hydrated"
+            );
+        });
+
+        // 2. Deep link targeting a non-existent channel in unvisited workspace 2 replays ONCE
+        //    after hydration, surfaces "Conversation not found", and never re-queues.
+        let url_missing = "slack://channel?team=T2GAMMA&id=C2MISSING";
+        let notifs_before_missing = vcx.update(|window, cx| {
+            let before = window.notifications(cx).len();
+            app.update(cx, |a, cx| {
+                assert!(a.handle_deep_link(url_missing, window, cx));
+                assert_eq!(a.workspace, 2);
+                assert_eq!(a.ws.pending_deep_link.as_deref(), Some(url_missing));
+            });
+            assert_eq!(window.notifications(cx).len(), before);
+            before
+        });
+        vcx.executor().advance_clock(RELOAD_DEBOUNCE);
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let a = app.read(cx);
+            assert_eq!(a.workspace, 2);
+            assert_eq!(
+                a.ws.pending_deep_link, None,
+                "missing target after hydration must never re-queue"
+            );
+            assert!(
+                window.notifications(cx).len() > notifs_before_missing,
+                "missing target after hydration must surface 'Conversation not found'"
+            );
+        });
+
+        // 3. Manual workspace switch before hydration clears pending_deep_link cleanly.
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                assert!(
+                    a.handle_deep_link("slack://channel?team=T3DELTA&id=C3TARGET", window, cx,)
+                );
+                assert_eq!(a.workspace, 3);
+                assert!(a.ws.pending_deep_link.is_some());
+                a.switch_workspace(0, window, cx);
+                assert_eq!(a.workspace, 0);
+                assert_eq!(a.ws.pending_deep_link, None);
+                assert_eq!(a.slots[3].state.pending_deep_link, None);
             });
         });
     }

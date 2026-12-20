@@ -100,6 +100,7 @@ impl SelectOptions {
 /// Parameters for [`dropdown`].
 pub(in crate::blockkit) struct DropdownSpec {
     pub(in crate::blockkit) key: String,
+    pub(in crate::blockkit) block_id: String,
     pub(in crate::blockkit) label: String,
     pub(in crate::blockkit) icon: Option<IconName>,
     pub(in crate::blockkit) options: SelectOptions,
@@ -384,6 +385,7 @@ pub(in crate::blockkit) fn select(
         cx,
     );
     let base = action_base(element, block);
+    let block_id = resolve_block_id(Some(block), element, &key, kcx.ts);
     let confirm = element.get("confirm").filter(|v| v.is_object()).cloned();
 
     if is_multi {
@@ -406,8 +408,13 @@ pub(in crate::blockkit) fn select(
                 let resolved = Rc::new(options.menu_options());
                 for (text, value) in resolved.iter() {
                     let is_on = selected_set.contains(value);
-                    let (kit, key, value, text_s) =
-                        (kit.clone(), key.clone(), value.clone(), text.clone());
+                    let (kit, key, block_id, value, text_s) = (
+                        kit.clone(),
+                        key.clone(),
+                        block_id.clone(),
+                        value.clone(),
+                        text.clone(),
+                    );
                     let (initial, base, kind, all_opts, on_action, confirm) = (
                         initial.clone(),
                         base.clone(),
@@ -419,8 +426,13 @@ pub(in crate::blockkit) fn select(
                     menu = menu.item(PopupMenuItem::new(text.clone()).checked(is_on).on_click(
                         move |_, window, cx| {
                             cx.stop_propagation();
-                            let (kit, key, value, text_s) =
-                                (kit.clone(), key.clone(), value.clone(), text_s.clone());
+                            let (kit, key, block_id, value, text_s) = (
+                                kit.clone(),
+                                key.clone(),
+                                block_id.clone(),
+                                value.clone(),
+                                text_s.clone(),
+                            );
                             let (initial, base, kind, all_opts, on_action) = (
                                 initial.clone(),
                                 base.clone(),
@@ -439,9 +451,7 @@ pub(in crate::blockkit) fn select(
                                             set.remove(&value);
                                         }
                                         let next = set.clone();
-                                        if let Some(block_id) = key.split('/').nth(1) {
-                                            state.clear_block_error(block_id);
-                                        }
+                                        state.clear_block_error(&block_id);
                                         cx.notify();
                                         next
                                     })
@@ -519,6 +529,7 @@ pub(in crate::blockkit) fn select(
     dropdown(
         DropdownSpec {
             key,
+            block_id,
             label,
             icon: None,
             options,
@@ -553,6 +564,7 @@ pub(in crate::blockkit) fn dropdown(
 ) -> impl IntoElement {
     let DropdownSpec {
         key,
+        block_id,
         label,
         icon,
         options,
@@ -573,7 +585,13 @@ pub(in crate::blockkit) fn dropdown(
         .dropdown_menu(move |mut menu, _, _| {
             let resolved = options.menu_options();
             for (text, value) in resolved {
-                let (kit, key, value, text_s) = (kit.clone(), key.clone(), value, text.clone());
+                let (kit, key, block_id, value, text_s) = (
+                    kit.clone(),
+                    key.clone(),
+                    block_id.clone(),
+                    value,
+                    text.clone(),
+                );
                 let (on_action, build, confirm) =
                     (on_action.clone(), build_action.clone(), confirm.clone());
                 let detail = format!("selected \u{201C}{text}\u{201D}");
@@ -582,12 +600,17 @@ pub(in crate::blockkit) fn dropdown(
                         .checked(selected.as_ref() == Some(&value))
                         .on_click(move |_, window, cx| {
                             cx.stop_propagation();
-                            let (kit, key, value, text_s) =
-                                (kit.clone(), key.clone(), value.clone(), text_s.clone());
+                            let (kit, key, block_id, value, text_s) = (
+                                kit.clone(),
+                                key.clone(),
+                                block_id.clone(),
+                                value.clone(),
+                                text_s.clone(),
+                            );
                             let (on_action, build, detail) =
                                 (on_action.clone(), build.clone(), detail.clone());
                             maybe_confirm(confirm.as_ref(), window, cx, move |window, cx| {
-                                set_choice(kit.as_ref(), &key, &value, cx);
+                                set_choice_for_block(kit.as_ref(), &key, &block_id, &value, cx);
                                 let payload = build(&text_s, &value);
                                 dispatch_action(
                                     payload,
@@ -655,6 +678,7 @@ pub(in crate::blockkit) fn checkboxes(
         .and_then(|kit| kit.read(cx).checked.get(&key).cloned())
         .unwrap_or_else(|| initial.clone());
     let base = action_base(element, block);
+    let block_id = resolve_block_id(Some(block), element, &key, kcx.ts);
     let confirm = element.get("confirm").filter(|v| v.is_object()).cloned();
     let all_options = Rc::new(options(element));
     let rich = rich_options(element);
@@ -666,9 +690,10 @@ pub(in crate::blockkit) fn checkboxes(
             description,
         } = opt;
         let is_checked = checked.contains(&value);
-        let (kit, key, initial, confirm) = (
+        let (kit, key, block_id, initial, confirm) = (
             kcx.kit.cloned(),
             key.clone(),
+            block_id.clone(),
             initial.clone(),
             confirm.clone(),
         );
@@ -691,9 +716,10 @@ pub(in crate::blockkit) fn checkboxes(
             .on_click(move |now: &bool, window, cx| {
                 cx.stop_propagation();
                 let now = *now;
-                let (kit, key, initial, value, text) = (
+                let (kit, key, block_id, initial, value, text) = (
                     kit.clone(),
                     key.clone(),
+                    block_id.clone(),
                     initial.clone(),
                     value.clone(),
                     text.clone(),
@@ -712,9 +738,7 @@ pub(in crate::blockkit) fn checkboxes(
                                 set.remove(&value);
                             }
                             let next = set.clone();
-                            if let Some(block_id) = key.split('/').nth(1) {
-                                state.clear_block_error(block_id);
-                            }
+                            state.clear_block_error(&block_id);
                             cx.notify();
                             next
                         })
@@ -785,6 +809,7 @@ pub(in crate::blockkit) fn radios(
             .map(str::to_owned)
     });
     let base = action_base(element, block);
+    let block_id = resolve_block_id(Some(block), element, &key, kcx.ts);
     let confirm = element.get("confirm").filter(|v| v.is_object()).cloned();
     v_flex()
         .gap_1p5()
@@ -796,9 +821,10 @@ pub(in crate::blockkit) fn radios(
                 description,
             } = opt;
             let checked = selected.as_ref() == Some(&value);
-            let (kit, key, base, on_action, attachment, confirm) = (
+            let (kit, key, block_id, base, on_action, attachment, confirm) = (
                 kcx.kit.cloned(),
                 key.clone(),
+                block_id.clone(),
                 base.clone(),
                 kcx.on_action.clone(),
                 kcx.attachment,
@@ -819,16 +845,17 @@ pub(in crate::blockkit) fn radios(
                 .checked(checked)
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
-                    let (kit, key, value, text, base, on_action) = (
+                    let (kit, key, block_id, value, text, base, on_action) = (
                         kit.clone(),
                         key.clone(),
+                        block_id.clone(),
                         value.clone(),
                         text.clone(),
                         base.clone(),
                         on_action.clone(),
                     );
                     maybe_confirm(confirm.as_ref(), window, cx, move |window, cx| {
-                        set_choice(kit.as_ref(), &key, &value, cx);
+                        set_choice_for_block(kit.as_ref(), &key, &block_id, &value, cx);
                         let mut payload = base.clone();
                         payload["selected_option"] = serde_json::json!({
                             "text": { "type": "plain_text", "text": text },

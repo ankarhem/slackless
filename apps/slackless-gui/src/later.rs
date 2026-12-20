@@ -765,20 +765,36 @@ impl LaterView {
     }
 
     /// Replace `workspace`'s saved list with live items fetched from Slack (`saved.list`),
-    /// keeping `fired` flags only for reminders whose `due` timestamp did not move forward.
+    /// keeping `fired` flags only for reminders whose `due` timestamp did not move forward,
+    /// and preserving `fired = false` for already-tracked unfired reminders even if their
+    /// `due` timestamp passed before `take_due` ran.
     pub fn replace_live(
         &mut self,
         workspace: usize,
-        mut incoming: Vec<LaterItem>,
+        incoming: Vec<LaterItem>,
         cx: &mut Context<Self>,
     ) {
-        let now = now_secs();
-        let already_fired: std::collections::HashMap<(ChannelId, Ts), Option<u64>> = self
-            .items
-            .iter()
-            .filter(|item| item.workspace == workspace && item.fired)
-            .map(|item| ((item.channel.clone(), item.ts.clone()), item.due))
-            .collect();
+        self.replace_live_at(workspace, incoming, now_secs(), cx);
+    }
+
+    fn replace_live_at(
+        &mut self,
+        workspace: usize,
+        mut incoming: Vec<LaterItem>,
+        now: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let existing_reminders: std::collections::HashMap<(ChannelId, Ts), (Option<u64>, bool)> =
+            self.items
+                .iter()
+                .filter(|item| item.workspace == workspace && !item.is_personal_todo())
+                .map(|item| {
+                    (
+                        (item.channel.clone(), item.ts.clone()),
+                        (item.due, item.fired),
+                    )
+                })
+                .collect();
         let mut moved_to_todos: HashSet<(ChannelId, Ts)> = self
             .items
             .iter()
@@ -791,12 +807,11 @@ impl LaterView {
         for item in &mut incoming {
             item.workspace = workspace;
             let key = (item.channel.clone(), item.ts.clone());
-            let same_fired_due = already_fired
-                .get(&key)
-                .is_some_and(|prev_due| *prev_due == item.due);
-            if same_fired_due || item.due.is_some_and(|due| due <= now) {
-                item.fired = true;
-            }
+            let prev = existing_reminders.get(&key).copied();
+            let same_fired_due =
+                prev.is_some_and(|(prev_due, fired)| fired && prev_due == item.due);
+            let was_unfired = prev.is_some_and(|(prev_due, fired)| !fired && prev_due.is_some());
+            item.fired = same_fired_due || (!was_unfired && item.due.is_some_and(|due| due <= now));
             if moved_to_todos.contains(&key) {
                 item.is_todo = true;
             }
@@ -3749,5 +3764,118 @@ mod tests {
                 "switching tab must reset scroll position to top"
             );
         });
+    }
+
+    #[gpui::test]
+    fn replace_live_preserves_unfired_due_reminders_while_suppressing_cold_overdue(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let view = cx.update(LaterView::new);
+        let ch = ChannelId::from("C0LATER");
+        let ts_tracked = Ts::from("1700090001.000100");
+        let ts_cold = Ts::from("1700090002.000100");
+        let ts_resched = Ts::from("1700090003.000100");
+
+        let mk_item = |ts: &Ts, due: Option<u64>| LaterItem {
+            workspace: 0,
+            channel: ch.clone(),
+            ts: ts.clone(),
+            label: "#general".into(),
+            author: "Ada".into(),
+            text: "Follow up".into(),
+            state: LaterState::InProgress,
+            due,
+            fired: false,
+            is_todo: false,
+            file: None,
+        };
+
+        // 1. Cold initial load at t=1_000:
+        //    - `ts_tracked` is in the future (`due = 1_010`) -> unfired (`fired == false`).
+        //    - `ts_cold` is already historically overdue (`due = 500`) -> suppressed (`fired == true`).
+        //    - `ts_resched` is in the future (`due = 1_020`) -> unfired (`fired == false`).
+        view.update(cx, |v, cx| {
+            v.replace_live_at(
+                0,
+                vec![
+                    mk_item(&ts_tracked, Some(1_010)),
+                    mk_item(&ts_cold, Some(500)),
+                    mk_item(&ts_resched, Some(1_020)),
+                ],
+                1_000,
+                cx,
+            );
+        });
+        view.read_with(cx, |v, _| {
+            let tracked = v
+                .items
+                .iter()
+                .find(|i| i.ts == ts_tracked)
+                .expect("tracked item");
+            assert!(!tracked.fired, "future reminder starts unfired");
+            let cold = v.items.iter().find(|i| i.ts == ts_cold).expect("cold item");
+            assert!(
+                cold.fired,
+                "cold initial load with historical overdue item must start fired"
+            );
+        });
+
+        // 2. Time advances to t=1_015 (past `ts_tracked`'s due=1_010) and `saved.list` refreshes
+        //    BEFORE `take_due` runs: `ts_tracked` was already tracked as unfired, so
+        //    `replace_live` MUST keep `fired = false` and `take_due(1_015)` MUST return it.
+        view.update(cx, |v, cx| {
+            v.replace_live_at(
+                0,
+                vec![
+                    mk_item(&ts_tracked, Some(1_010)),
+                    mk_item(&ts_cold, Some(500)),
+                    mk_item(&ts_resched, Some(1_050)), // edited to a later future time
+                ],
+                1_015,
+                cx,
+            );
+        });
+        let due = view.update(cx, |v, cx| v.take_due(1_015, cx));
+        assert_eq!(
+            due.iter().map(|i| &i.ts).collect::<Vec<_>>(),
+            vec![&ts_tracked],
+            "tracked unfired reminder whose due passed before replace_live must still fire"
+        );
+
+        // 3. Subsequent `replace_live` with same due after firing must NOT re-arm `ts_tracked`,
+        //    while rescheduling `ts_tracked` to a future time DOES re-arm it.
+        view.update(cx, |v, cx| {
+            v.replace_live_at(
+                0,
+                vec![
+                    mk_item(&ts_tracked, Some(1_010)),
+                    mk_item(&ts_resched, Some(1_050)),
+                ],
+                1_020,
+                cx,
+            );
+        });
+        assert!(
+            view.update(cx, |v, cx| v.take_due(1_020, cx)).is_empty(),
+            "already-fired reminder with unchanged due must not double-fire"
+        );
+
+        view.update(cx, |v, cx| {
+            v.replace_live_at(
+                0,
+                vec![
+                    mk_item(&ts_tracked, Some(2_000)),
+                    mk_item(&ts_resched, Some(1_050)),
+                ],
+                1_025,
+                cx,
+            );
+        });
+        let due_future = view.update(cx, |v, cx| v.take_due(2_000, cx));
+        assert_eq!(
+            due_future.len(),
+            2,
+            "rescheduled future reminder and edited future reminder must both fire at t=2_000"
+        );
     }
 }

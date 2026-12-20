@@ -222,8 +222,7 @@ use self::demo::demo;
 pub(crate) use self::dialogs::profile::detect_locked_profile_fields;
 use self::helpers::{
     broadcast_kind, first_conversation, forget_failure, is_catchup_notification_tag,
-    is_suspicious_url, mentions_me, parse_notification_target, parse_permalink,
-    sync_launch_at_login,
+    is_suspicious_url, parse_notification_target, parse_permalink, sync_launch_at_login,
 };
 pub(crate) use self::messaging::{
     MessageSurface, MessageTarget, broadcast_autocomplete_hint, broadcast_guard, confirm_broadcast,
@@ -368,6 +367,12 @@ pub(super) struct WorkspaceState {
     pub(super) active_huddles: HashMap<ChannelId, Vec<UserId>>,
     /// Live mode: latest RTM websocket connection state (drives the offline/reconnecting banner).
     pub(super) connection: Option<slackless_core::rtm::ConnectionState>,
+    /// Live mode: non-`None` when Slack rejected the saved session (`Event::AuthExpired`); drives
+    /// the high-priority re-authentication banner and clears once `ConnectionState::Connected` lands.
+    pub(super) auth_expired: Option<String>,
+    /// Live mode: deep-link URL queued while switching into an unvisited placeholder workspace
+    /// awaiting its initial snapshot hydration (`Reload::Full`), replayed once conversations load.
+    pub(super) pending_deep_link: Option<String>,
     /// Live mode: outgoing mutations buffered while offline, waiting to flush on reconnect.
     pub(super) offline_queued: usize,
     /// Live mode: offline mutations that failed to flush and await user Retry or Discard.

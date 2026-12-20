@@ -388,10 +388,21 @@ impl App {
             Event::AuthExpired(error) => {
                 self.activity
                     .update(cx, |view, cx| view.clear_all_pending_settings(cx));
+                let first_transition = self.ws.auth_expired.is_none();
+                self.ws.auth_expired = Some(error.clone());
+                if first_transition {
+                    notify(
+                        "Slack session expired",
+                        "Your Slack session expired. Sign in again to reconnect.",
+                        window,
+                        cx,
+                    );
+                }
                 tracing::warn!(
                     error = %error,
                     "Slack rejected the saved session; sign in again with `slackless-gui --sign-in`"
                 );
+                cx.notify();
             }
             Event::CommandFailed { command, error }
                 if command == "subscriptions.thread.getView" =>
@@ -682,6 +693,12 @@ impl App {
                     self.ws.connection,
                     Some(slackless_core::rtm::ConnectionState::Connected { .. })
                 );
+                if matches!(
+                    state,
+                    slackless_core::rtm::ConnectionState::Connected { .. }
+                ) {
+                    self.ws.auth_expired = None;
+                }
                 let was_offline = self.is_connection_offline();
                 // Keep the workspace visibly offline across repeated RTM dial retries so
                 // `is_connection_offline()`, `ThreadPanel`, and the connection banner never flip
@@ -743,6 +760,21 @@ impl App {
                         })
                         .detach();
                     }
+                    if self.thread_visible()
+                        && let Some((thread_channel, thread_ts)) =
+                            self.thread.read(cx).open_thread()
+                    {
+                        self.bridge.send(MessagingCommand::OpenThread {
+                            channel: thread_channel,
+                            thread_ts,
+                        });
+                    }
+                    let team = self
+                        .bridge
+                        .team_id()
+                        .or_else(|| self.fixtures.own_team_id())
+                        .cloned();
+                    crate::popout::resync_on_reconnect(self.workspace, team.as_ref(), cx);
                 } else if offline
                     && !was_offline
                     && !self.fixtures.sample
@@ -1155,6 +1187,12 @@ impl App {
             | MainPage::Compose
             | MainPage::Files => {}
         }
+        let team = self
+            .bridge
+            .team_id()
+            .or_else(|| self.fixtures.own_team_id())
+            .cloned();
+        crate::popout::notify_workspace_popouts(self.workspace, team.as_ref(), cx);
     }
 
     fn on_counts_event(
@@ -2947,6 +2985,201 @@ mod tests {
         assert!(
             sidebar_notifies.get() >= 1,
             "rolling back Sidebar::joined must notify Sidebar"
+        );
+    }
+
+    #[gpui_kit::gpui::test]
+    fn reconnect_resyncs_open_thread_panel_and_workspace_popouts(cx: &mut gpui::TestAppContext) {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+        use std::rc::Rc;
+        use std::sync::{Arc, Mutex, PoisonError};
+
+        use gpui_kit::base::Root;
+        use slackless_core::auth::Session;
+        use slackless_core::rtm::ConnectionState;
+        use slackless_core::store::Store;
+        use slackless_core::types::{ChannelId, Conversation, Team, TeamId, Ts, UserId};
+        use slackless_core::{ChannelCommand, Command, Event, MessagingCommand, SharedStore};
+
+        use super::{App, CoreBridge};
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let ch = ChannelId::from("C0GEN");
+        let popout_ch = ChannelId::from("C0POP");
+        let thread_root = Ts::from("1700000001.000100");
+        let team_id = TeamId::from("T0RECON");
+        let (bridge, handle) = cx.update(|cx| {
+            let mut store = Store::open_in_memory().expect("in-memory store");
+            store
+                .upsert_team(
+                    &team_id,
+                    &Team {
+                        id: team_id.clone(),
+                        name: "Recon".into(),
+                        domain: "recon".into(),
+                        ..Default::default()
+                    },
+                )
+                .expect("upsert team");
+            for (id, name) in [(&ch, "general"), (&popout_ch, "popout")] {
+                store
+                    .upsert_conversation(
+                        &team_id,
+                        &Conversation {
+                            id: id.clone(),
+                            name: Some(name.into()),
+                            is_channel: true,
+                            is_member: true,
+                            ..Default::default()
+                        },
+                    )
+                    .expect("upsert channel");
+            }
+            let shared: SharedStore = Arc::new(Mutex::new(store));
+            let session = Session {
+                team_id: team_id.clone(),
+                user_id: UserId::from("U0ME"),
+                workspace_url: "https://recon.slack.com".into(),
+                xoxc_token: "xoxc-test".into(),
+                d_cookie: "xoxd-test".into(),
+            };
+            CoreBridge::test_harness(session, shared, cx)
+        });
+
+        let fx = Arc::new(bridge.snapshot(&HashMap::new()).expect("snapshot"));
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let fx_for_app = Arc::clone(&fx);
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new_multi(fx_for_app, vec![bridge], window, cx);
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted App");
+        vcx.run_until_parked();
+
+        // Open the Thread right pane in the main window.
+        vcx.update(|_, cx| {
+            app.update(cx, |a, cx| {
+                a.open_thread(ch.clone(), thread_root.clone(), cx);
+                assert!(a.right_pane.is_thread());
+            });
+        });
+
+        // Mount one Conversation popout belonging to workspace 0 (reconnected) and one belonging to
+        // a different workspace (must NOT be resynced).
+        let ws0_cmds: Arc<Mutex<Vec<Command>>> = Arc::new(Mutex::new(Vec::new()));
+        let ws0_cmds_in = Arc::clone(&ws0_cmds);
+        let other_cmds: Arc<Mutex<Vec<Command>>> = Arc::new(Mutex::new(Vec::new()));
+        let other_cmds_in = Arc::clone(&other_cmds);
+        let popout_ch_in = popout_ch.clone();
+        let team_in = team_id.clone();
+        let fx_ws0 = Arc::clone(&fx);
+        let fx_other = Arc::clone(&fx);
+        let later_weak = vcx.read(|cx| app.read(cx).later.downgrade());
+        vcx.update(|_, cx| {
+            crate::popout::open_popout(
+                crate::popout::PopoutRequest {
+                    kind: crate::popout::PopoutKind::Conversation {
+                        channel: popout_ch_in,
+                        on_jump: Rc::new(|_, _, _, _| {}),
+                    },
+                    title: "# popout".into(),
+                    fixtures: fx_ws0,
+                    store: None,
+                    team: Some(team_in),
+                    send: Arc::new(move |cmd| {
+                        ws0_cmds_in
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .push(cmd);
+                    }),
+                    later_sync: Some((later_weak, 0)),
+                    display_id: None,
+                },
+                cx,
+            )
+            .detach();
+            crate::popout::open_popout(
+                crate::popout::PopoutRequest {
+                    kind: crate::popout::PopoutKind::Conversation {
+                        channel: ChannelId::from("C9OTHER"),
+                        on_jump: Rc::new(|_, _, _, _| {}),
+                    },
+                    title: "# other".into(),
+                    fixtures: fx_other,
+                    store: None,
+                    team: Some(TeamId::from("T9OTHER")),
+                    send: Arc::new(move |cmd| {
+                        other_cmds_in
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .push(cmd);
+                    }),
+                    later_sync: None,
+                    display_id: None,
+                },
+                cx,
+            )
+            .detach();
+        });
+        vcx.run_until_parked();
+        let _ = handle.drain_commands();
+
+        // Simulate disconnect -> reconnect Connected event.
+        vcx.update(|_, cx| {
+            handle.emit(
+                Event::Connection(ConnectionState::Reconnecting {
+                    attempt: 1,
+                    delay: std::time::Duration::from_secs(1),
+                    reason: "network drop".into(),
+                }),
+                cx,
+            );
+            handle.emit(
+                Event::Connection(ConnectionState::Connected {
+                    fast_reconnect: false,
+                }),
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+
+        let cmds = handle.drain_commands();
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                Command::Messaging(MessagingCommand::OpenThread {
+                    channel,
+                    thread_ts,
+                }) if *channel == ch && *thread_ts == thread_root
+            )),
+            "Connected reconnect with RightPane::Thread open must dispatch OpenThread: {cmds:?}"
+        );
+        let got_ws0 = ws0_cmds
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert!(
+            got_ws0.iter().any(|c| matches!(
+                c,
+                Command::Channel(ChannelCommand::FetchLatestHistory(c)) if *c == popout_ch
+            )),
+            "Connected reconnect must trigger FetchLatestHistory on open workspace popout: {got_ws0:?}"
+        );
+        let got_other = other_cmds
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert!(
+            got_other.is_empty(),
+            "Connected reconnect must NOT resync popouts belonging to a different workspace: {got_other:?}"
         );
     }
 }

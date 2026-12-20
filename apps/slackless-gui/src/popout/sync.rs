@@ -2,10 +2,11 @@
 //! popped-out secondary windows.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use gpui_kit::gpui::{App, Context, px};
-use slackless_core::MessagingCommand;
 use slackless_core::types::{Message, Ts};
+use slackless_core::{ChannelCommand, MessagingCommand};
 
 use crate::fixtures::Fixtures;
 
@@ -180,6 +181,69 @@ impl PopoutWindow {
             }
             .into(),
         );
+    }
+
+    /// Re-fetch latest history or thread replies from Slack after an RTM reconnect so open
+    /// popouts do not stay stale across offline gaps or laptop sleep.
+    pub(crate) fn resync_on_reconnect(&mut self, cx: &mut Context<Self>) {
+        if self.fixtures.sample {
+            return;
+        }
+        match &self.kind {
+            PopoutKind::Conversation { channel, .. } => {
+                (self.send)(ChannelCommand::FetchLatestHistory(channel.clone()).into());
+            }
+            PopoutKind::Thread {
+                channel, thread_ts, ..
+            } => {
+                (self.send)(
+                    MessagingCommand::OpenThread {
+                        channel: channel.clone(),
+                        thread_ts: thread_ts.clone(),
+                    }
+                    .into(),
+                );
+            }
+            PopoutKind::Huddle { .. } => {
+                if self.huddle_drawer == Some(HuddleDrawer::Thread)
+                    && let Some((channel, Some(root_ts))) = self.huddle_thread_target(cx)
+                {
+                    self.huddle_thread_fetched = Some(root_ts.clone());
+                    (self.send)(
+                        MessagingCommand::OpenThread {
+                            channel,
+                            thread_ts: root_ts,
+                        }
+                        .into(),
+                    );
+                }
+            }
+            PopoutKind::Activity { .. }
+            | PopoutKind::Later { .. }
+            | PopoutKind::Canvas { .. }
+            | PopoutKind::Files { .. } => {}
+        }
+    }
+
+    /// Push a refreshed [`Fixtures`] snapshot (newly resolved users, emoji, bots, presence, and
+    /// channels) into this popout window and its interactive child entities.
+    pub(crate) fn update_fixtures(&mut self, fixtures: Arc<Fixtures>, cx: &mut Context<Self>) {
+        self.fixtures = fixtures.clone();
+        self.body_cache.borrow_mut().clear();
+        if let Some(composer) = &self.composer {
+            composer.update(cx, |c, cx| c.set_fixtures(fixtures.clone(), cx));
+        }
+        if let Some(picker) = &self.emoji_picker {
+            picker.update(cx, |p, cx| p.set_fixtures(fixtures.clone(), cx));
+        }
+        if let Some(viewer) = &self.image_viewer {
+            viewer.update(cx, |v, cx| v.set_fixtures(fixtures, cx));
+        }
+        let count = self.list_state.item_count();
+        if count > 0 {
+            self.list_state.remeasure_items(0..count);
+        }
+        cx.notify();
     }
 }
 

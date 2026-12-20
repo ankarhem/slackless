@@ -30,8 +30,16 @@ pub fn disable_downloads(cx: &mut App) {
 }
 
 /// Clone the active authenticated [`Fetcher`] if signed in.
-pub(crate) fn active_fetcher(cx: &App) -> Option<Fetcher> {
+fn active_fetcher(cx: &App) -> Option<Fetcher> {
     cx.try_global::<Downloader>().map(|d| d.0.clone())
+}
+
+/// Resolve the authenticated [`Fetcher`] for `url`: when `url` is a Slack private file URL whose
+/// embedded `team_id` matches a live registered workspace, route through that workspace's fetcher
+/// (so pop-out windows and multi-workspace media/downloads never use another workspace's cookie);
+/// otherwise fall back to the active workspace's [`Downloader`].
+pub(crate) fn fetcher_for_url(url: &str, cx: &App) -> Option<Fetcher> {
+    super::http::workspace_fetcher_for_url(url).or_else(|| active_fetcher(cx))
 }
 
 /// Fetch `url` through the core's client (live mode; `None` with nothing to fetch with).
@@ -39,7 +47,7 @@ pub fn fetch(
     url: String,
     cx: &App,
 ) -> Option<impl Future<Output = Result<Vec<u8>, String>> + Send + 'static + use<>> {
-    let body = cx.try_global::<Downloader>()?.0.get(url);
+    let body = fetcher_for_url(&url, cx)?.get(url);
     Some(async move { body.await.map(Vec::from) })
 }
 
@@ -388,7 +396,7 @@ pub fn download(url: String, name: String, window: &mut Window, cx: &mut App) {
         download_as(url, name, window, cx);
         return;
     }
-    let Some(fetcher) = active_fetcher(cx) else {
+    let Some(fetcher) = fetcher_for_url(&url, cx) else {
         crate::actions::notify(
             "Download",
             "Downloads need a signed-in workspace.",
@@ -411,7 +419,14 @@ pub fn download_all(items: Vec<(String, String)>, window: &mut Window, cx: &mut 
         }
         return;
     }
-    let Some(fetcher) = active_fetcher(cx) else {
+    let resolved: Vec<(Fetcher, String, String)> = items
+        .into_iter()
+        .filter_map(|(url, name)| {
+            let fetcher = fetcher_for_url(&url, cx)?;
+            Some((fetcher, url, name))
+        })
+        .collect();
+    if resolved.is_empty() {
         crate::actions::notify(
             "Download",
             "Downloads need a signed-in workspace.",
@@ -419,7 +434,7 @@ pub fn download_all(items: Vec<(String, String)>, window: &mut Window, cx: &mut 
             cx,
         );
         return;
-    };
+    }
     let ask_each_time = cx
         .try_global::<DownloadRegistry>()
         .is_some_and(|reg| reg.ask_each_time);
@@ -439,15 +454,8 @@ pub fn download_all(items: Vec<(String, String)>, window: &mut Window, cx: &mut 
                     return;
                 };
                 let _ = cx.update(|window, cx| {
-                    for (url, name) in items {
-                        start_download_to_dir(
-                            fetcher.clone(),
-                            url,
-                            name,
-                            Some(dir.clone()),
-                            window,
-                            cx,
-                        );
+                    for (fetcher, url, name) in resolved {
+                        start_download_to_dir(fetcher, url, name, Some(dir.clone()), window, cx);
                     }
                 });
             })
@@ -455,14 +463,14 @@ pub fn download_all(items: Vec<(String, String)>, window: &mut Window, cx: &mut 
         return;
     }
     let dir = effective_download_dir(cx);
-    for (url, name) in items {
-        start_download_to_dir(fetcher.clone(), url, name, dir.clone(), window, cx);
+    for (fetcher, url, name) in resolved {
+        start_download_to_dir(fetcher, url, name, dir.clone(), window, cx);
     }
 }
 
 /// Prompt for a destination path ("Save as…"), then download `url` directly to that path.
 pub fn download_as(url: String, name: String, window: &mut Window, cx: &mut App) {
-    let Some(fetcher) = active_fetcher(cx) else {
+    let Some(fetcher) = fetcher_for_url(&url, cx) else {
         crate::actions::notify(
             "Save as",
             "Downloads need a signed-in workspace.",
@@ -964,5 +972,77 @@ mod tests {
             );
             set_ask_download_location(false, cx);
         });
+    }
+
+    #[gpui::test]
+    fn fetcher_for_url_routes_to_owning_workspace_even_when_other_workspace_or_offline_active(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let make_fetcher = |team: &str, cookie: &str| {
+            let session = slackless_core::auth::Session {
+                team_id: slackless_core::types::TeamId::from(team),
+                user_id: slackless_core::types::UserId::from("U0DL"),
+                workspace_url: "https://acme.slack.com".into(),
+                xoxc_token: "xoxc-test".into(),
+                d_cookie: cookie.into(),
+            };
+            let store = slackless_core::store::Store::open_in_memory().expect("store");
+            let handle = slackless_core::Client::start_with_endpoints(
+                session,
+                store,
+                "http://127.0.0.1:1/api/",
+                "ws://127.0.0.1:1/",
+            )
+            .expect("start core");
+            let fetcher = handle.fetcher();
+            let _ = handle.shutdown();
+            fetcher
+        };
+
+        let team_a = "T0DLA1";
+        let team_b = "T0DLB2";
+        let fetcher_a = make_fetcher(team_a, "xoxd-dl-a");
+        let fetcher_b = make_fetcher(team_b, "xoxd-dl-b");
+        let url_a = format!("https://files.slack.com/files-pri/{team_a}-F1/report.pdf");
+        let url_b = format!("https://files.slack.com/files-pri/{team_b}-F2/spec.pdf");
+        let url_other = "https://files.slack.com/files-pri/T0DLOTHER-F3/other.pdf";
+
+        let tok_a = super::super::http::register_workspace_fetcher(team_a.to_owned(), fetcher_a);
+
+        cx.update(|cx| {
+            // Active workspace is B, while A is registered in the workspace fetcher table.
+            enable_downloads(fetcher_b, cx);
+
+            let picked_a = fetcher_for_url(&url_a, cx).expect("team A download fetcher");
+            assert_eq!(
+                picked_a.file_cookie_header(&url_a).as_deref(),
+                Some("d=xoxd-dl-a")
+            );
+            let picked_b = fetcher_for_url(&url_b, cx).expect("team B fallback fetcher");
+            assert_eq!(
+                picked_b.file_cookie_header(&url_b).as_deref(),
+                Some("d=xoxd-dl-b")
+            );
+            let picked_other = fetcher_for_url(url_other, cx).expect("active fallback fetcher");
+            assert_eq!(
+                picked_other.file_cookie_header(url_other).as_deref(),
+                Some("d=xoxd-dl-b")
+            );
+
+            // Switching to an offline workspace clears Downloader, yet team A's pop-out download
+            // still resolves via its registered live fetcher while unregistered URLs return None.
+            disable_downloads(cx);
+            let offline_a = fetcher_for_url(&url_a, cx).expect("live team A while offline");
+            assert_eq!(
+                offline_a.file_cookie_header(&url_a).as_deref(),
+                Some("d=xoxd-dl-a")
+            );
+            assert!(
+                fetcher_for_url(url_other, cx).is_none(),
+                "unregistered team must never borrow another workspace's cookie while offline"
+            );
+        });
+
+        super::super::http::unregister_workspace_fetcher(team_a, Some(tok_a));
     }
 }

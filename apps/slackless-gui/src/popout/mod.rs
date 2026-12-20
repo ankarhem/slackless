@@ -227,6 +227,121 @@ fn call_info_hub(cx: &mut App) -> Entity<CallInfoChannel> {
     hub
 }
 
+/// Tracks every live [`PopoutWindow`] by its window handle and weak entity so the main window can
+/// resync popouts on RTM reconnect, push fresh [`Fixtures`], and close workspace-pinned popouts
+/// when a workspace signs out.
+#[derive(Default)]
+struct PopoutRegistry {
+    entries: Vec<(gpui_kit::gpui::AnyWindowHandle, WeakEntity<PopoutWindow>)>,
+}
+
+impl Global for PopoutRegistry {}
+
+fn register_popout(
+    handle: gpui_kit::gpui::AnyWindowHandle,
+    entity: WeakEntity<PopoutWindow>,
+    cx: &mut App,
+) {
+    let registry = cx.default_global::<PopoutRegistry>();
+    registry
+        .entries
+        .retain(|(h, w)| *h != handle && w.upgrade().is_some());
+    registry.entries.push((handle, entity));
+}
+
+fn unregister_popout(win_id: gpui_kit::gpui::WindowId, cx: &mut App) {
+    if cx.try_global::<PopoutRegistry>().is_none() {
+        return;
+    }
+    let registry = cx.default_global::<PopoutRegistry>();
+    registry
+        .entries
+        .retain(|(h, w)| h.window_id() != win_id && w.upgrade().is_some());
+}
+
+fn live_popouts(cx: &mut App) -> Vec<(gpui_kit::gpui::AnyWindowHandle, Entity<PopoutWindow>)> {
+    if cx.try_global::<PopoutRegistry>().is_none() {
+        return Vec::new();
+    }
+    let registry = cx.default_global::<PopoutRegistry>();
+    let mut live = Vec::with_capacity(registry.entries.len());
+    registry.entries.retain(|(handle, weak)| {
+        if let Some(entity) = weak.upgrade() {
+            live.push((*handle, entity));
+            true
+        } else {
+            false
+        }
+    });
+    live
+}
+
+/// Resync all open workspace-pinned popout windows belonging to `(workspace, team)` after an RTM
+/// reconnect.
+pub(crate) fn resync_on_reconnect(workspace: usize, team: Option<&TeamId>, cx: &mut App) {
+    for (_, popout) in live_popouts(cx) {
+        if popout.read(cx).belongs_to_workspace(workspace, team) {
+            popout.update(cx, |win, cx| win.resync_on_reconnect(cx));
+        }
+    }
+}
+
+/// Close all workspace-pinned popout windows belonging to a signed-out workspace.
+pub(crate) fn close_popouts_for_workspace(workspace: usize, team: Option<&TeamId>, cx: &mut App) {
+    let to_close: Vec<gpui_kit::gpui::AnyWindowHandle> = live_popouts(cx)
+        .into_iter()
+        .filter_map(|(handle, popout)| {
+            popout
+                .read(cx)
+                .belongs_to_workspace(workspace, team)
+                .then_some(handle)
+        })
+        .collect();
+    for handle in to_close {
+        let win_id = handle.window_id();
+        unregister_popout(win_id, cx);
+        let _ = handle.update(cx, |_, window, cx| {
+            crate::media::stop_inline_video_for_window(win_id, cx);
+            crate::media::stop_inline_audio_for_window(win_id, cx);
+            window.remove_window();
+        });
+    }
+}
+
+/// Push fresh [`Fixtures`] (newly resolved users, emoji, bots, channels, presence) to every open
+/// popout window belonging to `(workspace, team)` as well as active-following popouts (`Activity`,
+/// `Later`, `Files`).
+pub(crate) fn update_fixtures_for_workspace(
+    workspace: usize,
+    team: Option<&TeamId>,
+    fixtures: Arc<Fixtures>,
+    cx: &mut App,
+) {
+    for (_, popout) in live_popouts(cx) {
+        let matches = {
+            let win = popout.read(cx);
+            win.is_active_following() || win.belongs_to_workspace(workspace, team)
+        };
+        if matches {
+            popout.update(cx, |win, cx| win.update_fixtures(fixtures.clone(), cx));
+        }
+    }
+}
+
+/// Repaint open popout windows belonging to `(workspace, team)` after in-place shared fixture
+/// updates (`Event::Presence`, `Event::BotProfileLoaded`).
+pub(crate) fn notify_workspace_popouts(workspace: usize, team: Option<&TeamId>, cx: &mut App) {
+    for (_, popout) in live_popouts(cx) {
+        let matches = {
+            let win = popout.read(cx);
+            win.is_active_following() || win.belongs_to_workspace(workspace, team)
+        };
+        if matches {
+            popout.update(cx, |_, cx| cx.notify());
+        }
+    }
+}
+
 static CASCADE_STEP: AtomicUsize = AtomicUsize::new(0);
 
 /// The huddle's channel and explicit thread root, read from its [`HuddleState`].
@@ -629,8 +744,10 @@ impl PopoutWindow {
         let is_huddle = matches!(&kind, PopoutKind::Huddle { .. });
         let interactive = has_composer || is_huddle;
         let mut subscriptions = Vec::new();
-        let win_id = window.window_handle().window_id();
+        let win_handle = window.window_handle();
+        let win_id = win_handle.window_id();
         let weak_close = cx.weak_entity();
+        register_popout(win_handle, weak_close.clone(), cx);
         window.on_window_should_close(cx, move |window, cx| {
             let _ = weak_close.update(cx, |this, cx| {
                 this.close_image_viewer(window, cx);
@@ -640,6 +757,7 @@ impl PopoutWindow {
             true
         });
         cx.on_release(move |this: &mut PopoutWindow, cx| {
+            unregister_popout(win_id, cx);
             this.image_viewer = None;
             this._viewer_sub = None;
             this.body_cache.borrow_mut().clear();
@@ -1156,6 +1274,30 @@ impl PopoutWindow {
         }
         cache.insert(msg.ts.clone(), Rc::clone(&rc));
         rc
+    }
+
+    fn effective_team_id(&self) -> Option<TeamId> {
+        self.team
+            .clone()
+            .or_else(|| self.fixtures.own_team_id().cloned())
+    }
+
+    fn is_active_following(&self) -> bool {
+        matches!(
+            self.kind,
+            PopoutKind::Activity { .. } | PopoutKind::Later { .. } | PopoutKind::Files { .. }
+        )
+    }
+
+    fn belongs_to_workspace(&self, workspace: usize, team: Option<&TeamId>) -> bool {
+        if self.is_active_following() {
+            return false;
+        }
+        if let Some((_, ws)) = self.later_sync {
+            return ws == workspace;
+        }
+        team.filter(|t| !t.as_str().is_empty())
+            .is_some_and(|t| self.effective_team_id().as_ref() == Some(t))
     }
 
     /// Whether this window shows `channel`'s stored messages: its conversation or thread, or
@@ -2486,6 +2628,179 @@ mod close_cleanup_tests {
             assert!(
                 notify_count.get() > before_non_height,
                 "non-height DisplayPrefs toggle (clock_24h, display_names_only, underline_links) must still notify PopoutWindow"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn popout_resync_on_reconnect_and_update_fixtures_propagate_live_updates(
+        cx: &mut TestAppContext,
+    ) {
+        use std::cell::{Cell, RefCell};
+        use std::sync::PoisonError;
+
+        use slackless_core::types::{Profile, User, UserId};
+        use slackless_core::{ChannelCommand, MessagingCommand};
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let mut base = crate::fixtures::load();
+        base.sample = false;
+        let team = TeamId::from("T0LIVE");
+        let ch = ChannelId::from("C0ENG");
+        let thread_ts = Ts::from("1700000001.000100");
+        let fixtures = Arc::new(base);
+
+        let conv_cmds: Arc<Mutex<Vec<Command>>> = Arc::new(Mutex::new(Vec::new()));
+        let conv_cmds_in = Arc::clone(&conv_cmds);
+        let conv_slot: Rc<RefCell<Option<Entity<PopoutWindow>>>> = Rc::new(RefCell::new(None));
+        let conv_slot_in = Rc::clone(&conv_slot);
+        let conv_fx = Arc::clone(&fixtures);
+        let conv_ch = ch.clone();
+        let conv_team = team.clone();
+        let _conv_win = cx.add_window(move |window, cx| {
+            let win = cx.new(|cx| {
+                PopoutWindow::new(
+                    PopoutRequest {
+                        kind: PopoutKind::Conversation {
+                            channel: conv_ch,
+                            on_jump: Rc::new(|_, _, _, _| {}),
+                        },
+                        title: "# engineering".to_owned(),
+                        fixtures: conv_fx,
+                        store: None,
+                        team: Some(conv_team),
+                        send: Arc::new(move |cmd| {
+                            conv_cmds_in
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .push(cmd);
+                        }),
+                        later_sync: None,
+                        display_id: None,
+                    },
+                    window,
+                    cx,
+                )
+            });
+            *conv_slot_in.borrow_mut() = Some(win.clone());
+            gpui_kit::component::Root::new(win, window, cx)
+        });
+        let conv_popout = conv_slot.borrow_mut().take().expect("conversation popout");
+
+        let thread_cmds: Arc<Mutex<Vec<Command>>> = Arc::new(Mutex::new(Vec::new()));
+        let thread_cmds_in = Arc::clone(&thread_cmds);
+        let thread_slot: Rc<RefCell<Option<Entity<PopoutWindow>>>> = Rc::new(RefCell::new(None));
+        let thread_slot_in = Rc::clone(&thread_slot);
+        let thread_fx = Arc::clone(&fixtures);
+        let thread_ch = ch.clone();
+        let thread_root = thread_ts.clone();
+        let thread_team = team.clone();
+        let _thread_win = cx.add_window(move |window, cx| {
+            let win = cx.new(|cx| {
+                PopoutWindow::new(
+                    PopoutRequest {
+                        kind: PopoutKind::Thread {
+                            channel: thread_ch,
+                            thread_ts: thread_root,
+                            on_jump: Rc::new(|_, _, _, _| {}),
+                        },
+                        title: "Thread in #engineering".to_owned(),
+                        fixtures: thread_fx,
+                        store: None,
+                        team: Some(thread_team),
+                        send: Arc::new(move |cmd| {
+                            thread_cmds_in
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .push(cmd);
+                        }),
+                        later_sync: None,
+                        display_id: None,
+                    },
+                    window,
+                    cx,
+                )
+            });
+            *thread_slot_in.borrow_mut() = Some(win.clone());
+            gpui_kit::component::Root::new(win, window, cx)
+        });
+        let thread_popout = thread_slot.borrow_mut().take().expect("thread popout");
+
+        // 1. Reconnect resync dispatches FetchLatestHistory for Conversation and OpenThread for Thread.
+        cx.update(|cx| {
+            resync_on_reconnect(0, Some(&team), cx);
+        });
+        let got_conv = conv_cmds
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert!(
+            got_conv.iter().any(|c| matches!(
+                c,
+                Command::Channel(ChannelCommand::FetchLatestHistory(c)) if *c == ch
+            )),
+            "conversation popout must dispatch FetchLatestHistory on reconnect: {got_conv:?}"
+        );
+        let got_thread = thread_cmds
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert!(
+            got_thread.iter().any(|c| matches!(
+                c,
+                Command::Messaging(MessagingCommand::OpenThread {
+                    channel,
+                    thread_ts: ts,
+                }) if *channel == ch && *ts == thread_ts
+            )),
+            "thread popout must dispatch OpenThread on reconnect: {got_thread:?}"
+        );
+
+        // 2. update_fixtures propagates newly resolved users and custom emoji aliases and notifies.
+        let notifies = Rc::new(Cell::new(0usize));
+        let notifies_in = Rc::clone(&notifies);
+        let _obs = cx.update(|cx| {
+            cx.observe(&conv_popout, move |_, _| {
+                notifies_in.set(notifies_in.get() + 1);
+            })
+        });
+        let new_uid = UserId::from("U9NEW");
+        let mut updated = fixtures.with_users(vec![User {
+            id: new_uid.clone(),
+            name: "zara".to_owned(),
+            profile: Profile {
+                display_name: Some("Zara Live".to_owned()),
+                real_name: Some("Zara Live".to_owned()),
+                ..Default::default()
+            },
+            ..Default::default()
+        }]);
+        updated
+            .custom_emoji_aliases
+            .insert("shipit_live".to_owned(), "rocket".to_owned());
+        let updated = Arc::new(updated);
+        cx.update(|cx| {
+            update_fixtures_for_workspace(0, Some(&team), Arc::clone(&updated), cx);
+        });
+        cx.update(|cx| {
+            let conv = conv_popout.read(cx);
+            assert_eq!(conv.fixtures.user_name(&new_uid), "Zara Live");
+            assert_eq!(
+                conv.fixtures
+                    .custom_emoji_aliases
+                    .get("shipit_live")
+                    .map(String::as_str),
+                Some("rocket")
+            );
+            let thread = thread_popout.read(cx);
+            assert_eq!(thread.fixtures.user_name(&new_uid), "Zara Live");
+            assert!(
+                notifies.get() >= 1,
+                "update_fixtures must notify PopoutWindow"
             );
         });
     }

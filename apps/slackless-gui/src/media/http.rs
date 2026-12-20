@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -29,16 +30,115 @@ struct FailedImageTracker {
 
 static FAILED_IMAGES: OnceLock<Mutex<FailedImageTracker>> = OnceLock::new();
 static RETRY_WAKE: OnceLock<async_channel::Sender<()>> = OnceLock::new();
+static WORKSPACE_FETCHERS: OnceLock<Mutex<HashMap<String, (u64, Fetcher)>>> = OnceLock::new();
+static NEXT_FETCHER_REG_ID: AtomicU64 = AtomicU64::new(1);
 
 fn tracker() -> &'static Mutex<FailedImageTracker> {
     FAILED_IMAGES.get_or_init(|| Mutex::new(FailedImageTracker::default()))
 }
 
+fn workspace_fetchers() -> &'static Mutex<HashMap<String, (u64, Fetcher)>> {
+    WORKSPACE_FETCHERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Extracts the owning workspace/enterprise team ID prefix (`T...` or `E...`) from a trusted
+/// HTTPS Slack private file or thumbnail URL:
+/// - `https://files.slack.com/files-pri/{TEAM}-{FILE}/...`
+/// - `https://files.slack.com/files-tmb/{TEAM}-{FILE}-{HASH}/...`
+/// - `https://files-origin.slack.com/files-pri/...` (or any trusted `*.slack.com` host)
+///
+/// Returns `None` for non-HTTPS URLs, non-Slack / spoofed hosts, or malformed paths so session
+/// cookies are never routed to untrusted destinations.
+pub(crate) fn extract_slack_file_team_id(url: &str) -> Option<&str> {
+    let parsed = Url::parse(url).ok()?;
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    if host.starts_with('.') || !slackless_core::types::net::is_trusted_slack_host(host) {
+        return None;
+    }
+    let parsed_after_prefix = parsed
+        .path()
+        .strip_prefix("/files-pri/")
+        .or_else(|| parsed.path().strip_prefix("/files-tmb/"))?;
+    let parsed_segment = parsed_after_prefix.split('/').next()?;
+    let (_, after_scheme) = url.split_once("://")?;
+    let path_start = after_scheme.find('/')?;
+    let path = after_scheme[path_start..].split(['?', '#']).next()?;
+    let after_prefix = path
+        .strip_prefix("/files-pri/")
+        .or_else(|| path.strip_prefix("/files-tmb/"))?;
+    let segment = after_prefix.split('/').next()?;
+    if segment != parsed_segment {
+        return None;
+    }
+    let (team_id, rest) = segment.split_once('-')?;
+    let first = team_id.as_bytes().first().copied()?;
+    if (first != b'T' && first != b'E')
+        || team_id.len() < 2
+        || !team_id[1..].bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    if rest.is_empty()
+        || !rest.split('-').all(|part| {
+            !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+    {
+        return None;
+    }
+    Some(team_id)
+}
+
+/// Register a live workspace's authenticated [`Fetcher`] under `team_id`, returning a generation
+/// token so a retiring bridge never unregisters a newer bridge for the same team.
+pub fn register_workspace_fetcher(team_id: String, fetcher: Fetcher) -> u64 {
+    let token = NEXT_FETCHER_REG_ID.fetch_add(1, Ordering::Relaxed);
+    let mut guard = workspace_fetchers()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    guard.insert(team_id, (token, fetcher));
+    token
+}
+
+/// Unregister a workspace's [`Fetcher`]. When `token` is `Some(tok)`, the entry is removed only
+/// if its current generation token matches `tok`.
+pub fn unregister_workspace_fetcher(team_id: &str, token: Option<u64>) {
+    let mut guard = workspace_fetchers()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    match token {
+        Some(tok) => {
+            if guard.get(team_id).is_some_and(|(cur, _)| *cur == tok) {
+                guard.remove(team_id);
+            }
+        }
+        None => {
+            guard.remove(team_id);
+        }
+    }
+}
+
+/// Look up a registered live workspace [`Fetcher`] when `url` is a Slack private file URL whose
+/// embedded `team_id` matches a live workspace.
+pub(super) fn workspace_fetcher_for_url(url: &str) -> Option<Fetcher> {
+    let team_id = extract_slack_file_team_id(url)?;
+    let guard = workspace_fetchers()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    guard.get(team_id).map(|(_, fetcher)| fetcher.clone())
+}
+
 /// Whether `error` looks like a transient transport/network/server error worth retrying (not a
 /// permanent 4xx client error such as 404 Not Found / 403 Forbidden or permanent `ApiError`
-/// rejections such as `BodyTooLarge`, `FileAuthRejected`, or `UntrustedUrl`).
+/// rejections such as `BodyTooLarge`, `FileAuthRejected`, or `UntrustedUrl`). HTTP 408 Request
+/// Timeout and HTTP 429 Too Many Requests are transient and must not poison GPUI's image cache.
 fn is_transient_image_error(error: &str) -> bool {
     let lower = error.to_ascii_lowercase();
+    if lower.contains("status 408") || lower.contains("status 429") {
+        return true;
+    }
     !(lower.contains("http status 4")
         || lower.contains("status 400")
         || lower.contains("status 401")
@@ -148,9 +248,50 @@ pub fn retry_failed_images(cx: &mut App, reset_budget: bool) -> usize {
 
 pub struct CoreHttp(pub Fetcher);
 
+impl CoreHttp {
+    /// Register a live workspace's authenticated [`Fetcher`] under `team_id` for multi-workspace
+    /// private media routing, returning its generation token.
+    pub fn register_workspace_fetcher(team_id: String, fetcher: Fetcher) -> u64 {
+        register_workspace_fetcher(team_id, fetcher)
+    }
+
+    /// Unregister a live workspace's [`Fetcher`] (guarded by generation `token` when `Some`).
+    pub fn unregister_workspace_fetcher(team_id: &str, token: Option<u64>) {
+        unregister_workspace_fetcher(team_id, token);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn workspace_fetcher_for_url(url: &str) -> Option<Fetcher> {
+        workspace_fetcher_for_url(url)
+    }
+}
+
 /// Unauthenticated fallback [`HttpClient`] installed when switching to a workspace with no live
-/// session so outgoing Slack cookies are never reused across workspaces.
+/// session so outgoing Slack cookies are never reused across workspaces. Still routes private
+/// Slack file URLs belonging to another still-signed-in workspace (e.g. an open pop-out window)
+/// to that workspace's own registered fetcher.
 pub struct OfflineHttp;
+
+fn send_via_fetcher(
+    fetcher: &Fetcher,
+    url: String,
+) -> Pin<Box<dyn Future<Output = anyhow::Result<Response<AsyncBody>>> + Send>> {
+    let bytes = fetcher.get(url.clone());
+    Box::pin(async move {
+        match bytes.await {
+            Ok(bytes) => {
+                note_image_success(&url);
+                Ok(Response::builder()
+                    .status(200)
+                    .body(AsyncBody::from(bytes))?)
+            }
+            Err(err) => {
+                note_image_failure(&url, &err);
+                Err(anyhow::Error::msg(err))
+            }
+        }
+    })
+}
 
 impl HttpClient for OfflineHttp {
     fn user_agent(&self) -> Option<&HeaderValue> {
@@ -163,8 +304,12 @@ impl HttpClient for OfflineHttp {
 
     fn send(
         &self,
-        _request: Request<AsyncBody>,
+        request: Request<AsyncBody>,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<Response<AsyncBody>>> + Send>> {
+        let url = request.uri().to_string();
+        if let Some(fetcher) = workspace_fetcher_for_url(&url) {
+            return send_via_fetcher(&fetcher, url);
+        }
         Box::pin(async { Err(anyhow::anyhow!("no signed-in workspace")) })
     }
 }
@@ -183,21 +328,8 @@ impl HttpClient for CoreHttp {
         request: Request<AsyncBody>,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<Response<AsyncBody>>> + Send>> {
         let url = request.uri().to_string();
-        let bytes = self.0.get(url.clone());
-        Box::pin(async move {
-            match bytes.await {
-                Ok(bytes) => {
-                    note_image_success(&url);
-                    Ok(Response::builder()
-                        .status(200)
-                        .body(AsyncBody::from(bytes))?)
-                }
-                Err(err) => {
-                    note_image_failure(&url, &err);
-                    Err(anyhow::Error::msg(err))
-                }
-            }
-        })
+        let fetcher = workspace_fetcher_for_url(&url).unwrap_or_else(|| self.0.clone());
+        send_via_fetcher(&fetcher, url)
     }
 }
 
@@ -428,5 +560,181 @@ mod tests {
             assert!(cache.read(cx).peek(&resource).is_none());
         });
         note_image_success(url);
+    }
+
+    #[test]
+    fn transient_image_error_treats_408_and_429_as_transient_and_keeps_other_4xx_permanent() {
+        use slackless_core::api::ApiError;
+
+        let status_408 = ApiError::Status {
+            status: 408,
+            body: "Request Timeout".into(),
+        }
+        .to_string();
+        let status_429 = ApiError::Status {
+            status: 429,
+            body: "Too Many Requests".into(),
+        }
+        .to_string();
+        let rate_limited = ApiError::RateLimited {
+            retry_after: Duration::from_secs(2),
+        }
+        .to_string();
+
+        assert!(is_transient_image_error(&status_408), "{status_408}");
+        assert!(is_transient_image_error(&status_429), "{status_429}");
+        assert!(is_transient_image_error(&rate_limited), "{rate_limited}");
+        assert!(is_transient_image_error("http status 408"));
+        assert!(is_transient_image_error("http status 429"));
+
+        for permanent in [
+            ApiError::Status {
+                status: 400,
+                body: String::new(),
+            }
+            .to_string(),
+            ApiError::Status {
+                status: 401,
+                body: String::new(),
+            }
+            .to_string(),
+            ApiError::Status {
+                status: 403,
+                body: String::new(),
+            }
+            .to_string(),
+            ApiError::Status {
+                status: 404,
+                body: String::new(),
+            }
+            .to_string(),
+            ApiError::Status {
+                status: 410,
+                body: String::new(),
+            }
+            .to_string(),
+            ApiError::FileAuthRejected.to_string(),
+        ] {
+            assert!(
+                !is_transient_image_error(&permanent),
+                "expected permanent image error: {permanent}"
+            );
+        }
+    }
+
+    #[test]
+    fn extract_slack_file_team_id_parses_private_urls_and_rejects_untrusted_or_malformed() {
+        assert_eq!(
+            extract_slack_file_team_id(
+                "https://files.slack.com/files-pri/T0123ABC-F0456DEF/shot.png"
+            ),
+            Some("T0123ABC")
+        );
+        assert_eq!(
+            extract_slack_file_team_id(
+                "https://files.slack.com/files-tmb/T0123ABC-F0456DEF-a1b2c3d4/shot_720.jpg?t=1"
+            ),
+            Some("T0123ABC")
+        );
+        assert_eq!(
+            extract_slack_file_team_id(
+                "https://files-origin.slack.com/files-pri/E0999GRID-F0111/doc.pdf"
+            ),
+            Some("E0999GRID")
+        );
+        assert_eq!(
+            extract_slack_file_team_id("https://acme.slack.com/files-pri/T1-F_MIXED/caf\u{e9}.png"),
+            Some("T1")
+        );
+
+        for rejected in [
+            "http://files.slack.com/files-pri/T1-F1/a.png",
+            "https://files.slack.com.evil.example/files-pri/T1-F1/a.png",
+            "https://evilslack.com/files-pri/T1-F1/a.png",
+            "https://files.slack.com@evil.example/files-pri/T1-F1/a.png",
+            "https://example.com/files-pri/T1-F1/a.png",
+            "https://avatars.slack-edge.com/files-pri/T1-F1/a.png",
+            "https://files.slack.com/other/T1-F1/a.png",
+            "https://files.slack.com/files-pri/",
+            "https://files.slack.com/files-pri/T1/a.png",
+            "https://files.slack.com/files-pri/T1-/a.png",
+            "https://files.slack.com/files-pri/-F1/a.png",
+            "https://files.slack.com/files-pri/T-F1/a.png",
+            "https://files.slack.com/files-pri/C0123-F1/a.png",
+            "https://files.slack.com/foo/../files-pri/T1-F1/a.png",
+            "https://files.slack.com/files-pri/T1-F1/../secret.png",
+            "not a url",
+        ] {
+            assert_eq!(
+                extract_slack_file_team_id(rejected),
+                None,
+                "must reject URL: {rejected}"
+            );
+        }
+    }
+
+    fn make_test_fetcher(team_id: &str, cookie: &str) -> Fetcher {
+        let session = slackless_core::auth::Session {
+            team_id: slackless_core::types::TeamId::from(team_id),
+            user_id: slackless_core::types::UserId::from("U0TEST"),
+            workspace_url: "https://acme.slack.com".into(),
+            xoxc_token: "xoxc-test".into(),
+            d_cookie: cookie.into(),
+        };
+        let store = slackless_core::store::Store::open_in_memory().expect("in-memory store");
+        let handle = slackless_core::Client::start_with_endpoints(
+            session,
+            store,
+            "http://127.0.0.1:1/api/",
+            "ws://127.0.0.1:1/",
+        )
+        .expect("start test core");
+        let fetcher = handle.fetcher();
+        let _ = handle.shutdown();
+        fetcher
+    }
+
+    #[test]
+    fn workspace_fetcher_registry_routes_matching_team_and_respects_generation_tokens() {
+        let team_a = "T0ROUTEA1";
+        let team_b = "T0ROUTEB2";
+        let fetcher_a1 = make_test_fetcher(team_a, "xoxd-cookie-a1");
+        let fetcher_a2 = make_test_fetcher(team_a, "xoxd-cookie-a2");
+        let fetcher_b = make_test_fetcher(team_b, "xoxd-cookie-b");
+
+        let url_a = format!("https://files.slack.com/files-pri/{team_a}-F1/pic.png");
+        let url_b = format!("https://files.slack.com/files-tmb/{team_b}-F2-abc123/pic_480.png");
+        let url_unknown = "https://files.slack.com/files-pri/T0UNKNOWN9-F3/pic.png";
+
+        let tok_a1 = register_workspace_fetcher(team_a.to_owned(), fetcher_a1);
+        let tok_b = register_workspace_fetcher(team_b.to_owned(), fetcher_b);
+
+        let routed_a = workspace_fetcher_for_url(&url_a).expect("team A fetcher registered");
+        assert_eq!(
+            routed_a.file_cookie_header(&url_a).as_deref(),
+            Some("d=xoxd-cookie-a1")
+        );
+        let routed_b = workspace_fetcher_for_url(&url_b).expect("team B fetcher registered");
+        assert_eq!(
+            routed_b.file_cookie_header(&url_b).as_deref(),
+            Some("d=xoxd-cookie-b")
+        );
+        assert!(workspace_fetcher_for_url(url_unknown).is_none());
+
+        // Re-registering team A with a newer bridge/token: retiring the old token must NOT evict
+        // the newer live fetcher.
+        let tok_a2 = register_workspace_fetcher(team_a.to_owned(), fetcher_a2);
+        unregister_workspace_fetcher(team_a, Some(tok_a1));
+        let still_a2 = workspace_fetcher_for_url(&url_a).expect("newer team A fetcher remains");
+        assert_eq!(
+            still_a2.file_cookie_header(&url_a).as_deref(),
+            Some("d=xoxd-cookie-a2")
+        );
+
+        // Unregistering with matching token removes it cleanly.
+        unregister_workspace_fetcher(team_a, Some(tok_a2));
+        unregister_workspace_fetcher(team_b, Some(tok_b));
+        assert!(workspace_fetcher_for_url(&url_a).is_none());
+        assert!(workspace_fetcher_for_url(&url_b).is_none());
     }
 }

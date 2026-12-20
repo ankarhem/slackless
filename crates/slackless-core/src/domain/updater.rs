@@ -79,12 +79,15 @@ struct GhAsset {
     browser_download_url: String,
 }
 
-/// Parse a `YYYY.MM.DD-xx`, `YYYY.MM.DD.xx`, or `v?major.minor.patch` tag into a comparable
-/// 4-tuple `(a, b, c, seq)`. Non-numeric prerelease suffixes like `-rc1` or `-dev` return `None`
-/// unless `seq` is a pure unsigned integer, preventing accidental downgrades/upgrades against
-/// prerelease tags.
-pub fn parse_version(raw: &str) -> Option<(u32, u32, u32, u32)> {
-    let s = raw.trim().trim_start_matches('v');
+fn strip_single_v_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed)
+}
+
+fn parse_version_unprefixed(s: &str) -> Option<(u32, u32, u32, u32)> {
     if s.is_empty() {
         return None;
     }
@@ -105,6 +108,14 @@ pub fn parse_version(raw: &str) -> Option<(u32, u32, u32, u32)> {
         (&[maj, min, patch], None) => Some((maj, min, patch, 0)),
         _ => None,
     }
+}
+
+/// Parse a `YYYY.MM.DD-xx`, `YYYY.MM.DD.xx`, or `v?major.minor.patch` tag into a comparable
+/// 4-tuple `(a, b, c, seq)`. Non-numeric prerelease suffixes like `-rc1` or `-dev` return `None`
+/// unless `seq` is a pure unsigned integer, preventing accidental downgrades/upgrades against
+/// prerelease tags.
+pub fn parse_version(raw: &str) -> Option<(u32, u32, u32, u32)> {
+    parse_version_unprefixed(strip_single_v_prefix(raw))
 }
 
 /// Comparable version tuple supporting optional pre-release rank (e.g. `-alpha.1`, `-beta.2`,
@@ -153,11 +164,11 @@ fn parse_comparable_version(raw: &str) -> Option<ComparableVersion> {
             pre_num: u32::MAX,
         });
     }
-    let s = raw.trim().trim_start_matches('v');
+    let s = strip_single_v_prefix(raw);
     for (idx, _) in s.match_indices('-') {
         let (lhs, pre) = (&s[..idx], &s[idx + 1..]);
         if let (Some(base), Some((pre_stage, pre_num))) =
-            (parse_version(lhs), parse_prerelease_tag(pre))
+            (parse_version_unprefixed(lhs), parse_prerelease_tag(pre))
         {
             return Some(ComparableVersion {
                 base,
@@ -171,19 +182,16 @@ fn parse_comparable_version(raw: &str) -> Option<ComparableVersion> {
 }
 
 /// Returns `true` if `latest` is strictly newer than `current` (supporting both stable and
-/// pre-release tags such as `2026.11.25-01-beta.2` or `v1.2.3-rc.1`).
+/// pre-release tags such as `2026.11.25-01-beta.2` or `v1.2.3-rc.1`). Returns `false` when
+/// either version cannot be parsed so malformed tags never trigger spurious updates.
 pub fn is_newer_version(latest: &str, current: &str) -> bool {
-    match (
-        parse_comparable_version(latest),
-        parse_comparable_version(current),
-    ) {
-        (Some(l), Some(c)) => l > c,
-        _ => {
-            let l = latest.trim();
-            let c = current.trim();
-            !l.is_empty() && l != c
-        }
-    }
+    matches!(
+        (
+            parse_comparable_version(latest),
+            parse_comparable_version(current),
+        ),
+        (Some(l), Some(c)) if l > c
+    )
 }
 
 /// Returns `true` when `version` represents a local development build (`0.1.0` or `*-dev`).
@@ -1205,6 +1213,60 @@ mod tests {
         assert!(!is_newer_version("2026.11.24-02", "2026.11.24-02"));
         assert!(!is_newer_version("2026.11.24-01", "2026.11.24-02"));
         assert!(!is_newer_version("", "0.1.0"));
+    }
+
+    #[test]
+    fn is_newer_version_rejects_unparseable_tags_and_compares_calver_semver_and_v_prefixes() {
+        // Malformed / unparseable latest tags must never be treated as an available update.
+        for bad_latest in [
+            "",
+            "   ",
+            "v",
+            "nightly",
+            "not-a-version",
+            "v1.0-custom",
+            "1.2",
+            "2026.12.20-foo",
+            "vv1.2.4",
+            "vv1.2.4-rc.1",
+            "VV2026.12.20-01-beta.1",
+            "2026.12.20-dev",
+        ] {
+            assert!(
+                !is_newer_version(bad_latest, "2026.12.20-1"),
+                "malformed latest {bad_latest:?} must not trigger update over CalVer"
+            );
+            assert!(
+                !is_newer_version(bad_latest, "1.2.3"),
+                "malformed latest {bad_latest:?} must not trigger update over SemVer"
+            );
+            assert!(
+                !is_newer_version(bad_latest, "custom-current"),
+                "malformed latest {bad_latest:?} must not trigger update over unparseable current"
+            );
+        }
+
+        // Unparseable current (e.g. local `-dev` build) must not blindly downgrade/upgrade.
+        assert!(!is_newer_version("2026.12.19-01", "2026.12.20-dev"));
+        assert!(!is_newer_version("1.2.3", "custom-build"));
+
+        // Valid CalVer, SemVer, and `v`-prefixed tags compare strictly and accurately.
+        assert!(is_newer_version("2026.12.20-1", "2026.12.19-9"));
+        assert!(is_newer_version("2026.12.20-2", "2026.12.20-1"));
+        assert!(!is_newer_version("2026.12.20-1", "2026.12.20-01"));
+        assert!(!is_newer_version("2026.12.20-1", "2026.12.20-2"));
+        assert!(is_newer_version("v2026.12.20-1", "2026.12.19-9"));
+        assert!(!is_newer_version("v2026.12.20-1", "2026.12.20-1"));
+
+        assert!(is_newer_version("1.2.4", "1.2.3"));
+        assert!(is_newer_version("2.0.0", "1.9.9"));
+        assert!(!is_newer_version("1.2.3", "1.2.3"));
+        assert!(!is_newer_version("1.2.2", "1.2.3"));
+        assert!(is_newer_version("v1.2.4", "1.2.3"));
+        assert!(is_newer_version("1.2.4", "v1.2.3"));
+        assert!(is_newer_version("V1.2.4", "v1.2.3"));
+        assert!(!is_newer_version("v1.2.3", "1.2.3"));
+        assert!(!is_newer_version("1.2.3", "v1.2.3"));
     }
 
     #[test]

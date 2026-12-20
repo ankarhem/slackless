@@ -456,6 +456,79 @@ fn control_key(
     format!("{}/{block_id}/{action_id}", ts.as_str())
 }
 
+/// Extract the owning `block_id` from a `control_key` (`"{ts}/{block_id}/{action_id}"`) without
+/// splitting on `/` inside `block_id`.
+pub(super) fn block_id_from_control_key<'a>(key: &'a str, ts: &Ts, element: &Json) -> &'a str {
+    let after_ts = key
+        .strip_prefix(ts.as_str())
+        .and_then(|rest| rest.strip_prefix('/'))
+        .unwrap_or(key);
+    if let Some(action_id) = element["action_id"].as_str()
+        && let Some(without_action) = after_ts
+            .strip_suffix(action_id)
+            .and_then(|rest| rest.strip_suffix('/'))
+    {
+        return without_action;
+    }
+    after_ts
+        .rsplit_once('/')
+        .map_or(after_ts, |(block_id, _)| block_id)
+}
+
+/// Resolve the owning block's `block_id` for a control: prefers explicit `block["block_id"]`
+/// (preserving any `/` characters inside it), falling back to extracting the middle segment
+/// of `control_key` when `block_id` was omitted and defaulted to `block_ix`.
+pub(super) fn resolve_block_id(block: Option<&Json>, element: &Json, key: &str, ts: &Ts) -> String {
+    if let Some(id) = block.and_then(|b| b["block_id"].as_str()) {
+        return id.to_owned();
+    }
+    block_id_from_control_key(key, ts, element).to_owned()
+}
+
+/// Record a chosen control value in [`BlockKitState`] and clear any inline validation error for
+/// the exact owning `block_id` (even when `block_id` contains `/`).
+pub(super) fn set_choice_for_block(
+    kit: Option<&Entity<BlockKitState>>,
+    key: &str,
+    block_id: &str,
+    value: &str,
+    cx: &mut App,
+) {
+    if key.split('/').nth(1) == Some(block_id) {
+        set_choice(kit, key, value, cx);
+        return;
+    }
+    if let Some(kit) = kit {
+        kit.update(cx, |state, cx| {
+            state.choices.insert(key.to_owned(), value.to_owned());
+            state.clear_block_error(block_id);
+            cx.notify();
+        });
+    }
+}
+
+/// Pure helper computing unix seconds for local `09:00:00` `days_ahead` calendar days after `now`,
+/// given a UTC offset resolver (consistent with [`crate::later::Remind::at`]).
+pub(super) fn local_9am_days_ahead_with_offset(
+    now: i64,
+    days_ahead: i64,
+    offset_at: impl Fn(i64) -> i64,
+) -> i64 {
+    const HOUR: i64 = 3_600;
+    const DAY: i64 = 86_400;
+    let off_now = offset_at(now);
+    let local_day = (now + off_now).div_euclid(DAY);
+    let target_local = (local_day + days_ahead) * DAY + 9 * HOUR;
+    let off_target = offset_at(target_local - off_now);
+    target_local - off_target
+}
+
+/// Unix timestamp for local `09:00:00` `days_ahead` calendar days after `now` in the display
+/// timezone (consistent with [`crate::later::Remind::at`]).
+pub(super) fn local_9am_days_ahead(now: i64, days_ahead: i64) -> i64 {
+    local_9am_days_ahead_with_offset(now, days_ahead, messages::local_utc_offset)
+}
+
 const TEXT_INPUTS: [&str; 5] = [
     "plain_text_input",
     "email_text_input",
@@ -463,6 +536,9 @@ const TEXT_INPUTS: [&str; 5] = [
     "number_input",
     "rich_text_input",
 ];
+
+/// Maximum container nesting depth walked by [`needs_prepare_inputs`] and [`prepare_inputs`].
+const MAX_PREPARE_INPUT_DEPTH: usize = 8;
 
 fn extract_rich_text_plain(value: &Json) -> String {
     if let Some(s) = value.as_str() {
@@ -487,148 +563,384 @@ fn is_external_select_type(kind: Option<&str>) -> bool {
     matches!(kind, Some("external_select" | "multi_external_select"))
 }
 
-/// Returns `true` when `message` contains any Block Kit block or legacy attachment action
-/// that [`prepare_inputs`] initializes widget state for, allowing transcript rendering to
-/// skip [`prepare_inputs`] on plain messages.
-pub fn needs_prepare_inputs(message: &Message) -> bool {
-    for block in &message.blocks {
-        let Block::Unknown { r#type, raw } = block else {
-            continue;
-        };
-        match r#type.as_str() {
-            "input" => return true,
-            "section" => {
-                if raw
-                    .get("accessory")
-                    .filter(|v| v.is_object())
-                    .is_some_and(|acc| is_external_select_type(acc["type"].as_str()))
-                {
-                    return true;
-                }
-            }
-            "actions"
-                if raw["elements"].as_array().is_some_and(|els| {
-                    els.iter()
-                        .any(|el| is_external_select_type(el["type"].as_str()))
-                }) =>
-            {
-                return true;
-            }
-            _ => {}
-        }
+fn raw_block_needs_prepare_inputs(kind: &str, raw: &Json, depth: usize) -> bool {
+    if depth > MAX_PREPARE_INPUT_DEPTH {
+        return false;
     }
-    message.attachments.iter().any(|att| {
-        att.actions.iter().any(|action| {
-            action.kind == "select" && action.data_source.as_deref() == Some("external")
-        })
+    match kind {
+        "input" => true,
+        "section" => raw
+            .get("accessory")
+            .filter(|v| v.is_object())
+            .is_some_and(|acc| is_external_select_type(acc["type"].as_str())),
+        "actions" | "context_actions" => raw["elements"].as_array().is_some_and(|els| {
+            els.iter()
+                .any(|el| is_external_select_type(el["type"].as_str()))
+        }),
+        "alert" | "callout" => raw["blocks"].as_array().is_some_and(|nested| {
+            nested.iter().any(|child| {
+                let child_kind = child["type"].as_str().unwrap_or_default();
+                raw_block_needs_prepare_inputs(child_kind, child, depth + 1)
+            })
+        }),
+        "card" | "container" => {
+            ["blocks", "elements"].iter().any(|field| {
+                raw[*field].as_array().is_some_and(|children| {
+                    children.iter().any(|child| {
+                        let child_kind = child["type"].as_str().unwrap_or_default();
+                        raw_block_needs_prepare_inputs(child_kind, child, depth + 1)
+                    })
+                })
+            }) || raw["actions"].as_array().is_some_and(|acts| {
+                acts.iter()
+                    .any(|el| is_external_select_type(el["type"].as_str()))
+            })
+        }
+        "carousel" => raw["elements"]
+            .as_array()
+            .or_else(|| raw["cards"].as_array())
+            .or_else(|| raw["blocks"].as_array())
+            .is_some_and(|items| {
+                items.iter().any(|item| {
+                    let child_kind = item["type"].as_str().unwrap_or("card");
+                    raw_block_needs_prepare_inputs(child_kind, item, depth + 1)
+                })
+            }),
+        "layout" | "columns" => raw["columns"]
+            .as_array()
+            .or_else(|| raw["elements"].as_array())
+            .or_else(|| raw["blocks"].as_array())
+            .is_some_and(|cols| {
+                cols.iter().any(|col| {
+                    if let Some(nested) = col["blocks"]
+                        .as_array()
+                        .or_else(|| col["elements"].as_array())
+                    {
+                        nested.iter().any(|child| {
+                            let child_kind = child["type"].as_str().unwrap_or_default();
+                            raw_block_needs_prepare_inputs(child_kind, child, depth + 1)
+                        })
+                    } else {
+                        let child_kind = col["type"].as_str().unwrap_or("section");
+                        raw_block_needs_prepare_inputs(child_kind, col, depth + 1)
+                    }
+                })
+            }),
+        "task_card" => raw["actions"].as_array().is_some_and(|acts| {
+            acts.iter()
+                .any(|el| is_external_select_type(el["type"].as_str()))
+        }),
+        "plan" => raw["tasks"]
+            .as_array()
+            .or_else(|| raw["blocks"].as_array())
+            .is_some_and(|tasks| {
+                tasks
+                    .iter()
+                    .any(|task| raw_block_needs_prepare_inputs("task_card", task, depth + 1))
+            }),
+        _ => false,
+    }
+}
+
+fn blocks_need_prepare_inputs(blocks: &[Block]) -> bool {
+    blocks.iter().any(|block| {
+        let Block::Unknown { r#type, raw } = block else {
+            return false;
+        };
+        raw_block_needs_prepare_inputs(r#type.as_str(), raw, 0)
     })
 }
 
-/// Give each text input and `external_select` query input of `message` its input state
-/// (needs the window, so the transcript / modal calls this before painting).
+/// Returns `true` when `message` contains any Block Kit block (including nested container blocks
+/// and `attachment.blocks`) or legacy attachment action that [`prepare_inputs`] initializes widget
+/// state for, allowing transcript rendering to skip [`prepare_inputs`] on plain messages.
+pub fn needs_prepare_inputs(message: &Message) -> bool {
+    if blocks_need_prepare_inputs(&message.blocks) {
+        return true;
+    }
+    message.attachments.iter().any(|att| {
+        blocks_need_prepare_inputs(&att.blocks)
+            || att.actions.iter().any(|action| {
+                action.kind == "select" && action.data_source.as_deref() == Some("external")
+            })
+    })
+}
+
+fn ensure_suggest_query(
+    kit: &Entity<BlockKitState>,
+    key: String,
+    element: &Json,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if kit.read(cx).suggestion_queries.contains_key(&key) {
+        return;
+    }
+    let min_len = element["min_query_length"].as_u64().unwrap_or(0);
+    let placeholder = if min_len > 0 {
+        format!("Type {min_len}+ chars to search\u{2026}")
+    } else {
+        text_of(&element["placeholder"])
+            .map(|p| format!("Search {p}\u{2026}"))
+            .unwrap_or_else(|| "Search options\u{2026}".to_owned())
+    };
+    kit.update(cx, |state, cx| {
+        let query = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        state.suggestion_queries.insert(key, query);
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_raw_block_inputs(
+    kit: &Entity<BlockKitState>,
+    ts: &Ts,
+    kind: &str,
+    raw: &Json,
+    ix: usize,
+    depth: usize,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if depth > MAX_PREPARE_INPUT_DEPTH {
+        return;
+    }
+    match kind {
+        "section" => {
+            if let Some(acc) = raw.get("accessory").filter(|v| v.is_object())
+                && is_external_select_type(acc["type"].as_str())
+            {
+                let key = control_key(ts, raw, ix, acc, 0);
+                ensure_suggest_query(kit, key, acc, window, cx);
+            }
+        }
+        "actions" | "context_actions" => {
+            if let Some(elements) = raw["elements"].as_array() {
+                for (n, el) in elements.iter().enumerate() {
+                    if is_external_select_type(el["type"].as_str()) {
+                        let key = control_key(ts, raw, ix, el, n);
+                        ensure_suggest_query(kit, key, el, window, cx);
+                    }
+                }
+            }
+        }
+        "input" => {
+            let element = &raw["element"];
+            let el_kind = element["type"].as_str().unwrap_or_default();
+            if is_external_select_type(Some(el_kind)) {
+                let key = control_key(ts, raw, ix, element, 0);
+                ensure_suggest_query(kit, key, element, window, cx);
+                return;
+            }
+            if !TEXT_INPUTS.contains(&el_kind) {
+                return;
+            }
+            let key = control_key(ts, raw, ix, element, 0);
+            if kit.read(cx).inputs.contains_key(&key) {
+                return;
+            }
+            let placeholder = text_of(&element["placeholder"])
+                .unwrap_or_default()
+                .to_owned();
+            let initial = if el_kind == "rich_text_input" {
+                extract_rich_text_plain(&element["initial_value"])
+            } else {
+                element["initial_value"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned()
+            };
+            let multi_line =
+                el_kind == "rich_text_input" || element["multiline"].as_bool().unwrap_or(false);
+            kit.update(cx, |state, cx| {
+                let input = if multi_line {
+                    BlockInputState::Multi(cx.new(|cx| {
+                        let mut input = TextareaState::new(window, cx)
+                            .placeholder(placeholder)
+                            .auto_grow(3, 8);
+                        input.set_value(initial, window, cx);
+                        input
+                    }))
+                } else {
+                    BlockInputState::Single(cx.new(|cx| {
+                        let mut input = InputState::new(window, cx).placeholder(placeholder);
+                        input.set_value(initial, window, cx);
+                        input
+                    }))
+                };
+                state.inputs.insert(key, input);
+            });
+        }
+        "alert" | "callout" => {
+            if let Some(nested) = raw["blocks"].as_array() {
+                for (n, child) in nested.iter().enumerate() {
+                    let child_kind = child["type"].as_str().unwrap_or_default();
+                    prepare_raw_block_inputs(
+                        kit,
+                        ts,
+                        child_kind,
+                        child,
+                        ix.wrapping_mul(31).wrapping_add(n),
+                        depth + 1,
+                        window,
+                        cx,
+                    );
+                }
+            }
+        }
+        "card" | "container" => {
+            for field in ["blocks", "elements"] {
+                if let Some(children) = raw[field].as_array() {
+                    for (n, child) in children.iter().enumerate() {
+                        let child_kind = child["type"].as_str().unwrap_or_default();
+                        prepare_raw_block_inputs(
+                            kit,
+                            ts,
+                            child_kind,
+                            child,
+                            ix.wrapping_mul(37).wrapping_add(n),
+                            depth + 1,
+                            window,
+                            cx,
+                        );
+                    }
+                }
+            }
+            if let Some(actions) = raw["actions"].as_array() {
+                for (n, el) in actions.iter().enumerate() {
+                    if is_external_select_type(el["type"].as_str()) {
+                        let key = control_key(ts, raw, ix, el, n);
+                        ensure_suggest_query(kit, key, el, window, cx);
+                    }
+                }
+            }
+        }
+        "carousel" => {
+            let items = raw["elements"]
+                .as_array()
+                .or_else(|| raw["cards"].as_array())
+                .or_else(|| raw["blocks"].as_array());
+            if let Some(items) = items {
+                for (n, item) in items.iter().enumerate() {
+                    let child_kind = item["type"].as_str().unwrap_or("card");
+                    prepare_raw_block_inputs(
+                        kit,
+                        ts,
+                        child_kind,
+                        item,
+                        ix.wrapping_mul(41).wrapping_add(n),
+                        depth + 1,
+                        window,
+                        cx,
+                    );
+                }
+            }
+        }
+        "layout" | "columns" => {
+            let columns = raw["columns"]
+                .as_array()
+                .or_else(|| raw["elements"].as_array())
+                .or_else(|| raw["blocks"].as_array());
+            if let Some(cols) = columns {
+                for (c_ix, col) in cols.iter().enumerate() {
+                    if let Some(nested) = col["blocks"]
+                        .as_array()
+                        .or_else(|| col["elements"].as_array())
+                    {
+                        for (b_ix, child) in nested.iter().enumerate() {
+                            let child_kind = child["type"].as_str().unwrap_or_default();
+                            prepare_raw_block_inputs(
+                                kit,
+                                ts,
+                                child_kind,
+                                child,
+                                ix.wrapping_mul(53)
+                                    .wrapping_add(c_ix.wrapping_mul(11))
+                                    .wrapping_add(b_ix),
+                                depth + 1,
+                                window,
+                                cx,
+                            );
+                        }
+                    } else {
+                        let child_kind = col["type"].as_str().unwrap_or("section");
+                        prepare_raw_block_inputs(
+                            kit,
+                            ts,
+                            child_kind,
+                            col,
+                            ix.wrapping_mul(53).wrapping_add(c_ix),
+                            depth + 1,
+                            window,
+                            cx,
+                        );
+                    }
+                }
+            }
+        }
+        "task_card" => {
+            if let Some(actions) = raw["actions"].as_array() {
+                for (n, el) in actions.iter().enumerate() {
+                    if is_external_select_type(el["type"].as_str()) {
+                        let key = control_key(ts, raw, ix, el, n);
+                        ensure_suggest_query(kit, key, el, window, cx);
+                    }
+                }
+            }
+        }
+        "plan" => {
+            let tasks = raw["tasks"].as_array().or_else(|| raw["blocks"].as_array());
+            if let Some(tasks) = tasks {
+                for (n, task) in tasks.iter().enumerate() {
+                    prepare_raw_block_inputs(
+                        kit,
+                        ts,
+                        "task_card",
+                        task,
+                        ix.wrapping_mul(43).wrapping_add(n),
+                        depth + 1,
+                        window,
+                        cx,
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn prepare_blocks_inputs(
+    kit: &Entity<BlockKitState>,
+    ts: &Ts,
+    blocks: &[Block],
+    window: &mut Window,
+    cx: &mut App,
+) {
+    for (ix, block) in blocks.iter().enumerate() {
+        let Block::Unknown { r#type, raw } = block else {
+            continue;
+        };
+        prepare_raw_block_inputs(kit, ts, r#type.as_str(), raw, ix, 0, window, cx);
+    }
+}
+
+/// Give each text input and `external_select` query input of `message` (including nested
+/// container blocks and `attachment.blocks`) its input state (needs the window, so the
+/// transcript / modal calls this before painting).
 pub fn prepare_inputs(
     kit: &Entity<BlockKitState>,
     message: &Message,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let ensure_suggest_query = |kit: &Entity<BlockKitState>,
-                                key: String,
-                                element: &Json,
-                                window: &mut Window,
-                                cx: &mut App| {
-        if kit.read(cx).suggestion_queries.contains_key(&key) {
-            return;
-        }
-        let min_len = element["min_query_length"].as_u64().unwrap_or(0);
-        let placeholder = if min_len > 0 {
-            format!("Type {min_len}+ chars to search\u{2026}")
-        } else {
-            text_of(&element["placeholder"])
-                .map(|p| format!("Search {p}\u{2026}"))
-                .unwrap_or_else(|| "Search options\u{2026}".to_owned())
-        };
-        kit.update(cx, |state, cx| {
-            let query = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
-            state.suggestion_queries.insert(key, query);
-        });
-    };
+    prepare_blocks_inputs(kit, &message.ts, &message.blocks, window, cx);
 
-    for (ix, block) in message.blocks.iter().enumerate() {
-        let Block::Unknown { r#type, raw } = block else {
-            continue;
-        };
-        if r#type == "section"
-            && let Some(acc) = raw.get("accessory").filter(|v| v.is_object())
-            && is_external_select_type(acc["type"].as_str())
-        {
-            let key = control_key(&message.ts, raw, ix, acc, 0);
-            ensure_suggest_query(kit, key, acc, window, cx);
-            continue;
-        }
-        if r#type == "actions"
-            && let Some(elements) = raw["elements"].as_array()
-        {
-            for (n, el) in elements.iter().enumerate() {
-                if is_external_select_type(el["type"].as_str()) {
-                    let key = control_key(&message.ts, raw, ix, el, n);
-                    ensure_suggest_query(kit, key, el, window, cx);
-                }
-            }
-            continue;
-        }
-        let element = &raw["element"];
-        let kind = element["type"].as_str().unwrap_or_default();
-        if r#type != "input" {
-            continue;
-        }
-        if is_external_select_type(Some(kind)) {
-            let key = control_key(&message.ts, raw, ix, element, 0);
-            ensure_suggest_query(kit, key, element, window, cx);
-            continue;
-        }
-        if !TEXT_INPUTS.contains(&kind) {
-            continue;
-        }
-        let key = control_key(&message.ts, raw, ix, element, 0);
-        if kit.read(cx).inputs.contains_key(&key) {
-            continue;
-        }
-        let placeholder = text_of(&element["placeholder"])
-            .unwrap_or_default()
-            .to_owned();
-        let initial = if kind == "rich_text_input" {
-            extract_rich_text_plain(&element["initial_value"])
-        } else {
-            element["initial_value"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned()
-        };
-        let multi_line =
-            kind == "rich_text_input" || element["multiline"].as_bool().unwrap_or(false);
-        kit.update(cx, |state, cx| {
-            let input = if multi_line {
-                BlockInputState::Multi(cx.new(|cx| {
-                    let mut input = TextareaState::new(window, cx)
-                        .placeholder(placeholder)
-                        .auto_grow(3, 8);
-                    input.set_value(initial, window, cx);
-                    input
-                }))
-            } else {
-                BlockInputState::Single(cx.new(|cx| {
-                    let mut input = InputState::new(window, cx).placeholder(placeholder);
-                    input.set_value(initial, window, cx);
-                    input
-                }))
-            };
-            state.inputs.insert(key, input);
-        });
-    }
-
-    // Prepare inline search query inputs for legacy `attachments[].actions` external selects.
+    // Prepare inputs inside `attachments[].blocks` and inline search query inputs for legacy
+    // `attachments[].actions` external selects.
     for (att_ix, attachment) in message.attachments.iter().enumerate() {
+        if !attachment.blocks.is_empty() {
+            let block_ts = Ts::new(format!("{}-att{att_ix}", message.ts.as_str()));
+            prepare_blocks_inputs(kit, &block_ts, &attachment.blocks, window, cx);
+        }
         for (act_ix, action) in attachment.actions.iter().enumerate() {
             if action.kind == "select" && action.data_source.as_deref() == Some("external") {
                 let key = format!("{}-att-{att_ix}-act-{act_ix}", message.ts.as_str());

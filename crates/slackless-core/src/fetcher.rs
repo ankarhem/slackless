@@ -1360,12 +1360,20 @@ mod tests {
                 .get(url)
                 .await
                 .expect_err("non-2xx status must error");
-            assert!(
-                err.contains(&status.to_string()),
-                "expected status {status} in error: {err}"
-            );
+            if status == 429 {
+                assert!(
+                    err.contains("rate limited") || err.contains("429"),
+                    "expected rate-limit error for 429: {err}"
+                );
+            } else {
+                assert!(
+                    err.contains(&status.to_string()),
+                    "expected status {status} in error: {err}"
+                );
+            }
         }
-        assert_eq!(srv.hits.load(Ordering::SeqCst), statuses.len());
+        // AssetClient retries HTTP 429 up to 2 times before returning RateLimited (+2 hits).
+        assert_eq!(srv.hits.load(Ordering::SeqCst), statuses.len() + 2);
         assert!(
             fetcher
                 .negative_cache
@@ -1386,7 +1394,7 @@ mod tests {
                 .expect("retry after recovery must succeed");
             assert_eq!(body, png(&format!("recovered-{status}")));
         }
-        assert_eq!(srv.hits.load(Ordering::SeqCst), statuses.len() * 2);
+        assert_eq!(srv.hits.load(Ordering::SeqCst), statuses.len() * 2 + 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

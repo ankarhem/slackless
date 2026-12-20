@@ -4523,6 +4523,7 @@ fn modal_inputs_clear_block_errors_on_mutation(cx: &mut gpui::TestAppContext) {
         elements::apply_file_input_selection(
             &kit_check,
             "modal-errs/b_file/a_file".to_owned(),
+            "b_file",
             vec![std::path::PathBuf::from("/tmp/new.pdf")],
             2,
             cx,
@@ -5853,4 +5854,770 @@ fn colored_video_unfurls_and_bot_cards_render_thumbs_play_overlay_prefs_and_dism
         vcx.debug_bounds("bk-att-card-2").is_some(),
         "bot card must remain visible after dismissing unfurl"
     );
+}
+
+#[gpui::test]
+fn prepare_inputs_walks_attachment_blocks_and_nested_containers_with_depth_guard(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::{Context, Render, Window};
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    // Static nested containers without inputs or external selects do NOT require prepare_inputs.
+    let static_nested = Message {
+        ts: Ts::from("1700022000.000001"),
+        blocks: vec![
+            Block::Unknown {
+                r#type: "callout".into(),
+                raw: json!({
+                    "type": "callout",
+                    "blocks": [
+                        { "type": "section", "text": { "type": "mrkdwn", "text": "Static note" } }
+                    ]
+                }),
+            },
+            Block::Unknown {
+                r#type: "container".into(),
+                raw: json!({
+                    "type": "container",
+                    "blocks": [{
+                        "type": "card",
+                        "blocks": [
+                            { "type": "divider" }
+                        ]
+                    }]
+                }),
+            },
+        ],
+        attachments: vec![Attachment {
+            blocks: vec![Block::Unknown {
+                r#type: "section".into(),
+                raw: json!({
+                    "type": "section",
+                    "text": { "type": "mrkdwn", "text": "Attachment note" }
+                }),
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert!(
+        !needs_prepare_inputs(&static_nested),
+        "static nested containers and attachment blocks must not trigger prepare_inputs"
+    );
+
+    // Each nested surface individually flips needs_prepare_inputs to true.
+    let att_only = Message {
+        ts: Ts::from("1700022000.000002"),
+        attachments: vec![Attachment {
+            blocks: vec![Block::Unknown {
+                r#type: "input".into(),
+                raw: json!({
+                    "type": "input",
+                    "block_id": "att_in",
+                    "label": { "type": "plain_text", "text": "Attachment Note" },
+                    "element": { "type": "plain_text_input", "action_id": "a_att" }
+                }),
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert!(needs_prepare_inputs(&att_only));
+
+    for container_kind in ["alert", "callout", "card", "container"] {
+        let nested_msg = Message {
+            ts: Ts::from("1700022000.000003"),
+            blocks: vec![Block::Unknown {
+                r#type: container_kind.into(),
+                raw: json!({
+                    "type": container_kind,
+                    "blocks": [{
+                        "type": "input",
+                        "block_id": "nested_in",
+                        "label": { "type": "plain_text", "text": "Field" },
+                        "element": { "type": "plain_text_input", "action_id": "a_nested" }
+                    }]
+                }),
+            }],
+            ..Default::default()
+        };
+        assert!(
+            needs_prepare_inputs(&nested_msg),
+            "needs_prepare_inputs must find input nested inside {container_kind}"
+        );
+    }
+
+    // Pathological nesting deeper than MAX_PREPARE_INPUT_DEPTH is bounded safely.
+    let mut deep = json!({
+        "type": "input",
+        "block_id": "too_deep",
+        "label": { "type": "plain_text", "text": "Deep" },
+        "element": { "type": "plain_text_input", "action_id": "a_deep" }
+    });
+    for _ in 0..12 {
+        deep = json!({ "type": "container", "blocks": [deep] });
+    }
+    let over_deep_msg = Message {
+        ts: Ts::from("1700022000.000004"),
+        blocks: vec![Block::Unknown {
+            r#type: "container".into(),
+            raw: deep,
+        }],
+        ..Default::default()
+    };
+    assert!(
+        !needs_prepare_inputs(&over_deep_msg),
+        "recursion depth guard must stop before pathological nesting depth"
+    );
+
+    // Combined message exercising attachment.blocks + callout + card + nested container->card.
+    let msg = Message {
+        ts: Ts::from("1700022000.000100"),
+        blocks: vec![
+            Block::Unknown {
+                r#type: "callout".into(),
+                raw: json!({
+                    "type": "callout",
+                    "blocks": [{
+                        "type": "input",
+                        "block_id": "in_callout",
+                        "label": { "type": "plain_text", "text": "Callout input" },
+                        "element": { "type": "plain_text_input", "action_id": "a_co", "initial_value": "hi" }
+                    }]
+                }),
+            },
+            Block::Unknown {
+                r#type: "card".into(),
+                raw: json!({
+                    "type": "card",
+                    "block_id": "card_blk",
+                    "blocks": [{
+                        "type": "input",
+                        "block_id": "in_card",
+                        "label": { "type": "plain_text", "text": "Card input" },
+                        "element": { "type": "plain_text_input", "action_id": "a_card" }
+                    }],
+                    "actions": [{
+                        "type": "external_select",
+                        "action_id": "a_card_ext",
+                        "placeholder": { "type": "plain_text", "text": "Search card" }
+                    }]
+                }),
+            },
+            Block::Unknown {
+                r#type: "container".into(),
+                raw: json!({
+                    "type": "container",
+                    "blocks": [{
+                        "type": "card",
+                        "blocks": [{
+                            "type": "input",
+                            "block_id": "in_container",
+                            "label": { "type": "plain_text", "text": "Container input" },
+                            "element": { "type": "plain_text_input", "action_id": "a_cont" }
+                        }]
+                    }]
+                }),
+            },
+        ],
+        attachments: vec![Attachment {
+            color: Some("36a64f".into()),
+            blocks: vec![
+                Block::Unknown {
+                    r#type: "input".into(),
+                    raw: json!({
+                        "type": "input",
+                        "block_id": "att_in",
+                        "label": { "type": "plain_text", "text": "Attachment input" },
+                        "element": { "type": "plain_text_input", "action_id": "a_att" }
+                    }),
+                },
+                Block::Unknown {
+                    r#type: "section".into(),
+                    raw: json!({
+                        "type": "section",
+                        "block_id": "att_sec",
+                        "text": { "type": "mrkdwn", "text": "Pick" },
+                        "accessory": { "type": "external_select", "action_id": "a_ext" }
+                    }),
+                },
+            ],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert!(needs_prepare_inputs(&msg));
+
+    struct NestedPrepHost {
+        fixtures: Arc<Fixtures>,
+        kit: Entity<BlockKitState>,
+        msg: Message,
+    }
+    impl Render for NestedPrepHost {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let kcx = KitCx::new(&self.fixtures, Some(&self.kit), &self.msg.ts);
+            let mut col = v_flex().size_full().p_4().gap_2();
+            for (ix, blk) in self.msg.blocks.iter().enumerate() {
+                if let Block::Unknown { r#type, raw } = blk
+                    && let Some(el) = block(r#type, raw, ix, &kcx, cx)
+                {
+                    col = col.child(el);
+                }
+            }
+            if let Some(atts) = attachments(&self.msg, &kcx, cx) {
+                col = col.child(atts);
+            }
+            col
+        }
+    }
+
+    let fixtures = Arc::new(crate::fixtures::load());
+    let kit = cx.new(|_| BlockKitState::default());
+    let kit_check = kit.clone();
+    let msg_for_host = msg.clone();
+    let win = cx.open_window(gpui::size(px(800.), px(900.)), move |window, cx| {
+        prepare_inputs(&kit, &msg_for_host, window, cx);
+        prepare_inputs(&kit, &over_deep_msg, window, cx);
+        let host = cx.new(|_| NestedPrepHost {
+            fixtures,
+            kit,
+            msg: msg_for_host,
+        });
+        gpui_kit::base::Root::new(host, window, cx)
+    });
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let st = kit_check.read(cx);
+        for expected_input in [
+            "1700022000.000100/in_callout/a_co",
+            "1700022000.000100/in_card/a_card",
+            "1700022000.000100/in_container/a_cont",
+            "1700022000.000100-att0/att_in/a_att",
+        ] {
+            assert!(
+                st.inputs.contains_key(expected_input),
+                "prepare_inputs must prepare {expected_input}; got keys {:?}",
+                st.inputs.keys().collect::<Vec<_>>()
+            );
+        }
+        assert!(
+            !st.inputs.contains_key("1700022000.000004/too_deep/a_deep"),
+            "depth guard must skip over-deep nested input"
+        );
+        for expected_query in [
+            "1700022000.000100/card_blk/a_card_ext",
+            "1700022000.000100-att0/att_sec/a_ext",
+        ] {
+            assert!(
+                st.suggestion_queries.contains_key(expected_query),
+                "prepare_inputs must prepare suggestion query {expected_query}; got {:?}",
+                st.suggestion_queries.keys().collect::<Vec<_>>()
+            );
+        }
+    });
+
+    // Rendered debug selectors prove prepared keys match what the renderers actually look up.
+    for selector in [
+        "bk-input-1700022000.000100/in_callout/a_co",
+        "bk-input-1700022000.000100/in_card/a_card",
+        "bk-input-1700022000.000100/in_container/a_cont",
+        "bk-input-1700022000.000100-att0/att_in/a_att",
+    ] {
+        assert!(
+            vcx.debug_bounds(selector).is_some(),
+            "rendered input widget must mount for prepared key {selector}"
+        );
+    }
+}
+
+#[gpui::test]
+fn block_errors_clear_when_block_id_contains_slashes(cx: &mut gpui::TestAppContext) {
+    use gpui::{Context, Modifiers, Render, Window};
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let fixtures = Arc::new(crate::fixtures::load());
+    let ts = Ts::from("slash-errs");
+    let blocks = vec![
+        json!({
+            "type": "input",
+            "block_id": "form/section/1",
+            "label": { "type": "plain_text", "text": "Date" },
+            "element": { "type": "datepicker", "action_id": "a_dp", "initial_date": "2026-12-10" }
+        }),
+        json!({
+            "type": "input",
+            "block_id": "form/section/2",
+            "label": { "type": "plain_text", "text": "Tags" },
+            "element": {
+                "type": "multi_static_select",
+                "action_id": "a_multi",
+                "options": [
+                    { "text": { "type": "plain_text", "text": "Urgent" }, "value": "urgent" }
+                ]
+            }
+        }),
+        json!({
+            "type": "input",
+            "block_id": "form/section/3",
+            "label": { "type": "plain_text", "text": "Priority" },
+            "element": {
+                "type": "static_select",
+                "action_id": "a_sel",
+                "options": [
+                    { "text": { "type": "plain_text", "text": "High" }, "value": "high" }
+                ]
+            }
+        }),
+        json!({
+            "type": "input",
+            "block_id": "form/section/4",
+            "label": { "type": "plain_text", "text": "Confirm" },
+            "element": {
+                "type": "checkboxes",
+                "action_id": "a_chk",
+                "options": [
+                    { "text": { "type": "plain_text", "text": "Ready" }, "value": "ready" }
+                ]
+            }
+        }),
+        json!({
+            "type": "input",
+            "block_id": "form/section/5",
+            "label": { "type": "plain_text", "text": "Mode" },
+            "element": {
+                "type": "radio_buttons",
+                "action_id": "a_rad",
+                "options": [
+                    { "text": { "type": "plain_text", "text": "Fast" }, "value": "fast" }
+                ]
+            }
+        }),
+        json!({
+            "type": "input",
+            "block_id": "form/section/6",
+            "label": { "type": "plain_text", "text": "When" },
+            "element": { "type": "datetimepicker", "action_id": "a_dtp" }
+        }),
+        json!({
+            "type": "input",
+            "block_id": "form/section/7",
+            "label": { "type": "plain_text", "text": "Files" },
+            "element": { "type": "file_input", "action_id": "a_file", "max_files": 2 }
+        }),
+    ];
+
+    let kit = cx.new(|_| {
+        let mut st = BlockKitState::default();
+        st.set_block_errors(HashMap::from([
+            (
+                "form".to_owned(),
+                "Unrelated sibling block error".to_owned(),
+            ),
+            ("form/section/1".to_owned(), "Date required".to_owned()),
+            ("form/section/2".to_owned(), "Tags required".to_owned()),
+            ("form/section/3".to_owned(), "Priority required".to_owned()),
+            ("form/section/4".to_owned(), "Check required".to_owned()),
+            ("form/section/5".to_owned(), "Mode required".to_owned()),
+            ("form/section/6".to_owned(), "When required".to_owned()),
+            ("form/section/7".to_owned(), "File required".to_owned()),
+        ]));
+        st.files.insert(
+            "slash-errs/form/section/7/a_file".to_owned(),
+            vec!["/tmp/old.txt".to_owned()],
+        );
+        st
+    });
+
+    struct SlashErrHost {
+        fixtures: Arc<Fixtures>,
+        kit: Entity<BlockKitState>,
+        ts: Ts,
+        blocks: Vec<Json>,
+    }
+    impl Render for SlashErrHost {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let kcx = KitCx::new(&self.fixtures, Some(&self.kit), &self.ts);
+            div()
+                .size_full()
+                .p_4()
+                .child(render_raw_blocks(&self.blocks, &kcx, cx))
+        }
+    }
+
+    let kit_check = kit.clone();
+    let win = cx.open_window(gpui::size(px(800.), px(1400.)), move |window, cx| {
+        let host = cx.new(|_| SlashErrHost {
+            fixtures,
+            kit,
+            ts,
+            blocks,
+        });
+        gpui_kit::base::Root::new(host, window, cx)
+    });
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+
+    // 1. Datepicker with slash block_id.
+    let dp_pt = vcx
+        .debug_bounds("bk-slash-errs/form/section/1/a_dp")
+        .expect("datepicker trigger")
+        .center();
+    vcx.simulate_click(dp_pt, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let day15 = vcx
+        .debug_bounds("bk-cal-slash-errs/form/section/1/a_dp-2026-12-15")
+        .expect("datepicker day 15")
+        .center();
+    vcx.simulate_click(day15, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(kit_check.read(cx).block_error("form/section/1").is_none());
+        assert!(kit_check.read(cx).block_error("form").is_some());
+    });
+
+    // 2. multi_static_select with slash block_id.
+    let multi_pt = vcx
+        .debug_bounds("bk-slash-errs/form/section/2/a_multi")
+        .expect("multi select trigger")
+        .center();
+    vcx.simulate_click(multi_pt, Modifiers::default());
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    vcx.simulate_keystrokes("down enter");
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("escape");
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(kit_check.read(cx).block_error("form/section/2").is_none());
+        assert!(kit_check.read(cx).block_error("form").is_some());
+    });
+
+    // 3. static_select (dropdown) with slash block_id.
+    let sel_pt = vcx
+        .debug_bounds("bk-slash-errs/form/section/3/a_sel")
+        .expect("static select trigger")
+        .center();
+    vcx.simulate_click(sel_pt, Modifiers::default());
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    vcx.simulate_keystrokes("down enter");
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(kit_check.read(cx).block_error("form/section/3").is_none());
+        assert!(kit_check.read(cx).block_error("form").is_some());
+    });
+
+    // 4. checkboxes with slash block_id.
+    let chk_pt = vcx
+        .debug_bounds("bk-slash-errs/form/section/4/a_chk-ready")
+        .expect("checkbox option")
+        .center();
+    vcx.simulate_click(chk_pt, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(kit_check.read(cx).block_error("form/section/4").is_none());
+        assert!(kit_check.read(cx).block_error("form").is_some());
+    });
+
+    // 5. radio_buttons with slash block_id.
+    let rad_pt = vcx
+        .debug_bounds("bk-slash-errs/form/section/5/a_rad-fast")
+        .expect("radio option")
+        .center();
+    vcx.simulate_click(rad_pt, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(kit_check.read(cx).block_error("form/section/5").is_none());
+        assert!(kit_check.read(cx).block_error("form").is_some());
+    });
+
+    // 6. datetimepicker with slash block_id.
+    let dtp_pt = vcx
+        .debug_bounds("bk-dtp-slash-errs/form/section/6/a_dtp")
+        .expect("datetimepicker trigger")
+        .center();
+    vcx.simulate_click(dtp_pt, Modifiers::default());
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    vcx.simulate_keystrokes("down enter");
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(kit_check.read(cx).block_error("form/section/6").is_none());
+        assert!(kit_check.read(cx).block_error("form").is_some());
+    });
+
+    // 7. file_input clear + apply_file_input_selection with slash block_id.
+    let clear_pt = vcx
+        .debug_bounds("bk-file-clear-slash-errs/form/section/7/a_file")
+        .expect("file clear button")
+        .center();
+    vcx.simulate_click(clear_pt, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        assert!(kit_check.read(cx).block_error("form/section/7").is_none());
+        assert!(kit_check.read(cx).block_error("form").is_some());
+        kit_check.update(cx, |st, _| {
+            st.set_block_errors(HashMap::from([
+                ("form".to_owned(), "Still here".to_owned()),
+                (
+                    "form/section/7".to_owned(),
+                    "File required again".to_owned(),
+                ),
+            ]));
+        });
+        elements::apply_file_input_selection(
+            &kit_check,
+            "slash-errs/form/section/7/a_file".to_owned(),
+            "form/section/7",
+            vec![std::path::PathBuf::from("/tmp/new.pdf")],
+            2,
+            cx,
+        );
+        assert!(kit_check.read(cx).block_error("form/section/7").is_none());
+        assert!(kit_check.read(cx).block_error("form").is_some());
+    });
+}
+
+#[test]
+fn datetimepicker_tomorrow_9am_computes_local_nine_am_across_zones_and_dst() {
+    let at_utc = |y: i64, m: u32, d: u32, h: i64, min: i64, sec: i64| -> i64 {
+        slackless_core::types::time::days_from_civil(y, m, d) * 86_400 + h * 3_600 + min * 60 + sec
+    };
+
+    // 1. UTC at 14:37:22 -> tomorrow 09:00:00 UTC (NOT now + 86_400).
+    let now_utc = at_utc(2026, 6, 15, 14, 37, 22);
+    let tomorrow_utc = local_9am_days_ahead_with_offset(now_utc, 1, |_| 0);
+    assert_eq!(tomorrow_utc, at_utc(2026, 6, 16, 9, 0, 0));
+    assert_ne!(tomorrow_utc, now_utc + 86_400);
+
+    // 2. Negative UTC offset (PDT, UTC-07:00): 2026-06-15 02:00 UTC is 2026-06-14 19:00 local.
+    //    Tomorrow 09:00 local = 2026-06-15 09:00 PDT = 2026-06-15 16:00 UTC.
+    let base_utc = at_utc(2026, 6, 15, 2, 0, 0);
+    let tomorrow_pdt = local_9am_days_ahead_with_offset(base_utc, 1, |_| -7 * 3_600);
+    assert_eq!(tomorrow_pdt, at_utc(2026, 6, 15, 16, 0, 0));
+    assert_ne!(tomorrow_pdt, base_utc + 86_400);
+
+    // 3. Positive UTC offset (JST, UTC+09:00): 2026-06-15 20:15 UTC is 2026-06-16 05:15 local.
+    //    Tomorrow 09:00 local = 2026-06-17 09:00 JST = 2026-06-17 00:00 UTC.
+    let late_utc = at_utc(2026, 6, 15, 20, 15, 0);
+    let tomorrow_jst = local_9am_days_ahead_with_offset(late_utc, 1, |_| 9 * 3_600);
+    assert_eq!(tomorrow_jst, at_utc(2026, 6, 17, 0, 0, 0));
+
+    // 4. Spring-forward DST transition (America/New_York: 2026-03-08 07:00 UTC switches -5h -> -4h).
+    //    2026-03-08 01:00 UTC is 2026-03-07 20:00 EST (-5h).
+    //    Tomorrow 09:00 local = 2026-03-08 09:00 EDT (-4h) = 2026-03-08 13:00 UTC.
+    let dst_transition = at_utc(2026, 3, 8, 7, 0, 0);
+    let pre_dst = at_utc(2026, 3, 8, 1, 0, 0);
+    let tomorrow_dst = local_9am_days_ahead_with_offset(pre_dst, 1, |ts| {
+        if ts < dst_transition {
+            -5 * 3_600
+        } else {
+            -4 * 3_600
+        }
+    });
+    assert_eq!(tomorrow_dst, at_utc(2026, 3, 8, 13, 0, 0));
+}
+
+#[gpui::test]
+fn datetimepicker_widget_tomorrow_9am_preset_picks_local_9am_next_day(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::{Context, Modifiers, Render, Window};
+    use jiff::ToSpan as _;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+    });
+
+    let fixtures = Arc::new(crate::fixtures::load());
+    let ts = Ts::from("dtp-preset");
+    let blocks = vec![json!({
+        "type": "input",
+        "block_id": "b_dtp",
+        "label": { "type": "plain_text", "text": "Schedule" },
+        "element": { "type": "datetimepicker", "action_id": "a_dtp" }
+    })];
+    let kit = cx.new(|_| BlockKitState::default());
+
+    struct DtpHost {
+        fixtures: Arc<Fixtures>,
+        kit: Entity<BlockKitState>,
+        ts: Ts,
+        blocks: Vec<Json>,
+    }
+    impl Render for DtpHost {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let kcx = KitCx::new(&self.fixtures, Some(&self.kit), &self.ts);
+            div()
+                .size_full()
+                .p_4()
+                .child(render_raw_blocks(&self.blocks, &kcx, cx))
+        }
+    }
+
+    let kit_check = kit.clone();
+    let before = messages::now_secs();
+    let win = cx.open_window(gpui::size(px(640.), px(480.)), move |window, cx| {
+        let host = cx.new(|_| DtpHost {
+            fixtures,
+            kit,
+            ts,
+            blocks,
+        });
+        gpui_kit::base::Root::new(host, window, cx)
+    });
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+
+    let dtp_pt = vcx
+        .debug_bounds("bk-dtp-dtp-preset/b_dtp/a_dtp")
+        .expect("datetimepicker button")
+        .center();
+    vcx.simulate_click(dtp_pt, Modifiers::default());
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    // Presets are: [0] Now, [1] In 1 hour, [2] Tomorrow, 9:00 AM, [3] Next week.
+    vcx.simulate_keystrokes("down down down enter");
+    vcx.run_until_parked();
+    let after = messages::now_secs();
+
+    vcx.read(|cx| {
+        let picked: i64 = kit_check
+            .read(cx)
+            .choices
+            .get("dtp-preset/b_dtp/a_dtp")
+            .expect("Tomorrow, 9:00 AM preset stored in choices")
+            .parse()
+            .expect("numeric unix timestamp");
+        let expected_before = local_9am_days_ahead(before, 1);
+        let expected_after = local_9am_days_ahead(after, 1);
+        assert!(
+            picked == expected_before || picked == expected_after,
+            "picked {picked} must equal local tomorrow 9:00 AM ({expected_before}..={expected_after})"
+        );
+        let local_sec_of_day = (picked + messages::local_utc_offset(picked)).rem_euclid(86_400);
+        assert_eq!(
+            local_sec_of_day,
+            9 * 3_600,
+            "Tomorrow, 9:00 AM preset must land on exact local 09:00:00"
+        );
+        assert_eq!(messages::clock(picked, None), "9:00 AM");
+        let today = jiff::civil::Date::strptime("%Y-%m-%d", messages::iso_date(before))
+            .expect("valid today iso date");
+        let picked_date = jiff::civil::Date::strptime("%Y-%m-%d", messages::iso_date(picked))
+            .expect("valid picked iso date");
+        let next_day = today.checked_add(1.day()).expect("next calendar day");
+        let rollover_day = next_day.checked_add(1.day()).expect("rollover calendar day");
+        assert!(
+            picked_date == next_day || picked_date == rollover_day,
+            "picked date {picked_date} must be the next calendar day after {today}"
+        );
+    });
+}
+
+#[test]
+fn validate_text_input_hardens_email_and_url_edge_cases() {
+    let email = json!({ "type": "email_text_input" });
+    for valid in [
+        "alice@example.com",
+        "alice.smith+tag@sub.example.co.uk",
+        "ops@example-1.io",
+        "  alice@example.com  ",
+    ] {
+        assert!(
+            validate_text_input(&email, valid).is_none(),
+            "expected valid email {valid:?} to pass"
+        );
+    }
+    for invalid in [
+        "a@b@c.com",
+        "a@.b",
+        "a@b.",
+        "a@b..c",
+        "a@b..com",
+        ".a@example.com",
+        "a.@example.com",
+        "a..b@example.com",
+        "@example.com",
+        "alice@",
+        "alice@localhost",
+        "alice@example.c",
+        "alice@-example.com",
+        "alice@example-.com",
+        "alice smith@example.com",
+        "alice@exa mple.com",
+    ] {
+        assert!(
+            validate_text_input(&email, invalid).is_some(),
+            "expected invalid email {invalid:?} to fail"
+        );
+    }
+
+    let url = json!({ "type": "url_text_input" });
+    for valid in [
+        "https://example.com",
+        "HTTPS://example.com",
+        "HTTP://Example.COM/path?q=1#frag",
+        "http://localhost:3000",
+        "http://localhost/health",
+        "http://127.0.0.1:8080/status",
+        "https://[::1]:8443/api",
+        "https://sub-1.slack.com/app",
+    ] {
+        assert!(
+            validate_text_input(&url, valid).is_none(),
+            "expected valid url {valid:?} to pass"
+        );
+    }
+    for invalid in [
+        "https://.",
+        "https://..",
+        "https://foo..bar",
+        "https://.example.com",
+        "https://example.com.",
+        "https://-example.com",
+        "https://notadomain",
+        "javascript:alert(1)",
+        "ftp://example.com",
+        "http:example.com",
+        "https://",
+        "https:///path",
+        "https://example.com/a b",
+        "https://exa\tmple.com",
+    ] {
+        assert!(
+            validate_text_input(&url, invalid).is_some(),
+            "expected invalid url {invalid:?} to fail"
+        );
+    }
 }

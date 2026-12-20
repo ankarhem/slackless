@@ -31,22 +31,25 @@ pub(in crate::blockkit) fn datetimepicker(
     let presets = [
         ("Now", now),
         ("In 1 hour", now + 3_600),
-        ("Tomorrow, 9:00 AM", now + 86_400),
+        ("Tomorrow, 9:00 AM", local_9am_days_ahead(now, 1)),
         ("Next week", now + 7 * 86_400),
     ];
     let kit = kcx.kit.cloned();
     let base = action_base(element, block);
+    let block_id = resolve_block_id(Some(block), element, &key, kcx.ts);
     let (on_action, attachment) = (kcx.on_action.clone(), kcx.attachment);
     let confirm = element.get("confirm").filter(|v| v.is_object()).cloned();
     Button::new(SharedString::from(format!("bk-dtp-{key}")))
+        .debug_selector(|| format!("bk-dtp-{key}"))
         .outline()
         .with_size(Size::Small)
         .icon(IconName::Calendar)
         .label(format_dt(current))
         .dropdown_menu(move |mut menu, _, _| {
             for (preset_label, ts_val) in presets {
-                let (key, kit, base, on_action, confirm) = (
+                let (key, block_id, kit, base, on_action, confirm) = (
                     key.clone(),
+                    block_id.clone(),
                     kit.clone(),
                     base.clone(),
                     on_action.clone(),
@@ -57,11 +60,22 @@ pub(in crate::blockkit) fn datetimepicker(
                 menu = menu.item(
                     PopupMenuItem::new(item_label).on_click(move |_, window, cx| {
                         cx.stop_propagation();
-                        let (key, kit, base, on_action) =
-                            (key.clone(), kit.clone(), base.clone(), on_action.clone());
+                        let (key, block_id, kit, base, on_action) = (
+                            key.clone(),
+                            block_id.clone(),
+                            kit.clone(),
+                            base.clone(),
+                            on_action.clone(),
+                        );
                         let detail = format!("picked {formatted}");
                         maybe_confirm(confirm.as_ref(), window, cx, move |window, cx| {
-                            set_choice(kit.as_ref(), &key, &ts_val.to_string(), cx);
+                            set_choice_for_block(
+                                kit.as_ref(),
+                                &key,
+                                &block_id,
+                                &ts_val.to_string(),
+                                cx,
+                            );
                             let mut payload = base.clone();
                             payload["selected_date_time"] = ts_val.into();
                             dispatch_action(
@@ -168,6 +182,7 @@ pub(in crate::blockkit) fn datepicker(
     let next_month = view_month.checked_add(1.month()).unwrap_or(view_month);
     let (view_y, view_m) = (view_month.year(), view_month.month());
     let base = action_base(element, block);
+    let block_id = resolve_block_id(Some(block), element, &key, kcx.ts);
     let confirm = element.get("confirm").filter(|v| v.is_object()).cloned();
     let mut cells: Vec<Option<u32>> = vec![None; first_dow];
     cells.extend((1..=total_days as u32).map(Some));
@@ -255,9 +270,10 @@ pub(in crate::blockkit) fn datepicker(
                 let iso = format!("{view_y:04}-{view_m:02}-{day:02}");
                 let is_selected = selected.as_deref() == Some(iso.as_str());
                 let is_today = iso == today_iso;
-                let (kit, key_c, base, on_action, attachment, confirm) = (
+                let (kit, key_c, block_id_c, base, on_action, attachment, confirm) = (
                     kcx.kit.cloned(),
                     key.clone(),
+                    block_id.clone(),
                     base.clone(),
                     kcx.on_action.clone(),
                     kcx.attachment,
@@ -288,9 +304,10 @@ pub(in crate::blockkit) fn datepicker(
                         .child(day.to_string())
                         .on_click(move |_, window, cx| {
                             cx.stop_propagation();
-                            let (kit, key_c, base, on_action, iso_click) = (
+                            let (kit, key_c, block_id_c, base, on_action, iso_click) = (
                                 kit.clone(),
                                 key_c.clone(),
+                                block_id_c.clone(),
                                 base.clone(),
                                 on_action.clone(),
                                 iso_click.clone(),
@@ -300,9 +317,7 @@ pub(in crate::blockkit) fn datepicker(
                                     kit.update(cx, |state, cx| {
                                         state.choices.insert(key_c.clone(), iso_click.clone());
                                         state.open_calendars.remove(&key_c);
-                                        if let Some(block_id) = key_c.split('/').nth(1) {
-                                            state.clear_block_error(block_id);
-                                        }
+                                        state.clear_block_error(&block_id_c);
                                         cx.notify();
                                     });
                                 }
@@ -355,6 +370,7 @@ pub(in crate::blockkit) fn picker(spec: PickerSpec<'_>, kcx: &KitCx, cx: &App) -
         .or_else(|| text_of(&spec.element["placeholder"]).map(|s| plain_label(s, cx)))
         .unwrap_or_else(|| "Select".to_owned());
     let base = action_base(spec.element, spec.block);
+    let block_id = resolve_block_id(Some(spec.block), spec.element, &spec.key, kcx.ts);
     let confirm = spec
         .element
         .get("confirm")
@@ -364,6 +380,7 @@ pub(in crate::blockkit) fn picker(spec: PickerSpec<'_>, kcx: &KitCx, cx: &App) -
     dropdown(
         DropdownSpec {
             key: spec.key,
+            block_id,
             label,
             icon: Some(spec.icon),
             options: spec.options,

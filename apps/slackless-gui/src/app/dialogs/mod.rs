@@ -771,6 +771,12 @@ impl App {
         if self.huddle_invite_owner == Some(index) {
             self.dismiss_huddle_invite(cx);
         }
+        let team_id = self
+            .slots
+            .get(index)
+            .map(|slot| slot.team.id.clone())
+            .filter(|id| !id.as_str().is_empty());
+        crate::popout::close_popouts_for_workspace(index, team_id.as_ref(), cx);
         let retired_bridge = self.slots.get_mut(index).and_then(|slot| {
             slot.team = Team::default();
             slot.parked = None;
@@ -2416,5 +2422,105 @@ mod tests {
             vec![vec![22], vec![33]],
             "changing dm_sound and vip_sound must each trigger a preview playback once"
         );
+    }
+
+    #[::gpui::test]
+    fn evict_signed_out_slot_closes_signed_out_workspace_popouts_only(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            theme::init(cx);
+        });
+        let slot: Rc<RefCell<Option<Entity<App>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new(
+                Arc::new(fixtures::load()),
+                CoreBridge::offline(),
+                window,
+                cx,
+            );
+            *slot_in.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = slot.borrow_mut().take().expect("App");
+        vcx.run_until_parked();
+
+        // Helper to pop out one window and capture its newly created AnyWindowHandle.
+        fn open_and_capture<F>(
+            app: &Entity<App>,
+            vcx: &mut gpui::VisualTestContext,
+            f: F,
+        ) -> gpui::AnyWindowHandle
+        where
+            F: FnOnce(&mut App, &mut Window, &mut Context<App>),
+        {
+            let before: Vec<_> = vcx.update(|_, cx| cx.windows());
+            vcx.update(|window, cx| {
+                app.update(cx, |a, cx| f(a, window, cx));
+            });
+            vcx.run_until_parked();
+            vcx.update(|_, cx| {
+                cx.windows()
+                    .into_iter()
+                    .find(|w| !before.contains(w))
+                    .expect("popout window must open")
+            })
+        }
+
+        // 1. Open a Conversation popout on workspace 0.
+        let ws0_conv_win = open_and_capture(&app, vcx, |a, window, cx| {
+            let ch0 = a.channel.clone();
+            a.pop_out_conversation(ch0, window, cx);
+        });
+
+        // 2. Switch to workspace 1 and open both a Conversation popout and a Canvas popout on ws 1.
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| a.switch_workspace(1, window, cx));
+        });
+        vcx.run_until_parked();
+        let ws1_conv_win = open_and_capture(&app, vcx, |a, window, cx| {
+            let ch1 = a.channel.clone();
+            a.pop_out_conversation(ch1, window, cx);
+        });
+        let ws1_canvas_win = open_and_capture(&app, vcx, |a, window, cx| {
+            let doc =
+                crate::canvas::CanvasDoc::from_markdown("Runbook".into(), "Local".into(), "# Hi");
+            a.pop_out_canvas(doc, None, window, cx);
+        });
+
+        // 3. Also open an active-following Activity popout (must remain open across ws 1 sign-out).
+        let activity_win = open_and_capture(&app, vcx, |a, window, cx| {
+            a.pop_out_activity(window, cx);
+        });
+
+        // 4. Sign out of workspace 1 -> switches to ws 0 and evicts slot 1.
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| a.sign_out_in(1, window, cx));
+        });
+        vcx.run_until_parked();
+
+        vcx.update(|_, cx| {
+            let open_wins = cx.windows();
+            assert_eq!(app.read(cx).workspace, 0);
+            assert!(
+                !open_wins.contains(&ws1_conv_win),
+                "signed-out workspace Conversation popout must be closed"
+            );
+            assert!(
+                !open_wins.contains(&ws1_canvas_win),
+                "signed-out workspace Canvas popout must be closed"
+            );
+            assert!(
+                open_wins.contains(&ws0_conv_win),
+                "remaining workspace Conversation popout must stay open"
+            );
+            assert!(
+                open_wins.contains(&activity_win),
+                "active-following Activity popout must stay open when another workspace signs out"
+            );
+        });
     }
 }
