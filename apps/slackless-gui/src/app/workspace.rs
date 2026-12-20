@@ -490,7 +490,7 @@ pub(super) fn subscribe_workspace(
                     this.save_for_later(request, cx);
                 }
                 MessageListEvent::Changed { channel, change } => {
-                    this.post_change(channel, change);
+                    this.post_change_in(channel, change, window, cx);
                     if let MessageChange::MarkUnread { ts } = change {
                         this.apply_local_mark_unread(channel, ts.clone(), cx);
                     }
@@ -744,12 +744,15 @@ pub(super) fn subscribe_workspace(
                     thread_ts,
                     content,
                     files,
+                    broadcast,
                 } => {
-                    this.upload_files(
+                    this.upload_files_from(
                         channel.clone(),
                         Some(thread_ts.clone()),
+                        *broadcast,
                         content.clone(),
                         files.clone(),
+                        messaging::OutgoingOrigin::ThreadPanel,
                         window,
                         cx,
                     );
@@ -818,7 +821,9 @@ pub(super) fn subscribe_workspace(
                     }
                     this.save_for_later(request, cx);
                 }
-                ThreadPanelEvent::Changed { channel, change } => this.post_change(channel, change),
+                ThreadPanelEvent::Changed { channel, change } => {
+                    this.post_change_in(channel, change, window, cx);
+                }
                 ThreadPanelEvent::SetSubscribed {
                     channel,
                     thread_ts,

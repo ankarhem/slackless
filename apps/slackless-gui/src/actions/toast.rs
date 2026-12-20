@@ -13,7 +13,8 @@ use gpui_kit::gpui::{
     AnyView, App, ClipboardItem, Div, FontWeight, InteractiveElement as _, ParentElement as _,
     SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
-use slackless_core::types::{ChannelId, Message, Team, Ts};
+use serde_json::Value;
+use slackless_core::types::{Block, ChannelId, Message, Team, Ts};
 
 use super::{ActionHandler, MessageAction};
 use crate::fixtures::Fixtures;
@@ -122,6 +123,149 @@ pub fn copy_link(
     copy_url(&link, window, cx);
 }
 
+fn push_non_empty(out: &mut Vec<String>, text: String) {
+    if !text.trim().is_empty() {
+        out.push(text);
+    }
+}
+
+fn extract_text_object(value: &Value, fixtures: &Fixtures) -> Option<String> {
+    if let Some(s) = value.as_str() {
+        let plain = crate::messages::plain_text(s, fixtures);
+        return (!plain.trim().is_empty()).then_some(plain);
+    }
+    let obj = value.as_object()?;
+    let raw = obj.get("text")?.as_str()?;
+    let text = if obj.get("type").and_then(Value::as_str) == Some("plain_text") {
+        raw.to_owned()
+    } else {
+        crate::messages::plain_text(raw, fixtures)
+    };
+    (!text.trim().is_empty()).then_some(text)
+}
+
+fn extract_block_text(block: &Block, fixtures: &Fixtures, out: &mut Vec<String>) {
+    match block {
+        Block::RichText(_) => {
+            if let Some(doc) = crate::editor::from_rich_text(std::slice::from_ref(block), fixtures)
+            {
+                let plain = crate::messages::plain_text(&doc.to_mrkdwn(), fixtures);
+                push_non_empty(out, plain);
+            }
+        }
+        Block::Unknown { r#type, raw } => match r#type.as_str() {
+            "header" | "markdown" => {
+                if let Some(text) = raw
+                    .get("text")
+                    .and_then(|v| extract_text_object(v, fixtures))
+                {
+                    out.push(text);
+                }
+            }
+            "section" => {
+                if let Some(text) = raw
+                    .get("text")
+                    .and_then(|v| extract_text_object(v, fixtures))
+                {
+                    out.push(text);
+                }
+                if let Some(fields) = raw.get("fields").and_then(Value::as_array) {
+                    for field in fields {
+                        if let Some(text) = extract_text_object(field, fixtures) {
+                            out.push(text);
+                        }
+                    }
+                }
+            }
+            "context" => {
+                if let Some(elements) = raw.get("elements").and_then(Value::as_array) {
+                    let parts: Vec<String> = elements
+                        .iter()
+                        .filter_map(|el| extract_text_object(el, fixtures))
+                        .collect();
+                    if !parts.is_empty() {
+                        out.push(parts.join(" "));
+                    }
+                }
+            }
+            "image" | "video" => {
+                if let Some(title) = raw
+                    .get("title")
+                    .and_then(|v| extract_text_object(v, fixtures))
+                {
+                    out.push(title);
+                } else if let Some(alt) = raw
+                    .get("alt_text")
+                    .and_then(|v| extract_text_object(v, fixtures))
+                {
+                    out.push(alt);
+                }
+            }
+            _ => {
+                for key in ["title", "text", "description"] {
+                    if let Some(val) = raw.get(key).and_then(|v| extract_text_object(v, fixtures)) {
+                        out.push(val);
+                    }
+                }
+            }
+        },
+    }
+}
+
+/// Extract readable plain text from `message` for "Copy message", falling back to Block Kit
+/// blocks and legacy attachments when `message.text` is empty.
+fn message_copy_text(fixtures: &Fixtures, message: &Message) -> String {
+    let primary = crate::messages::plain_text(&message.text, fixtures);
+    if !primary.trim().is_empty() {
+        return primary;
+    }
+
+    let mut parts = Vec::new();
+    for block in &message.blocks {
+        extract_block_text(block, fixtures, &mut parts);
+    }
+    for att in &message.attachments {
+        let start = parts.len();
+        for field in [
+            att.pretext.as_deref(),
+            att.title.as_deref(),
+            att.text.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            push_non_empty(&mut parts, crate::messages::plain_text(field, fixtures));
+        }
+        for af in &att.fields {
+            let title = af
+                .title
+                .as_deref()
+                .map(|t| crate::messages::plain_text(t, fixtures))
+                .filter(|t| !t.trim().is_empty());
+            let value = af
+                .value
+                .as_deref()
+                .map(|v| crate::messages::plain_text(v, fixtures))
+                .filter(|v| !v.trim().is_empty());
+            match (title, value) {
+                (Some(t), Some(v)) => parts.push(format!("{t}: {v}")),
+                (Some(t), None) => parts.push(t),
+                (None, Some(v)) => parts.push(v),
+                (None, None) => {}
+            }
+        }
+        for block in &att.blocks {
+            extract_block_text(block, fixtures, &mut parts);
+        }
+        if parts.len() == start
+            && let Some(fallback) = att.fallback.as_deref()
+        {
+            push_non_empty(&mut parts, crate::messages::plain_text(fallback, fixtures));
+        }
+    }
+    parts.join("\n")
+}
+
 /// Copy `message`'s plain text to the clipboard with a consistent confirmation toast.
 pub fn copy_message_text(
     fixtures: &Fixtures,
@@ -129,7 +273,7 @@ pub fn copy_message_text(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let text = crate::messages::plain_text(&message.text, fixtures);
+    let text = message_copy_text(fixtures, message);
     cx.write_to_clipboard(ClipboardItem::new_string(text));
     notify("Copied", "Message text copied.", window, cx);
 }
@@ -243,6 +387,8 @@ pub fn confirm_delete(
 
 #[cfg(test)]
 mod tests {
+    use gpui_kit::gpui;
+
     use super::*;
 
     /// Parse a Slack permalink using the same path/query grammar as `app::helpers::parse_permalink`.
@@ -306,5 +452,119 @@ mod tests {
             thread_permalink(&empty_domain_team, &channel, &root_ts, &root_ts),
             "https://app.slack.com/archives/D0ALICE/p17600000000123456"
         );
+    }
+
+    #[test]
+    fn message_copy_text_falls_back_to_blocks_and_attachments() {
+        use serde_json::json;
+        use slackless_core::types::{Attachment, AttachmentField, RichTextBlock};
+
+        let fixtures = crate::fixtures::load();
+
+        // 1. Non-empty `message.text` continues to take precedence.
+        let plain_msg = Message {
+            text: "Hello *world*".to_owned(),
+            blocks: vec![Block::from_value(json!({
+                "type": "header",
+                "text": { "type": "plain_text", "text": "Ignored header" }
+            }))],
+            ..Default::default()
+        };
+        assert_eq!(message_copy_text(&fixtures, &plain_msg), "Hello world");
+
+        // 2. Block-only message (rich_text, header, section + fields, context).
+        let block_msg = Message {
+            text: String::new(),
+            blocks: vec![
+                Block::from_value(json!({
+                    "type": "header",
+                    "text": { "type": "plain_text", "text": "Release v2.4" }
+                })),
+                Block::from_value(json!({
+                    "type": "section",
+                    "text": { "type": "mrkdwn", "text": "All *checks* green" },
+                    "fields": [
+                        { "type": "mrkdwn", "text": "*Env*: prod" }
+                    ]
+                })),
+                Block::RichText(RichTextBlock::plain_text("Rollout complete")),
+                Block::from_value(json!({
+                    "type": "context",
+                    "elements": [
+                        { "type": "plain_text", "text": "CI Bot" },
+                        { "type": "mrkdwn", "text": "2m ago" }
+                    ]
+                })),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            message_copy_text(&fixtures, &block_msg),
+            "Release v2.4\nAll checks green\nEnv: prod\nRollout complete\nCI Bot 2m ago"
+        );
+
+        // 3. Attachment-only message with pretext, title, text, and fields (avoids duplicating fallback).
+        let att_msg = Message {
+            text: String::new(),
+            attachments: vec![Attachment {
+                pretext: Some("Pager alert".to_owned()),
+                title: Some("High CPU".to_owned()),
+                text: Some("Node *web-1* at 95%".to_owned()),
+                fallback: Some("Duplicate fallback".to_owned()),
+                fields: vec![AttachmentField {
+                    title: Some("Region".to_owned()),
+                    value: Some("eu-north-1".to_owned()),
+                    short: true,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            message_copy_text(&fixtures, &att_msg),
+            "Pager alert\nHigh CPU\nNode web-1 at 95%\nRegion: eu-north-1"
+        );
+
+        // 4. Fallback-only attachment.
+        let fallback_msg = Message {
+            text: String::new(),
+            attachments: vec![Attachment {
+                fallback: Some("Build #42 succeeded".to_owned()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            message_copy_text(&fixtures, &fallback_msg),
+            "Build #42 succeeded"
+        );
+    }
+
+    #[gpui::test]
+    fn copy_message_text_writes_block_fallback_to_clipboard(cx: &mut gpui::TestAppContext) {
+        use gpui::{AppContext as _, EmptyView};
+        use serde_json::json;
+
+        cx.update(gpui_kit::init);
+        let (_root, vcx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|_| EmptyView);
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let fixtures = crate::fixtures::load();
+        let msg = Message {
+            text: String::new(),
+            blocks: vec![Block::from_value(json!({
+                "type": "section",
+                "text": { "type": "mrkdwn", "text": "*Bot* summary ready" }
+            }))],
+            ..Default::default()
+        };
+        vcx.update(|window, cx| {
+            copy_message_text(&fixtures, &msg, window, cx);
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()),
+                Some("Bot summary ready".to_owned())
+            );
+        });
     }
 }

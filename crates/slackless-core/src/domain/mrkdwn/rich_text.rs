@@ -11,8 +11,11 @@ use crate::types::rich_text::{
 use crate::types::{Block, RichTextBlock, RichTextContainer, RichTextElement, TextStyle};
 
 use super::doc::{Atom, Doc, LineKind, Style};
-use super::parse::{ParsedDoc, Piece};
-use super::spans::{Directory, PlainDirectory, SOFT_INDENT};
+use super::parse::{ParsedDoc, ParsedLine, Piece};
+use super::spans::{Directory, PlainDirectory, SOFT_INDENT, fence_language};
+
+const LIST_INDENT_STEP: usize = 2;
+const MAX_LIST_INDENT: u32 = 16;
 
 /// Convert Slack `mrkdwn` directly into a Slack [`RichTextBlock`] (tests only).
 #[cfg(any(test, feature = "test-support"))]
@@ -120,7 +123,13 @@ impl RichTextReader<'_> {
                 true
             }
             RichTextContainer::Preformatted(code) => {
-                self.begin_line("```");
+                let lang = code.language.as_deref().map(str::trim).filter(|l| {
+                    !l.is_empty() && !l.contains('`') && !l.contains(char::is_whitespace)
+                });
+                match lang {
+                    Some(lang) => self.begin_line(&format!("```{lang}")),
+                    None => self.begin_line("```"),
+                }
                 self.begin_line("");
                 self.code_elements(&code.elements);
                 self.begin_line("```");
@@ -131,6 +140,9 @@ impl RichTextReader<'_> {
                 true
             }
             RichTextContainer::List(list) => {
+                let indent = list.indent.unwrap_or(0).min(MAX_LIST_INDENT) as usize;
+                let lead = " ".repeat(indent * LIST_INDENT_STEP);
+                let continuation = format!("{lead}{SOFT_INDENT}");
                 let mut number = u64::from(list.offset.unwrap_or(0));
                 let mut any = false;
                 for item in &list.elements {
@@ -146,13 +158,13 @@ impl RichTextReader<'_> {
                     match list.style {
                         ListStyle::Ordered => {
                             number = number.saturating_add(1);
-                            self.begin_line(&format!("{number}. "));
+                            self.begin_line(&format!("{lead}{number}. "));
                         }
                         ListStyle::Bullet | ListStyle::Other(_) => {
-                            self.begin_line("- ");
+                            self.begin_line(&format!("{lead}- "));
                         }
                     }
-                    self.elements(elements, SOFT_INDENT);
+                    self.elements(elements, &continuation);
                     any = true;
                 }
                 any
@@ -546,63 +558,186 @@ fn from_text_style(style: Option<TextStyle>) -> Style {
     out
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Above {
+    Plain,
+    Quote,
+    Code,
+    Fence,
+    Heading(u8),
+    Divider,
+    List,
+}
+
+fn overlaps_atom(doc: &Doc, range: Range<usize>) -> bool {
+    let atoms = doc.atoms();
+    let ix = atoms.partition_point(|a| a.range.end <= range.start);
+    atoms.get(ix).is_some_and(|a| a.range.start < range.end)
+}
+
+/// Detect a list line at any nesting level (including indented list items left as `None` or
+/// `LineKind::Soft` by [`Doc::parse`]), returning `(style, indent, content_range, ordered_number)`.
+fn detect_list_line(
+    doc: &Doc,
+    line: &ParsedLine,
+    ordered_open: &[bool],
+) -> Option<(ListStyle, u32, Range<usize>, Option<u32>)> {
+    match line.kind {
+        Some(LineKind::Bullet) => {
+            return Some((ListStyle::Bullet, 0, line.content.clone(), None));
+        }
+        Some(LineKind::Ordered) => {
+            let prefix = &doc.text()[line.prefix.clone()];
+            let num = prefix
+                .strip_suffix(". ")
+                .and_then(|d| d.parse::<u32>().ok());
+            return Some((ListStyle::Ordered, 0, line.content.clone(), num));
+        }
+        None | Some(LineKind::Soft) => {}
+        _ => return None,
+    }
+
+    let raw = &doc.text()[line.start..line.end];
+    let spaces = raw.bytes().take_while(|&b| b == b' ').count();
+    let after = &raw[spaces..];
+    let indent = ((spaces / LIST_INDENT_STEP) as u32).min(MAX_LIST_INDENT);
+    let is_ordered_open = ordered_open.get(indent as usize).copied().unwrap_or(false);
+
+    if spaces >= LIST_INDENT_STEP {
+        for marker in ["- ", "\u{2022} "] {
+            if after.starts_with(marker) {
+                let prefix_len = spaces + marker.len();
+                if !overlaps_atom(doc, line.start..line.start + prefix_len) {
+                    return Some((
+                        ListStyle::Bullet,
+                        indent,
+                        line.start + prefix_len..line.end,
+                        None,
+                    ));
+                }
+            }
+        }
+    }
+
+    if spaces >= LIST_INDENT_STEP || (spaces == 0 && is_ordered_open) {
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0
+            && after[digits..].starts_with(". ")
+            && let Ok(num) = after[..digits].parse::<u32>()
+            && (num == 1 || (num > 1 && is_ordered_open))
+        {
+            let prefix_len = spaces + digits + 2;
+            if !overlaps_atom(doc, line.start..line.start + prefix_len) {
+                return Some((
+                    ListStyle::Ordered,
+                    indent,
+                    line.start + prefix_len..line.end,
+                    Some(num),
+                ));
+            }
+        }
+    }
+
+    None
+}
+
 impl Doc {
     /// Convert this document into Slack's `rich_text` Block Kit representation.
     pub fn to_rich_text(&self) -> RichTextBlock {
         let parsed = self.parse();
         let mut containers: Vec<RichTextContainer> = Vec::new();
-        let mut above: Option<Option<LineKind>> = None;
+        let mut above: Option<Above> = None;
+        let mut in_fence = false;
+        let mut pending_fence_language: Option<String> = None;
+        let mut ordered_open: Vec<bool> = Vec::new();
         for line in &parsed.lines {
             if line.kind == Some(LineKind::Fence) {
-                above = Some(Some(LineKind::Fence));
+                in_fence = !in_fence;
+                pending_fence_language = if in_fence {
+                    fence_language(&self.text()[line.start..line.end]).map(str::to_owned)
+                } else {
+                    None
+                };
+                ordered_open.clear();
+                above = Some(Above::Fence);
                 continue;
             }
+            if let Some((style, indent, content, num)) = detect_list_line(self, line, &ordered_open)
+            {
+                let idx = indent as usize;
+                if ordered_open.len() <= idx {
+                    ordered_open.resize(idx + 1, false);
+                }
+                ordered_open.truncate(idx + 1);
+                ordered_open[idx] = style == ListStyle::Ordered;
+
+                let elements = line_elements(self, &parsed, Some(LineKind::Bullet), content);
+                if above == Some(Above::List)
+                    && let Some(RichTextContainer::List(list)) = containers.last_mut()
+                    && list.style == style
+                    && list.indent.unwrap_or(0) == indent
+                {
+                    list.elements.push(section(elements));
+                } else {
+                    let offset = if style == ListStyle::Ordered {
+                        num.filter(|&n| n > 1).map(|n| n - 1)
+                    } else {
+                        None
+                    };
+                    containers.push(RichTextContainer::List(RichTextList {
+                        style,
+                        elements: vec![section(elements)],
+                        indent: Some(indent),
+                        offset,
+                        border: Some(0),
+                    }));
+                }
+                above = Some(Above::List);
+                continue;
+            }
+            if above == Some(Above::List)
+                && matches!(line.kind, None | Some(LineKind::Soft))
+                && let Some(RichTextContainer::List(list)) = containers.last_mut()
+            {
+                let cur_indent = list.indent.unwrap_or(0) as usize;
+                let soft_spaces = cur_indent * LIST_INDENT_STEP + SOFT_INDENT.len();
+                let raw = &self.text()[line.start..line.end];
+                let spaces = raw.bytes().take_while(|&b| b == b' ').count();
+                if spaces >= soft_spaces
+                    && !overlaps_atom(self, line.start..line.start + soft_spaces)
+                {
+                    let content = line.start + soft_spaces..line.end;
+                    let elements = line_elements(self, &parsed, Some(LineKind::Soft), content);
+                    if let Some(RichTextContainer::Section(item)) = list.elements.last_mut() {
+                        extend_line(&mut item.elements, elements);
+                    }
+                    continue;
+                }
+            }
+
+            ordered_open.clear();
             let elements = line_elements(self, &parsed, line.kind, line.content.clone());
             let last = containers.last_mut();
             match (line.kind, last) {
-                (None, Some(RichTextContainer::Section(section))) if above == Some(None) => {
+                (None, Some(RichTextContainer::Section(section)))
+                    if above == Some(Above::Plain) =>
+                {
                     extend_line(&mut section.elements, elements);
                 }
                 (Some(LineKind::Quote), Some(RichTextContainer::Quote(quote)))
-                    if above == Some(Some(LineKind::Quote)) =>
+                    if above == Some(Above::Quote) =>
                 {
                     extend_line(&mut quote.elements, elements);
                 }
                 (Some(LineKind::Code), Some(RichTextContainer::Preformatted(code)))
-                    if above == Some(Some(LineKind::Code)) =>
+                    if above == Some(Above::Code) =>
                 {
                     extend_line(&mut code.elements, elements);
                 }
                 (Some(LineKind::Heading(level)), Some(RichTextContainer::Header(header)))
-                    if above == Some(Some(LineKind::Heading(level)))
-                        && header.level == Some(level) =>
+                    if above == Some(Above::Heading(level)) && header.level == Some(level) =>
                 {
                     extend_line(&mut header.elements, elements);
-                }
-                (Some(LineKind::Soft), Some(RichTextContainer::List(list))) => {
-                    if let Some(RichTextContainer::Section(item)) = list.elements.last_mut() {
-                        extend_line(&mut item.elements, elements);
-                    }
-                }
-                (
-                    Some(kind @ (LineKind::Bullet | LineKind::Ordered)),
-                    Some(RichTextContainer::List(list)),
-                ) if list.style == list_style(kind)
-                    && matches!(
-                        above,
-                        Some(Some(LineKind::Bullet | LineKind::Ordered | LineKind::Soft))
-                    ) =>
-                {
-                    list.elements.push(section(elements));
-                }
-                (Some(kind @ (LineKind::Bullet | LineKind::Ordered)), _) => {
-                    containers.push(RichTextContainer::List(RichTextList {
-                        style: list_style(kind),
-                        elements: vec![section(elements)],
-                        indent: Some(0),
-                        offset: None,
-                        border: Some(0),
-                    }));
                 }
                 (Some(LineKind::Quote), _) => {
                     containers.push(RichTextContainer::Quote(RichTextQuote {
@@ -614,7 +749,7 @@ impl Doc {
                     containers.push(RichTextContainer::Preformatted(RichTextPreformatted {
                         elements,
                         border: Some(0),
-                        language: None,
+                        language: pending_fence_language.take(),
                     }));
                 }
                 (Some(LineKind::Heading(level)), _) => {
@@ -626,11 +761,22 @@ impl Doc {
                 (Some(LineKind::Divider), _) => {
                     containers.push(RichTextContainer::Divider(RichTextDivider::default()));
                 }
-                (None | Some(LineKind::Soft) | Some(LineKind::Fence), _) => {
+                (
+                    None
+                    | Some(LineKind::Soft | LineKind::Bullet | LineKind::Ordered | LineKind::Fence),
+                    _,
+                ) => {
                     containers.push(section(elements));
                 }
             }
-            above = Some(line.kind);
+            above = Some(match line.kind {
+                None | Some(LineKind::Soft | LineKind::Bullet | LineKind::Ordered) => Above::Plain,
+                Some(LineKind::Quote) => Above::Quote,
+                Some(LineKind::Code) => Above::Code,
+                Some(LineKind::Fence) => Above::Fence,
+                Some(LineKind::Heading(level)) => Above::Heading(level),
+                Some(LineKind::Divider) => Above::Divider,
+            });
         }
         prune(&mut containers);
         RichTextBlock {
@@ -760,19 +906,6 @@ fn url_start(text: &str) -> Option<usize> {
                 .is_none_or(|c| c.is_whitespace() || "(<[".contains(c))
         })
         .min()
-}
-
-fn list_style(kind: LineKind) -> ListStyle {
-    match kind {
-        LineKind::Ordered => ListStyle::Ordered,
-        LineKind::Bullet
-        | LineKind::Quote
-        | LineKind::Code
-        | LineKind::Fence
-        | LineKind::Soft
-        | LineKind::Heading(_)
-        | LineKind::Divider => ListStyle::Bullet,
-    }
 }
 
 fn section(elements: Vec<RichTextElement>) -> RichTextContainer {
@@ -947,5 +1080,166 @@ mod tests {
         push(&mut next_none, link("https://a.example", Some("a"), None));
         push(&mut next_none, link("https://a.example", None, None));
         assert_eq!(next_none.len(), 2);
+    }
+
+    #[test]
+    fn fenced_code_block_language_round_trips_across_mrkdwn_draft_and_rich_text() {
+        let input = "```rust\nfn main() {}\n```";
+        let doc = super::super::spans::from_mrkdwn(input, &PlainDirectory);
+        let rt = doc.to_rich_text();
+        assert_eq!(
+            rt.elements,
+            vec![RichTextContainer::Preformatted(RichTextPreformatted {
+                elements: vec![text("fn main() {}", None)],
+                border: Some(0),
+                language: Some("rust".to_owned()),
+            })]
+        );
+
+        let rebuilt =
+            from_rich_text(&[Block::RichText(rt.clone())], &PlainDirectory).expect("rich_text doc");
+        assert_eq!(rebuilt.text(), input);
+        assert_eq!(rebuilt.to_mrkdwn(), input);
+        assert_eq!(rebuilt.to_draft(), input);
+        assert_eq!(rebuilt.to_rich_text(), rt);
+
+        // An empty language-tagged fence followed by a plain fence must not leak the language.
+        let leaky = Doc::from("```rust\n```\n```\nplain\n```");
+        assert_eq!(
+            leaky.to_rich_text().elements,
+            vec![RichTextContainer::Preformatted(RichTextPreformatted {
+                elements: vec![text("plain", None)],
+                border: Some(0),
+                language: None,
+            })]
+        );
+    }
+
+    #[test]
+    fn nested_rich_text_lists_preserve_indent_for_bullet_and_ordered_lists() {
+        let bullet_block = RichTextBlock {
+            block_id: None,
+            elements: vec![
+                RichTextContainer::List(RichTextList {
+                    style: ListStyle::Bullet,
+                    elements: vec![section(vec![text("top", None)])],
+                    indent: Some(0),
+                    offset: None,
+                    border: Some(0),
+                }),
+                RichTextContainer::List(RichTextList {
+                    style: ListStyle::Bullet,
+                    elements: vec![
+                        section(vec![text("level one a", None)]),
+                        section(vec![
+                            text("level one ", None),
+                            text(
+                                "bold",
+                                Some(TextStyle {
+                                    bold: true,
+                                    ..TextStyle::default()
+                                }),
+                            ),
+                        ]),
+                    ],
+                    indent: Some(1),
+                    offset: None,
+                    border: Some(0),
+                }),
+                RichTextContainer::List(RichTextList {
+                    style: ListStyle::Bullet,
+                    elements: vec![section(vec![text("level two", None)])],
+                    indent: Some(2),
+                    offset: None,
+                    border: Some(0),
+                }),
+                RichTextContainer::List(RichTextList {
+                    style: ListStyle::Bullet,
+                    elements: vec![section(vec![text("back to top", None)])],
+                    indent: Some(0),
+                    offset: None,
+                    border: Some(0),
+                }),
+            ],
+        };
+        let bullet_doc = from_rich_text(&[Block::RichText(bullet_block.clone())], &PlainDirectory)
+            .expect("bullet rich_text");
+        assert_eq!(
+            bullet_doc.text(),
+            "- top\n  - level one a\n  - level one *bold*\n    - level two\n- back to top"
+        );
+        assert_eq!(bullet_doc.to_rich_text(), bullet_block);
+
+        let ordered_block = RichTextBlock {
+            block_id: None,
+            elements: vec![
+                RichTextContainer::List(RichTextList {
+                    style: ListStyle::Ordered,
+                    elements: vec![section(vec![text("first", None)])],
+                    indent: Some(0),
+                    offset: None,
+                    border: Some(0),
+                }),
+                RichTextContainer::List(RichTextList {
+                    style: ListStyle::Ordered,
+                    elements: vec![
+                        section(vec![text("sub one", None)]),
+                        section(vec![text("sub two", None)]),
+                    ],
+                    indent: Some(1),
+                    offset: None,
+                    border: Some(0),
+                }),
+                RichTextContainer::List(RichTextList {
+                    style: ListStyle::Ordered,
+                    elements: vec![section(vec![text("deep", None)])],
+                    indent: Some(2),
+                    offset: None,
+                    border: Some(0),
+                }),
+                RichTextContainer::List(RichTextList {
+                    style: ListStyle::Ordered,
+                    elements: vec![section(vec![text("second", None)])],
+                    indent: Some(0),
+                    offset: Some(1),
+                    border: Some(0),
+                }),
+            ],
+        };
+        let ordered_doc =
+            from_rich_text(&[Block::RichText(ordered_block.clone())], &PlainDirectory)
+                .expect("ordered rich_text");
+        assert_eq!(
+            ordered_doc.text(),
+            "1. first\n  1. sub one\n  2. sub two\n    1. deep\n2. second"
+        );
+        assert_eq!(ordered_doc.to_rich_text(), ordered_block);
+
+        // Soft line break inside an indented list item stays attached to that item.
+        let multiline_nested = RichTextBlock {
+            block_id: None,
+            elements: vec![
+                RichTextContainer::List(RichTextList {
+                    style: ListStyle::Bullet,
+                    elements: vec![section(vec![text("outer", None)])],
+                    indent: Some(0),
+                    offset: None,
+                    border: Some(0),
+                }),
+                RichTextContainer::List(RichTextList {
+                    style: ListStyle::Bullet,
+                    elements: vec![section(vec![text("line 1\nline 2", None)])],
+                    indent: Some(1),
+                    offset: None,
+                    border: Some(0),
+                }),
+            ],
+        };
+        let multi_doc = from_rich_text(
+            &[Block::RichText(multiline_nested.clone())],
+            &PlainDirectory,
+        )
+        .expect("multiline nested rich_text");
+        assert_eq!(multi_doc.to_rich_text(), multiline_nested);
     }
 }

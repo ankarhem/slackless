@@ -638,6 +638,24 @@ impl FilesBackend for SlackApi {
     ) -> api::Result<Vec<File>> {
         SlackApi::upload_files(self, &channel, thread_ts.as_ref(), content.as_ref(), &files).await
     }
+    async fn upload_files_with_broadcast(
+        &self,
+        channel: ChannelId,
+        thread_ts: Option<Ts>,
+        broadcast: bool,
+        content: Option<MessageContent>,
+        files: Vec<UploadFile>,
+    ) -> api::Result<Vec<File>> {
+        SlackApi::upload_files_with_broadcast(
+            self,
+            &channel,
+            thread_ts.as_ref(),
+            broadcast,
+            content.as_ref(),
+            &files,
+        )
+        .await
+    }
     async fn delete_file(&self, file_id: String) -> api::Result<()> {
         self.files_delete(&file_id).await
     }

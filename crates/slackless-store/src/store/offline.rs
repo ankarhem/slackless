@@ -140,6 +140,62 @@ impl Store {
         Ok(id)
     }
 
+    /// Remove persisted offline message mutations targeting `(channel, ts)` in `workspace` whose
+    /// JSON variant name is in `variants` (e.g. `"EditMessage"`, `"SetPinned"`, `"DeleteMessage"`).
+    /// When `max_id` is `Some(cap)`, only rows with `id <= cap` are deleted so newer mutations
+    /// queued while an online request was in flight remain intact. Returns how many rows were
+    /// deleted.
+    pub fn prune_offline_message_mutations(
+        &mut self,
+        workspace: &TeamId,
+        channel: &ChannelId,
+        ts: &Ts,
+        variants: &[&str],
+        max_id: Option<i64>,
+    ) -> Result<usize> {
+        self.ensure_writable()?;
+        if variants.is_empty() {
+            return Ok(0);
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let deleted =
+            delete_offline_message_mutations_in_tx(&tx, workspace, channel, ts, variants, max_id)?;
+        tx.commit()?;
+        Ok(deleted)
+    }
+
+    /// Atomically prune any older persisted offline message mutations targeting `(channel, ts)`
+    /// whose JSON variant name is in `variants` and insert `payload`, returning the newly inserted
+    /// row id.
+    pub fn replace_offline_message_mutation(
+        &mut self,
+        workspace: &TeamId,
+        channel: &ChannelId,
+        ts: &Ts,
+        variants: &[&str],
+        payload: &str,
+    ) -> Result<i64> {
+        self.ensure_writable()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !variants.is_empty() {
+            delete_offline_message_mutations_in_tx(&tx, workspace, channel, ts, variants, None)?;
+        }
+        {
+            let mut ins = tx.prepare_cached(
+                "INSERT INTO offline_queue (workspace_id, payload, created_at)
+                 VALUES (?1, ?2, ?3)",
+            )?;
+            ins.execute(params![workspace.as_str(), payload, now_epoch_secs()])?;
+        }
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(id)
+    }
+
     /// Remove all persisted offline mutations for `workspace`.
     #[cfg(test)]
     pub fn clear_offline(&mut self, workspace: &TeamId) -> Result<()> {
@@ -150,6 +206,46 @@ impl Store {
         stmt.execute(params![workspace.as_str()])?;
         Ok(())
     }
+}
+
+fn delete_offline_message_mutations_in_tx(
+    tx: &Transaction<'_>,
+    workspace: &TeamId,
+    channel: &ChannelId,
+    ts: &Ts,
+    variants: &[&str],
+    max_id: Option<i64>,
+) -> Result<usize> {
+    let mut stmt = tx.prepare_cached(
+        "DELETE FROM offline_queue
+         WHERE workspace_id = ?1
+           AND (?4 IS NULL OR id <= ?4)
+           AND CASE WHEN json_valid(payload) = 1
+                    THEN (json_extract(payload, ?5) = ?2
+                      AND json_extract(payload, ?6) = ?3)
+                    ELSE 0 END = 1",
+    )?;
+    let mut total = 0usize;
+    for variant in variants {
+        if variant.is_empty()
+            || !variant
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            continue;
+        }
+        let ch_path = format!("$.{variant}.channel");
+        let ts_path = format!("$.{variant}.ts");
+        total += stmt.execute(params![
+            workspace.as_str(),
+            channel.as_str(),
+            ts.as_str(),
+            max_id,
+            ch_path,
+            ts_path,
+        ])?;
+    }
+    Ok(total)
 }
 
 #[cfg(test)]
@@ -347,6 +443,113 @@ mod tests {
                 bad3.to_owned(),
                 bad4.to_owned()
             ]
+        );
+    }
+
+    #[test]
+    fn prune_and_replace_offline_message_mutations_scope_by_workspace_channel_ts_variant_and_max_id()
+     {
+        let mut store = Store::open_in_memory().expect("open store");
+        let ws1 = TeamId::from("T1");
+        let ws2 = TeamId::from("T2");
+        let c1 = ChannelId::from("C1");
+        let t1 = Ts::from("100.000100");
+
+        let edit_t1_v1 = r#"{"EditMessage":{"channel":"C1","ts":"100.000100","content":{"text":"v1","blocks":[],"attachments":[]}}}"#;
+        let pin_t1 = r#"{"SetPinned":{"channel":"C1","ts":"100.000100","pinned":true}}"#;
+        let edit_t2 = r#"{"EditMessage":{"channel":"C1","ts":"200.000100","content":{"text":"other ts","blocks":[],"attachments":[]}}}"#;
+        let edit_c2 = r#"{"EditMessage":{"channel":"C2","ts":"100.000100","content":{"text":"other ch","blocks":[],"attachments":[]}}}"#;
+        let corrupt = "{not-valid-json";
+
+        let id_edit_v1 = store
+            .enqueue_offline(&ws1, edit_t1_v1)
+            .expect("enqueue edit v1");
+        let id_pin_t1 = store.enqueue_offline(&ws1, pin_t1).expect("enqueue pin t1");
+        let id_edit_t2 = store
+            .enqueue_offline(&ws1, edit_t2)
+            .expect("enqueue edit t2");
+        let id_edit_c2 = store
+            .enqueue_offline(&ws1, edit_c2)
+            .expect("enqueue edit c2");
+        let id_corrupt = store
+            .enqueue_offline(&ws1, corrupt)
+            .expect("enqueue corrupt");
+        store
+            .enqueue_offline(&ws2, edit_t1_v1)
+            .expect("enqueue ws2 edit");
+
+        // Replacing EditMessage for (C1, T1) prunes v1 but keeps SetPinned(C1, T1), other ts, other
+        // channel, corrupt row, and other workspace.
+        let edit_t1_v2 = r#"{"EditMessage":{"channel":"C1","ts":"100.000100","content":{"text":"v2","blocks":[],"attachments":[]}}}"#;
+        let id_edit_v2 = store
+            .replace_offline_message_mutation(&ws1, &c1, &t1, &["EditMessage"], edit_t1_v2)
+            .expect("replace edit v2");
+        assert!(!store.offline_exists(&ws1, id_edit_v1).expect("v1 pruned"));
+        assert!(store.offline_exists(&ws1, id_edit_v2).expect("v2 kept"));
+        assert!(store.offline_exists(&ws1, id_pin_t1).expect("pin kept"));
+        assert!(store.offline_exists(&ws1, id_edit_t2).expect("t2 kept"));
+        assert!(store.offline_exists(&ws1, id_edit_c2).expect("c2 kept"));
+        assert!(
+            store
+                .offline_exists(&ws1, id_corrupt)
+                .expect("corrupt kept")
+        );
+        assert_eq!(store.list_offline(&ws2).expect("ws2 untouched").len(), 1);
+
+        // Capture cap before queuing a newer edit v3: pruning with max_id = Some(cap) removes v2
+        // and pin_t1 while keeping v3 intact.
+        let cap = store.max_offline_id(&ws1).expect("capture cap");
+        let edit_t1_v3 = r#"{"EditMessage":{"channel":"C1","ts":"100.000100","content":{"text":"v3","blocks":[],"attachments":[]}}}"#;
+        let id_edit_v3 = store
+            .enqueue_offline(&ws1, edit_t1_v3)
+            .expect("enqueue edit v3");
+        assert!(id_edit_v3 > cap);
+
+        let pruned = store
+            .prune_offline_message_mutations(
+                &ws1,
+                &c1,
+                &t1,
+                &["EditMessage", "SetPinned", "DeleteMessage"],
+                Some(cap),
+            )
+            .expect("prune with cap");
+        assert_eq!(pruned, 2);
+        assert!(!store.offline_exists(&ws1, id_edit_v2).expect("v2 pruned"));
+        assert!(
+            !store
+                .offline_exists(&ws1, id_pin_t1)
+                .expect("pin_t1 pruned")
+        );
+        assert!(
+            store
+                .offline_exists(&ws1, id_edit_v3)
+                .expect("newer v3 survives cap")
+        );
+        assert!(store.offline_exists(&ws1, id_edit_t2).expect("t2 kept"));
+        assert!(store.offline_exists(&ws1, id_edit_c2).expect("c2 kept"));
+        assert!(
+            store
+                .offline_exists(&ws1, id_corrupt)
+                .expect("corrupt kept")
+        );
+
+        // Uncapped DeleteMessage replacement removes v3 and inserts DeleteMessage.
+        let del_t1 = r#"{"DeleteMessage":{"channel":"C1","ts":"100.000100"}}"#;
+        let id_del = store
+            .replace_offline_message_mutation(
+                &ws1,
+                &c1,
+                &t1,
+                &["EditMessage", "SetPinned", "DeleteMessage"],
+                del_t1,
+            )
+            .expect("replace with delete");
+        assert!(!store.offline_exists(&ws1, id_edit_v3).expect("v3 pruned"));
+        assert!(store.offline_exists(&ws1, id_del).expect("delete exists"));
+        assert_eq!(
+            store.list_offline(&ws2).expect("ws2 still untouched").len(),
+            1
         );
     }
 }

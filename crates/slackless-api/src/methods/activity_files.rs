@@ -371,6 +371,23 @@ impl SlackApi {
         thread_ts: Option<&Ts>,
         content: Option<&MessageContent>,
     ) -> Result<Vec<File>> {
+        self.files_complete_upload_external_with_broadcast(
+            files, channel, thread_ts, false, content,
+        )
+        .await
+    }
+
+    /// `files.completeUploadExternal`: finalize uploaded file IDs and share them to `channel`
+    /// (optionally inside `thread_ts`, broadcasting the thread reply to the channel when
+    /// `thread_ts.is_some() && broadcast`, and accompanied by `content`).
+    pub async fn files_complete_upload_external_with_broadcast(
+        &self,
+        files: &[(String, String)],
+        channel: &ChannelId,
+        thread_ts: Option<&Ts>,
+        broadcast: bool,
+        content: Option<&MessageContent>,
+    ) -> Result<Vec<File>> {
         let entries: Vec<Value> = files
             .iter()
             .map(|(id, title)| serde_json::json!({ "id": id, "title": title }))
@@ -381,6 +398,9 @@ impl SlackApi {
         ];
         if let Some(ts) = thread_ts {
             params.push(("thread_ts", ts.to_string()));
+            if broadcast {
+                params.push(("reply_broadcast", "true".to_owned()));
+            }
         }
         if let Some(content) = content {
             if !content.blocks.is_empty() {
@@ -410,6 +430,20 @@ impl SlackApi {
         content: Option<&MessageContent>,
         files: &[UploadFile],
     ) -> Result<Vec<File>> {
+        self.upload_files_with_broadcast(channel, thread_ts, false, content, files)
+            .await
+    }
+
+    /// Full external upload v2 flow with optional thread reply broadcast (`reply_broadcast` when
+    /// `thread_ts.is_some() && broadcast`).
+    pub async fn upload_files_with_broadcast(
+        &self,
+        channel: &ChannelId,
+        thread_ts: Option<&Ts>,
+        broadcast: bool,
+        content: Option<&MessageContent>,
+        files: &[UploadFile],
+    ) -> Result<Vec<File>> {
         if files.is_empty() {
             return Ok(Vec::new());
         }
@@ -425,8 +459,10 @@ impl SlackApi {
                 .await?;
             completed.push((slot.file_id, file.filename.clone()));
         }
-        self.files_complete_upload_external(&completed, channel, thread_ts, content)
-            .await
+        self.files_complete_upload_external_with_broadcast(
+            &completed, channel, thread_ts, broadcast, content,
+        )
+        .await
     }
 
     /// `conversations.canvases.create`: creates the conversation's empty channel canvas and
@@ -1061,5 +1097,85 @@ mod tests {
                 .is_empty(),
             "upload_files must not issue HTTP requests when any file is empty"
         );
+    }
+
+    #[tokio::test]
+    async fn files_complete_upload_external_sends_reply_broadcast_iff_thread_and_broadcast() {
+        let server = MockServer::start().await;
+        Mock::given(http_method("POST"))
+            .and(path(format!(
+                "/api/{}",
+                method::FILES_COMPLETE_UPLOAD_EXTERNAL
+            )))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "files": []
+            })))
+            .mount(&server)
+            .await;
+
+        let api = SlackApi::new(&format!("{}/api/", server.uri()), "xoxc-test", "xoxd-test")
+            .expect("api");
+        let ch = ChannelId::from("C1");
+        let root = Ts::from("1700000001.000100");
+        let files = [("F1".to_owned(), "shot.png".to_owned())];
+        let caption = MessageContent::plain("look at this");
+
+        // 1. thread_ts = Some, broadcast = true -> sends thread_ts + reply_broadcast=true.
+        api.files_complete_upload_external_with_broadcast(
+            &files,
+            &ch,
+            Some(&root),
+            true,
+            Some(&caption),
+        )
+        .await
+        .expect("complete with thread + broadcast");
+        let requests = server.received_requests().await.expect("received requests");
+        let form: HashMap<String, String> =
+            url::form_urlencoded::parse(&requests.last().expect("req 1").body)
+                .into_owned()
+                .collect();
+        assert_eq!(
+            form.get("thread_ts").map(String::as_str),
+            Some(root.as_str())
+        );
+        assert_eq!(
+            form.get("reply_broadcast").map(String::as_str),
+            Some("true")
+        );
+
+        // 2. thread_ts = Some, broadcast = false -> sends thread_ts, omits reply_broadcast.
+        api.files_complete_upload_external_with_broadcast(
+            &files,
+            &ch,
+            Some(&root),
+            false,
+            Some(&caption),
+        )
+        .await
+        .expect("complete with thread, no broadcast");
+        let requests = server.received_requests().await.expect("received requests");
+        let form: HashMap<String, String> =
+            url::form_urlencoded::parse(&requests.last().expect("req 2").body)
+                .into_owned()
+                .collect();
+        assert_eq!(
+            form.get("thread_ts").map(String::as_str),
+            Some(root.as_str())
+        );
+        assert!(!form.contains_key("reply_broadcast"));
+
+        // 3. thread_ts = None, broadcast = true -> omits both thread_ts and reply_broadcast.
+        api.files_complete_upload_external_with_broadcast(&files, &ch, None, true, Some(&caption))
+            .await
+            .expect("complete channel-level even with broadcast=true");
+        let requests = server.received_requests().await.expect("received requests");
+        let form: HashMap<String, String> =
+            url::form_urlencoded::parse(&requests.last().expect("req 3").body)
+                .into_owned()
+                .collect();
+        assert!(!form.contains_key("thread_ts"));
+        assert!(!form.contains_key("reply_broadcast"));
     }
 }

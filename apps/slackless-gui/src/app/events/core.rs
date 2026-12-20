@@ -491,6 +491,36 @@ impl App {
                     crate::lists::rollback_optimistic_archives(cx);
                     rolled_back = true;
                 }
+                if is_message_mutation_error(error) {
+                    if error.starts_with("chat.postMessage:") {
+                        if self.thread_visible()
+                            && let Some((thread_channel, thread_ts)) =
+                                self.thread.read(cx).open_thread()
+                        {
+                            self.thread.update(cx, |panel, _| {
+                                panel.discard_pending_optimistic(&thread_channel, &thread_ts);
+                            });
+                        }
+                        self.threads.update(cx, |view, cx| {
+                            view.discard_pending_optimistic(cx);
+                        });
+                    }
+                    self.reload_visible_messages_from_store(cx);
+                    if self.page == MainPage::Threads && !self.fixtures.sample {
+                        self.bridge.send(MessagingCommand::FetchThreads);
+                    }
+                    let team = self
+                        .bridge
+                        .team_id()
+                        .or_else(|| self.fixtures.own_team_id())
+                        .cloned();
+                    crate::popout::reload_from_store_for_workspace(
+                        self.workspace,
+                        team.as_ref(),
+                        cx,
+                    );
+                    rolled_back = true;
+                }
                 if rolled_back {
                     cx.notify();
                 }
@@ -1302,6 +1332,59 @@ impl App {
         }
     }
 
+    /// Reload currently visible message surfaces from local SQLite (without issuing network
+    /// fetches) so optimistic edits, deletions, reactions, pins, or permanently failed sends
+    /// roll back immediately to the authoritative store state.
+    pub(in crate::app) fn reload_visible_messages_from_store(&mut self, cx: &mut Context<Self>) {
+        let ch = self.channel.clone();
+        self.load_history(&ch, cx);
+        if self.messages.read(cx).detached_source(&ch)
+            == Some(crate::messages::DetachedSource::Local)
+        {
+            self.refresh_detached_window(&ch, cx);
+        }
+        if self.thread_visible()
+            && let Some((thread_channel, thread_ts)) = self.thread.read(cx).open_thread()
+        {
+            self.load_thread(&thread_channel, &thread_ts, cx);
+        }
+        if self.page == MainPage::Unreads {
+            self.refresh_unreads(cx);
+        }
+        if self.page == MainPage::Threads {
+            let cards = self.threads.read(cx).all_message_cards();
+            for (channel, thread_ts) in cards {
+                if let Some(read) = self.bridge.thread(channel.clone(), thread_ts.clone()) {
+                    let epoch = self.workspace_epoch;
+                    cx.spawn(async move |this, cx| {
+                        let msgs = cx.background_executor().spawn(read).await;
+                        let _ = this.update(cx, |app, cx| {
+                            if app.workspace_epoch != epoch {
+                                return;
+                            }
+                            app.resolve_named_users(&msgs);
+                            let mut root = None;
+                            let mut replies = Vec::new();
+                            for m in msgs {
+                                if m.ts == thread_ts {
+                                    root = Some(m);
+                                } else {
+                                    replies.push(m);
+                                }
+                            }
+                            app.threads.update(cx, |view, cx| {
+                                view.update_card_from_store(
+                                    &channel, &thread_ts, root, replies, cx,
+                                );
+                            });
+                        });
+                    })
+                    .detach();
+                }
+            }
+        }
+    }
+
     fn on_conversation_info_event(
         &mut self,
         channel: &ChannelId,
@@ -1871,6 +1954,18 @@ fn is_dm_with(fixtures: &Fixtures, conversation: &Conversation, users: &[UserId]
     peers.len() == users.len()
         && users.iter().all(|user| peers.contains(&user))
         && peers.iter().all(|peer| users.contains(peer))
+}
+
+/// Whether `error` is a permanent message-mutation failure whose optimistic UI state (edits,
+/// deletes, reactions, pins, or optimistic sends) must roll back from SQLite.
+pub(super) fn is_message_mutation_error(error: &str) -> bool {
+    error.starts_with("chat.update:")
+        || error.starts_with("chat.delete:")
+        || error.starts_with("reactions.add:")
+        || error.starts_with("reactions.remove:")
+        || error.starts_with("pins.add:")
+        || error.starts_with("pins.remove:")
+        || error.starts_with("chat.postMessage:")
 }
 
 /// Maps user-triggered mutation error prefixes to a toast title so failures surface in the UI,
@@ -3180,6 +3275,325 @@ mod tests {
         assert!(
             got_other.is_empty(),
             "Connected reconnect must NOT resync popouts belonging to a different workspace: {got_other:?}"
+        );
+    }
+
+    /// Regression (Wave 23-2): permanent mutation errors (`chat.update:`, `chat.delete:`,
+    /// `reactions.add:`, `chat.postMessage:`) reload the active transcript and open thread panel
+    /// from SQLite so phantom optimistic edits, deletes, reactions, and failed sends roll back
+    /// immediately without spamming network requests.
+    #[gpui_kit::gpui::test]
+    fn permanent_mutation_errors_reload_transcript_and_thread_to_rollback_optimistic_state(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+        use std::rc::Rc;
+        use std::sync::{Arc, Mutex};
+
+        use gpui_kit::base::Root;
+        use slackless_core::api::MessageContent;
+        use slackless_core::auth::Session;
+        use slackless_core::store::Store;
+        use slackless_core::types::{ChannelId, Conversation, Message, Team, TeamId, Ts, UserId};
+        use slackless_core::{ChannelCommand, Command, Event, MessagingCommand, SharedStore};
+
+        use super::{App, CoreBridge, MainPage};
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let team_id = TeamId::from("T0ROLL");
+        let ch = ChannelId::from("C0GEN");
+        let me = UserId::from("U0ME");
+        let ts1 = Ts::from("1700000001.000100");
+        let r1_ts = Ts::from("1700000001.000200");
+        let root_msg = Message {
+            channel: Some(ch.clone()),
+            ts: ts1.clone(),
+            user: Some(me.clone()),
+            text: "authoritative channel text".into(),
+            reply_count: Some(1),
+            ..Default::default()
+        };
+        let reply_msg = Message {
+            channel: Some(ch.clone()),
+            ts: r1_ts.clone(),
+            thread_ts: Some(ts1.clone()),
+            user: Some(me.clone()),
+            text: "authoritative reply text".into(),
+            ..Default::default()
+        };
+
+        let (bridge, handle) = cx.update(|cx| {
+            let mut store = Store::open_in_memory().expect("in-memory store");
+            store
+                .upsert_team(
+                    &team_id,
+                    &Team {
+                        id: team_id.clone(),
+                        name: "Roll".into(),
+                        domain: "roll".into(),
+                        ..Default::default()
+                    },
+                )
+                .expect("upsert team");
+            store
+                .upsert_conversation(
+                    &team_id,
+                    &Conversation {
+                        id: ch.clone(),
+                        name: Some("general".into()),
+                        is_channel: true,
+                        is_member: true,
+                        ..Default::default()
+                    },
+                )
+                .expect("upsert channel");
+            store
+                .upsert_messages(&team_id, &ch, &[root_msg.clone(), reply_msg.clone()])
+                .expect("seed messages");
+            let shared: SharedStore = Arc::new(Mutex::new(store));
+            let session = Session {
+                team_id: team_id.clone(),
+                user_id: me.clone(),
+                workspace_url: "https://roll.slack.com".into(),
+                xoxc_token: "xoxc-test".into(),
+                d_cookie: "xoxd-test".into(),
+            };
+            CoreBridge::test_harness(session, shared, cx)
+        });
+
+        let fx = Arc::new(bridge.snapshot(&HashMap::new()).expect("snapshot"));
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new_multi(fx, vec![bridge], window, cx);
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted App");
+        vcx.run_until_parked();
+
+        vcx.update(|_, cx| {
+            app.update(cx, |a, cx| {
+                a.select(ch.clone(), cx);
+                a.open_thread(ch.clone(), ts1.clone(), cx);
+            });
+        });
+        vcx.run_until_parked();
+        let _ = handle.drain_commands();
+
+        // 1. chat.update error rolls back optimistic edits in both MessageList and ThreadPanel.
+        vcx.update(|_, cx| {
+            app.update(cx, |a, cx| {
+                let mut edited_root = root_msg.clone();
+                edited_root.text = "phantom edited channel text".into();
+                let mut edited_reply = reply_msg.clone();
+                edited_reply.text = "phantom edited reply text".into();
+                a.messages.update(cx, |list, cx| {
+                    list.set_history(ch.clone(), vec![edited_root], cx)
+                });
+                a.thread.update(cx, |panel, cx| {
+                    panel.set_thread(
+                        ch.clone(),
+                        ts1.clone(),
+                        vec![root_msg.clone(), edited_reply],
+                        cx,
+                    );
+                });
+            });
+            handle.emit(
+                Event::Error("chat.update: slack api error: cant_update_message".into()),
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        vcx.read(|cx| {
+            let ch_text = app
+                .read(cx)
+                .messages
+                .read(cx)
+                .message_by_ts(&ch, &ts1, cx)
+                .map(|m| m.text);
+            assert_eq!(ch_text.as_deref(), Some("authoritative channel text"));
+            let th_text = app
+                .read(cx)
+                .thread
+                .read(cx)
+                .message_for_test(&r1_ts)
+                .map(|m| m.text);
+            assert_eq!(th_text.as_deref(), Some("authoritative reply text"));
+        });
+
+        // 2. chat.delete error restores optimistically deleted channel message.
+        vcx.update(|_, cx| {
+            app.update(cx, |a, cx| {
+                a.messages.update(cx, |list, cx| list.delete(&ts1, cx));
+            });
+            let _ = handle.drain_commands();
+            handle.emit(
+                Event::Error("chat.delete: slack api error: message_not_found".into()),
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        vcx.read(|cx| {
+            let restored = app.read(cx).messages.read(cx).message_by_ts(&ch, &ts1, cx);
+            assert_eq!(
+                restored.as_ref().map(|m| m.text.as_str()),
+                Some("authoritative channel text"),
+                "chat.delete error must restore optimistically deleted message from SQLite"
+            );
+        });
+
+        // 3. reactions.add error rolls back optimistic reactions in channel & open thread.
+        vcx.update(|_, cx| {
+            app.update(cx, |a, cx| {
+                a.messages
+                    .update(cx, |list, cx| list.add_reaction(&ch, &ts1, "tada", cx));
+                a.thread
+                    .update(cx, |panel, cx| panel.add_reaction(&r1_ts, "tada", cx));
+            });
+            let _ = handle.drain_commands();
+            handle.emit(
+                Event::Error("reactions.add: slack api error: invalid_name".into()),
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        vcx.read(|cx| {
+            let ch_msg = app
+                .read(cx)
+                .messages
+                .read(cx)
+                .message_by_ts(&ch, &ts1, cx)
+                .expect("channel message present");
+            assert!(
+                ch_msg.reactions.is_empty(),
+                "reactions.add error must roll back optimistic channel reaction"
+            );
+            let th_msg = app
+                .read(cx)
+                .thread
+                .read(cx)
+                .message_for_test(&r1_ts)
+                .expect("thread reply present");
+            assert!(
+                th_msg.reactions.is_empty(),
+                "reactions.add error must roll back optimistic thread reaction"
+            );
+        });
+
+        // 4. chat.postMessage error removes phantom optimistic channel & thread sends.
+        vcx.update(|_, cx| {
+            app.update(cx, |a, cx| {
+                let phantom = Message {
+                    channel: Some(ch.clone()),
+                    ts: Ts::from("1700000099.000100"),
+                    user: Some(me.clone()),
+                    text: "phantom channel post".into(),
+                    ..Default::default()
+                };
+                a.messages
+                    .update(cx, |list, cx| list.append(ch.clone(), phantom, cx));
+                a.thread.update(cx, |panel, cx| {
+                    panel.reply_for_test(MessageContent::plain("phantom thread post"), cx);
+                });
+            });
+            let _ = handle.drain_commands();
+            handle.emit(
+                Event::Error("chat.postMessage: slack api error: not_in_channel".into()),
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        vcx.read(|cx| {
+            assert!(
+                app.read(cx)
+                    .messages
+                    .read(cx)
+                    .message_by_ts(&ch, &Ts::from("1700000099.000100"), cx)
+                    .is_none(),
+                "chat.postMessage error must remove phantom optimistic channel post"
+            );
+            assert_eq!(
+                app.read(cx).thread.read(cx).reply_count_for_test(),
+                1,
+                "chat.postMessage error must remove phantom optimistic thread reply"
+            );
+        });
+
+        let cmds = handle.drain_commands();
+        assert!(
+            !cmds.iter().any(|c| matches!(
+                c,
+                Command::Channel(ChannelCommand::FetchLatestHistory(_))
+                    | Command::Messaging(MessagingCommand::OpenThread { .. })
+            )),
+            "SQLite rollback reloads must not spam FetchLatestHistory or OpenThread: {cmds:?}"
+        );
+
+        // 5. While MainPage::Threads is open in live mode, a `chat.postMessage:` error immediately
+        //    discards synthetic optimistic replies on uncached/collapsed cards and triggers
+        //    `FetchThreads` so uncached mutations roll back cleanly.
+        let uncached_ch = ChannelId::from("C0UNCACHED");
+        let uncached_root_ts = Ts::from("1700000500.000100");
+        let uncached_root = Message {
+            channel: Some(uncached_ch.clone()),
+            ts: uncached_root_ts.clone(),
+            user: Some(me.clone()),
+            text: "uncached root".into(),
+            ..Default::default()
+        };
+        vcx.update(|window, cx| {
+            app.update(cx, |a, cx| {
+                a.page = MainPage::Threads;
+                a.threads.update(cx, |v, cx| {
+                    v.set_remote(
+                        slackless_core::api::ThreadsView {
+                            threads: vec![slackless_core::api::ThreadSubscription {
+                                root: uncached_root.clone(),
+                                latest_replies: vec![],
+                                unread_replies: vec![],
+                            }],
+                            has_more: false,
+                            total_unread_replies: 0,
+                        },
+                        cx,
+                    );
+                    v.activate_thread(&uncached_ch, &uncached_root_ts, window, cx);
+                    v.reply_for_test(MessageContent::plain("phantom uncached reply"), cx);
+                });
+            });
+            let _ = handle.drain_commands();
+            handle.emit(
+                Event::Error("chat.postMessage: slack api error: channel_not_found".into()),
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        vcx.read(|cx| {
+            let reply_count = app
+                .read(cx)
+                .threads
+                .read(cx)
+                .card_reply_count_for_test(&uncached_ch, &uncached_root_ts);
+            assert_eq!(
+                reply_count,
+                Some(0),
+                "chat.postMessage error must immediately discard optimistic reply on uncached ThreadsView card"
+            );
+        });
+        let thread_cmds = handle.drain_commands();
+        assert!(
+            thread_cmds
+                .iter()
+                .any(|c| matches!(c, Command::Messaging(MessagingCommand::FetchThreads))),
+            "message mutation error on MainPage::Threads must trigger FetchThreads: {thread_cmds:?}"
         );
     }
 }

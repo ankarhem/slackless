@@ -408,9 +408,12 @@ pub enum CollabCommand {
     /// Fetch files matching `filter` (`files.list`).
     LoadFiles(api::FilesFilter),
     /// Upload one or more files into `channel` via Slack's external upload v2 flow.
+    /// When `thread_ts` is `Some` and `broadcast` is `true`, also broadcasts the thread reply to
+    /// the channel (`reply_broadcast=true`).
     UploadFiles {
         channel: ChannelId,
         thread_ts: Option<Ts>,
+        broadcast: bool,
         content: Option<MessageContent>,
         files: Vec<api::UploadFile>,
     },

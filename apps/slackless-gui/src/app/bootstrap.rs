@@ -1062,11 +1062,16 @@ fn wire_feature_view_subscriptions(
                     content,
                     files,
                 } => {
-                    this.upload_files(
+                    let broadcast = this
+                        .threads
+                        .update(cx, |view, _| view.take_pending_upload_broadcast());
+                    this.upload_files_from(
                         channel.clone(),
                         Some(thread_ts.clone()),
+                        broadcast,
                         content.clone(),
                         files.clone(),
+                        messaging::OutgoingOrigin::ThreadsView,
                         window,
                         cx,
                     );
@@ -1094,12 +1099,14 @@ fn wire_feature_view_subscriptions(
                     ts,
                     content,
                 } => {
-                    this.post_change(
+                    this.post_change_in(
                         channel,
                         &MessageChange::Edit {
                             ts: ts.clone(),
                             content: content.clone(),
                         },
+                        window,
+                        cx,
                     );
                 }
                 ThreadsEvent::MarkRead {

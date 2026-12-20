@@ -240,23 +240,96 @@ const EMOTICON_MAP: [(&str, &str); 13] = [
     (":/", "confused"),
 ];
 
-fn match_emoticon(rest: &str) -> Option<(&'static str, &'static str)> {
-    EMOTICON_MAP.iter().copied().find(|(pat, _)| {
-        rest.strip_prefix(*pat).is_some_and(|after| {
-            after
-                .chars()
-                .next()
-                .is_none_or(|c| c.is_whitespace() || matches!(c, '.' | ',' | '!' | '?'))
-        })
-    })
+fn is_mrkdwn_delim(c: char) -> bool {
+    matches!(c, '*' | '_' | '~')
 }
 
-fn is_emoticon_left_boundary(prev: Option<char>) -> bool {
+fn is_plain_left_boundary(prev: Option<char>) -> bool {
     prev.is_none_or(|c| c.is_whitespace() || c == '(')
 }
 
-/// Convert common typed emoticons outside inline/fenced code spans into Slack `:shortcode:`
-/// emoji when Preferences > Appearance > Convert emoticons is enabled (`F-SHELL-091`).
+fn is_plain_right_boundary(next: Option<char>) -> bool {
+    next.is_none_or(|c| c.is_whitespace() || matches!(c, '.' | ',' | '!' | '?'))
+}
+
+/// Formatting delimiters (`*`, `_`, `~`) only act as a left emoticon boundary when preceded by
+/// start-of-text, whitespace, or `(` (matching Slack mrkdwn's opening-delimiter rule, where an
+/// alphanumeric character like `hello*:)*` does not open formatting).
+fn is_emoticon_left_boundary(before: &str) -> bool {
+    let prev = before.trim_end_matches(is_mrkdwn_delim).chars().next_back();
+    is_plain_left_boundary(prev)
+}
+
+/// Formatting delimiters (`*`, `_`, `~`) only act as a right emoticon boundary when followed by
+/// end-of-text, whitespace, or trailing punctuation (matching Slack mrkdwn's closing-delimiter
+/// rule, where an alphanumeric character like `*:)*world` does not close formatting).
+fn is_emoticon_right_boundary(after: &str, trailing_char: Option<char>) -> bool {
+    let next = after
+        .trim_start_matches(is_mrkdwn_delim)
+        .chars()
+        .next()
+        .or(trailing_char);
+    is_plain_right_boundary(next)
+}
+
+fn match_emoticon(
+    rest: &str,
+    allow_html_lt: bool,
+    trailing_char: Option<char>,
+) -> Option<(&'static str, &'static str)> {
+    EMOTICON_MAP.iter().copied().find(|(pat, _)| {
+        if !allow_html_lt && *pat == "&lt;3" {
+            return false;
+        }
+        rest.strip_prefix(*pat)
+            .is_some_and(|after| is_emoticon_right_boundary(after, trailing_char))
+    })
+}
+
+/// Match a Slack mrkdwn angle-bracket token (`<https://...|label>`, `<@U...>`, `<#C...>`,
+/// `<!here>`, `<!date^...|fallback>`, etc.) while NOT matching a raw `<3` emoticon or
+/// ordinary `<` comparisons.
+fn match_slack_angle_token(rest: &str) -> Option<usize> {
+    let body = rest.strip_prefix('<')?;
+    let close = body.find('>')?;
+    let inner = &body[..close];
+    if inner.is_empty() || inner.contains(['\n', '\r', '<']) {
+        return None;
+    }
+    let is_token = inner.starts_with('@')
+        || inner.starts_with('#')
+        || inner.starts_with('!')
+        || inner.starts_with("http://")
+        || inner.starts_with("https://")
+        || inner.starts_with("mailto:")
+        || inner.starts_with("tel:");
+    is_token.then_some(close + 2)
+}
+
+/// Match a markdown link `[label](url)` with a recognized URL scheme so emoticons inside link
+/// labels stay consistent with `RichTextElement::Link`.
+fn match_markdown_link(rest: &str) -> Option<usize> {
+    let body = rest.strip_prefix('[')?;
+    let mid = body.find("](")?;
+    let label = &body[..mid];
+    if label.contains(['\n', '\r', '[', ']']) {
+        return None;
+    }
+    let after_open = &body[mid + 2..];
+    let close = after_open.find(')')?;
+    let url = &after_open[..close];
+    if url.is_empty() || url.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let is_url = url.starts_with("http://")
+        || url.starts_with("https://")
+        || url.starts_with("mailto:")
+        || url.starts_with("tel:");
+    is_url.then_some(1 + mid + 2 + close + 1)
+}
+
+/// Convert common typed emoticons outside inline/fenced code spans and links into Slack
+/// `:shortcode:` emoji when Preferences > Appearance > Convert emoticons is enabled (`F-SHELL-091`).
 pub(crate) fn convert_emoticons(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut in_fence = false;
@@ -282,16 +355,21 @@ pub(crate) fn convert_emoticons(text: &str) -> String {
             }
             continue;
         }
-        if !in_fence
-            && inline_ticks == 0
-            && is_emoticon_left_boundary(out.chars().last())
-            && let Some((pat, name)) = match_emoticon(rest)
-        {
-            out.push(':');
-            out.push_str(name);
-            out.push(':');
-            rest = &rest[pat.len()..];
-            continue;
+        if !in_fence && inline_ticks == 0 {
+            if let Some(len) = match_slack_angle_token(rest).or_else(|| match_markdown_link(rest)) {
+                out.push_str(&rest[..len]);
+                rest = &rest[len..];
+                continue;
+            }
+            if is_emoticon_left_boundary(&out)
+                && let Some((pat, name)) = match_emoticon(rest, true, None)
+            {
+                out.push(':');
+                out.push_str(name);
+                out.push(':');
+                rest = &rest[pat.len()..];
+                continue;
+            }
         }
         let Some(ch) = rest.chars().next() else {
             break;
@@ -302,22 +380,43 @@ pub(crate) fn convert_emoticons(text: &str) -> String {
     out
 }
 
+fn next_element_non_delim_char(
+    remaining: &[slackless_core::types::RichTextElement],
+) -> Option<char> {
+    use slackless_core::types::RichTextElement;
+
+    for el in remaining {
+        match el {
+            RichTextElement::Text(t) if t.style.is_some_and(|s| s.code) => return Some('`'),
+            RichTextElement::Text(t) => {
+                if let Some(ch) = t.text.trim_start_matches(is_mrkdwn_delim).chars().next() {
+                    return Some(ch);
+                }
+            }
+            _ => return Some('x'),
+        }
+    }
+    None
+}
+
 fn convert_emoticons_in_elements(elements: &mut Vec<slackless_core::types::RichTextElement>) {
     use slackless_core::types::RichTextElement;
     use slackless_core::types::rich_text::{EmojiElement, TextElement};
 
-    let mut out = Vec::with_capacity(elements.len());
-    let mut prev_char: Option<char> = None;
-    for el in std::mem::take(elements) {
+    let taken = std::mem::take(elements);
+    let mut out = Vec::with_capacity(taken.len());
+    let mut prev_non_delim: Option<char> = None;
+    let mut iter = taken.into_iter();
+    while let Some(el) = iter.next() {
+        let trailing_char = next_element_non_delim_char(iter.as_slice());
         match el {
             RichTextElement::Text(text_el) if !text_el.style.is_some_and(|s| s.code) => {
                 let style = text_el.style;
                 let mut rest = text_el.text.as_str();
                 let mut buf = String::new();
                 while !rest.is_empty() {
-                    let left = buf.chars().last().or(prev_char);
-                    if is_emoticon_left_boundary(left)
-                        && let Some((pat, name)) = match_emoticon(rest)
+                    if is_plain_left_boundary(prev_non_delim)
+                        && let Some((pat, name)) = match_emoticon(rest, false, trailing_char)
                     {
                         if !buf.is_empty() {
                             out.push(RichTextElement::Text(TextElement {
@@ -331,7 +430,7 @@ fn convert_emoticons_in_elements(elements: &mut Vec<slackless_core::types::RichT
                             skin_tone: None,
                             style,
                         }));
-                        prev_char = Some(':');
+                        prev_non_delim = Some(':');
                         rest = &rest[pat.len()..];
                         continue;
                     }
@@ -339,7 +438,9 @@ fn convert_emoticons_in_elements(elements: &mut Vec<slackless_core::types::RichT
                         break;
                     };
                     buf.push(ch);
-                    prev_char = Some(ch);
+                    if !is_mrkdwn_delim(ch) {
+                        prev_non_delim = Some(ch);
+                    }
                     rest = &rest[ch.len_utf8()..];
                 }
                 if !buf.is_empty() {
@@ -347,11 +448,11 @@ fn convert_emoticons_in_elements(elements: &mut Vec<slackless_core::types::RichT
                 }
             }
             RichTextElement::Text(text_el) => {
-                prev_char = text_el.text.chars().last().or(prev_char);
+                prev_non_delim = Some('`');
                 out.push(RichTextElement::Text(text_el));
             }
             other => {
-                prev_char = Some('x');
+                prev_non_delim = Some('x');
                 out.push(other);
             }
         }
@@ -442,8 +543,8 @@ pub(crate) fn apply_outgoing_transforms(
         let converted = convert_emoticons(&content.text);
         if converted != content.text {
             content.text = converted;
-            convert_emoticons_in_blocks(&mut content.blocks);
         }
+        convert_emoticons_in_blocks(&mut content.blocks);
     }
     if outgoing_guard_prefs(cx).strip_tracking_params {
         strip_tracking_params_in_content(content);
@@ -1363,6 +1464,227 @@ mod cache_tests {
                 composer.read(cx).can_use_cached_height(window).is_none(),
                 "active link overlay must disable cached height"
             );
+        });
+    }
+}
+
+#[cfg(test)]
+mod emoticon_tests {
+    use gpui_kit::gpui::{self, TestAppContext};
+    use slackless_core::api::MessageContent;
+    use slackless_core::types::rich_text::{RichTextSection, TextElement};
+    use slackless_core::types::{
+        Block, RichTextBlock, RichTextContainer, RichTextElement, TextStyle,
+    };
+
+    use super::{
+        apply_outgoing_transforms, content_of, convert_emoticons, set_outgoing_guard_prefs,
+    };
+    use crate::editor::Doc;
+
+    #[test]
+    fn convert_emoticons_handles_styled_boundaries_and_skips_links() {
+        assert_eq!(convert_emoticons("*:)*"), "*:slightly_smiling_face:*");
+        assert_eq!(convert_emoticons("_:)_"), "_:slightly_smiling_face:_");
+        assert_eq!(convert_emoticons("~:)~"), "~:slightly_smiling_face:~");
+        assert_eq!(
+            convert_emoticons("<https://example.com|hi :) there> and :)"),
+            "<https://example.com|hi :) there> and :slightly_smiling_face:"
+        );
+        assert_eq!(
+            convert_emoticons("[hi :)](https://example.com) and :)"),
+            "[hi :)](https://example.com) and :slightly_smiling_face:"
+        );
+        assert_eq!(convert_emoticons("I <3 you > me"), "I :heart: you > me");
+    }
+
+    #[gpui::test]
+    fn apply_outgoing_transforms_syncs_bold_emoticons_links_code_and_block_only_content(
+        cx: &mut TestAppContext,
+    ) {
+        let fixtures = crate::fixtures::load();
+        cx.update(|cx| {
+            let settings = crate::preferences::Settings {
+                convert_emoticons: true,
+                ..Default::default()
+            };
+            crate::preferences::set_display_prefs(&settings, cx);
+            set_outgoing_guard_prefs(true, true, cx);
+
+            // 1. Bold emoticon `*:)*` converts consistently in both `text` and `blocks`.
+            let mut bold_msg = content_of("*:)*", &fixtures);
+            apply_outgoing_transforms(&mut bold_msg, &fixtures, cx);
+            assert_eq!(bold_msg.text, "*:slightly_smiling_face:*");
+            let [Block::RichText(rich)] = bold_msg.blocks.as_slice() else {
+                panic!("expected one RichText block");
+            };
+            let RichTextContainer::Section(sec) = &rich.elements[0] else {
+                panic!("expected rich_text section");
+            };
+            assert!(
+                matches!(
+                    sec.elements.as_slice(),
+                    [RichTextElement::Emoji(e)]
+                        if e.name == "slightly_smiling_face"
+                            && e.style.is_some_and(|s| s.bold)
+                ),
+                "bold emoticon must convert to bold Emoji element: {:?}",
+                sec.elements
+            );
+
+            // 2. Link labels keep `:)` untouched in both `text` and `blocks`, while outside `*:)*` converts.
+            let link_doc = Doc::from("[hi :) there](https://example.com) and *:)*");
+            let mut link_msg = super::submit::content(&link_doc);
+            apply_outgoing_transforms(&mut link_msg, &fixtures, cx);
+            assert_eq!(
+                link_msg.text,
+                "<https://example.com|hi :) there> and *:slightly_smiling_face:*"
+            );
+            let [Block::RichText(rich)] = link_msg.blocks.as_slice() else {
+                panic!("expected one RichText block");
+            };
+            let RichTextContainer::Section(sec) = &rich.elements[0] else {
+                panic!("expected rich_text section");
+            };
+            assert!(
+                sec.elements.iter().any(|el| matches!(
+                    el,
+                    RichTextElement::Link(l) if l.text.as_deref() == Some("hi :) there")
+                )),
+                "link label emoticon must remain unconverted in rich_text: {:?}",
+                sec.elements
+            );
+            assert!(
+                sec.elements.iter().any(|el| matches!(
+                    el,
+                    RichTextElement::Emoji(e) if e.name == "slightly_smiling_face"
+                )),
+                "bold emoticon after link must convert in rich_text: {:?}",
+                sec.elements
+            );
+
+            // 3. Block-only content converts `Text` runs (skipping code-styled runs) even when `text` is unchanged.
+            let code_style = Some(TextStyle {
+                code: true,
+                ..Default::default()
+            });
+            let mut block_only = MessageContent {
+                text: String::new(),
+                blocks: vec![Block::RichText(RichTextBlock {
+                    block_id: None,
+                    elements: vec![RichTextContainer::Section(RichTextSection {
+                        elements: vec![
+                            RichTextElement::Text(TextElement {
+                                text: "hi :) ".to_owned(),
+                                style: None,
+                            }),
+                            RichTextElement::Text(TextElement {
+                                text: ":)".to_owned(),
+                                style: code_style,
+                            }),
+                        ],
+                    })],
+                })],
+                attachments: Vec::new(),
+            };
+            apply_outgoing_transforms(&mut block_only, &fixtures, cx);
+            let [Block::RichText(rich)] = block_only.blocks.as_slice() else {
+                panic!("expected one RichText block");
+            };
+            let RichTextContainer::Section(sec) = &rich.elements[0] else {
+                panic!("expected rich_text section");
+            };
+            assert!(
+                sec.elements.iter().any(|el| matches!(
+                    el,
+                    RichTextElement::Emoji(e) if e.name == "slightly_smiling_face"
+                )),
+                "blocks must convert even when content.text is empty: {:?}",
+                sec.elements
+            );
+            assert!(
+                sec.elements.iter().any(|el| matches!(
+                    el,
+                    RichTextElement::Text(t) if t.text == ":)" && t.style == code_style
+                )),
+                "code-styled runs must stay unconverted: {:?}",
+                sec.elements
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn unspaced_styled_emoticons_stay_in_sync_between_text_and_blocks(cx: &mut TestAppContext) {
+        let fixtures = crate::fixtures::load();
+        cx.update(|cx| {
+            let settings = crate::preferences::Settings {
+                convert_emoticons: true,
+                ..Default::default()
+            };
+            crate::preferences::set_display_prefs(&settings, cx);
+            set_outgoing_guard_prefs(true, true, cx);
+
+            let has_emoji = |content: &MessageContent, name: &str| {
+                content.blocks.iter().any(|block| {
+                    let Block::RichText(rich) = block else {
+                        return false;
+                    };
+                    rich.elements.iter().any(|container| {
+                        let RichTextContainer::Section(sec) = container else {
+                            return false;
+                        };
+                        sec.elements
+                            .iter()
+                            .any(|el| matches!(el, RichTextElement::Emoji(e) if e.name == name))
+                    })
+                })
+            };
+
+            // 1. Unspaced `"hello*:)*"` (both raw mrkdwn and WYSIWYG `hello**:)**` bold run)
+            //    must leave `:)` untouched in BOTH `text` and `blocks`.
+            for (label, mut msg) in [
+                ("content_of(hello*:)*)", content_of("hello*:)*", &fixtures)),
+                (
+                    "Doc::from(hello**:)**)",
+                    super::submit::content(&Doc::from("hello**:)**")),
+                ),
+                ("content_of(hello_:)_)", content_of("hello_:)_", &fixtures)),
+                ("content_of(hello~:)~)", content_of("hello~:)~", &fixtures)),
+                ("content_of(*:)*world)", content_of("*:)*world", &fixtures)),
+                (
+                    "Doc::from(**:)**world)",
+                    super::submit::content(&Doc::from("**:)**world")),
+                ),
+            ] {
+                let before_text = msg.text.clone();
+                apply_outgoing_transforms(&mut msg, &fixtures, cx);
+                assert_eq!(
+                    msg.text, before_text,
+                    "{label}: text must not convert unspaced emoticon"
+                );
+                assert!(
+                    !has_emoji(&msg, "slightly_smiling_face"),
+                    "{label}: blocks must not convert unspaced emoticon: {:?}",
+                    msg.blocks
+                );
+            }
+
+            // 2. Spaced `"hello *:)*"` and standalone `"*:)*"` convert in BOTH `text` and `blocks`.
+            for (draft, expected_text) in [
+                ("hello *:)*", "hello *:slightly_smiling_face:*"),
+                ("*:)*", "*:slightly_smiling_face:*"),
+                ("hello _:)_", "hello _:slightly_smiling_face:_"),
+                ("hello ~:)~", "hello ~:slightly_smiling_face:~"),
+            ] {
+                let mut msg = content_of(draft, &fixtures);
+                apply_outgoing_transforms(&mut msg, &fixtures, cx);
+                assert_eq!(msg.text, expected_text, "draft `{draft}` text mismatch");
+                assert!(
+                    has_emoji(&msg, "slightly_smiling_face"),
+                    "draft `{draft}` blocks must convert emoticon: {:?}",
+                    msg.blocks
+                );
+            }
         });
     }
 }

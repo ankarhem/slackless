@@ -475,7 +475,19 @@ pub(crate) async fn run<B: Backend>(
                 None | Some(Command::Shutdown) => break,
                 Some(command) => core.handle(command).await,
             },
-            event = next_rtm(&mut rtm) => core.on_rtm(event).await,
+            event = next_rtm(&mut rtm) => {
+                match &event {
+                    RtmEvent::State(
+                        ConnectionState::Disconnected { .. }
+                        | ConnectionState::Reconnecting { .. },
+                    ) => core.offline_retry.set_connected(false),
+                    RtmEvent::State(ConnectionState::Connected { .. }) => {
+                        core.offline_retry.set_connected(true);
+                    }
+                    _ => {}
+                }
+                core.on_rtm(event).await;
+            }
         }
     }
     core.shutdown().await;
@@ -510,6 +522,48 @@ struct ExplicitBackfill {
 
 type HistoryJumpMap = Arc<Mutex<HashMap<ChannelId, (u64, Option<AbortHandle>)>>>;
 type DraftKey = (ChannelId, Option<Ts>);
+type MessageMutationKey = (ChannelId, Ts, &'static str);
+
+/// Automatic capped-backoff re-flush scheduler for online-parked `offline_queue` mutations
+/// (`EditMessage`, `DeleteMessage`, `SetPinned`, `MarkRead`, `MarkUnread`).
+#[derive(Clone, Default)]
+pub(in crate::client) struct OfflineQueueRetry(pub(super) Arc<Mutex<OfflineRetryState>>);
+
+pub(super) struct OfflineRetryState {
+    /// Whether the workspace RTM session is currently considered connected (defaults to `true` to
+    /// match `Core::is_offline == false` at startup).
+    pub connected: bool,
+    /// Zero-based index into the bounded backoff schedule for the next scheduled retry.
+    pub attempt: usize,
+    /// Active retry timer task handle, if any.
+    pub pending: Option<AbortHandle>,
+    /// Monotonic activity counter bumped on every schedule/reset so an in-flight flush pass
+    /// finishing with `Proceed` does not cancel a retry armed concurrently by a newly parked item.
+    pub generation: u64,
+    /// Monotonic timer identity bumped only when `pending` is replaced or aborted.
+    pub timer_gen: u64,
+}
+
+impl Default for OfflineRetryState {
+    fn default() -> Self {
+        Self {
+            connected: true,
+            attempt: 0,
+            pending: None,
+            generation: 0,
+            timer_gen: 0,
+        }
+    }
+}
+
+impl OfflineRetryState {
+    /// Aborts the pending timer, if any (dropping an [`AbortHandle`] alone does not abort).
+    pub(super) fn abort_pending(&mut self) {
+        if let Some(pending) = self.pending.take() {
+            pending.abort();
+        }
+    }
+}
 
 pub(crate) struct Core<B: Backend> {
     backend: B,
@@ -580,6 +634,13 @@ pub(crate) struct Core<B: Backend> {
     /// Per-channel latest `mark_read_seq` dispatched so an older in-flight `conversations.mark`
     /// finishing out of order never overwrites a newer read/unread cursor in SQLite.
     mark_read_latest: Arc<Mutex<HashMap<ChannelId, u64>>>,
+    /// Monotonic sequence bumped on every outbound `EditMessage`, `DeleteMessage`, or `SetPinned`
+    /// command so an older in-flight mutation that fails transiently after a newer mutation for
+    /// the same `(channel, ts)` never parks a stale overwrite into `offline_queue`.
+    message_mutation_seq: Arc<AtomicU64>,
+    /// Per-`(channel, ts, variant)` latest sequence number dispatched (`"EditMessage"`,
+    /// `"SetPinned"`, `"DeleteMessage"`). `DeleteMessage` advances all three keys.
+    message_mutation_latest: Arc<Mutex<HashMap<MessageMutationKey, u64>>>,
     /// The last do-not-disturb write still running: the next waits for it (see `spawn_ordered`).
     dnd_order: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
     /// The last sidebar star or section move still running: the next waits for it.
@@ -601,6 +662,8 @@ pub(crate) struct Core<B: Backend> {
     /// Serializes `offline_queue` flushes across reconnect flaps and manual retries so rows are
     /// never replayed concurrently before deletion.
     offline_flush_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Scheduled re-flush of `offline_queue` after a transient online mutation failure.
+    offline_retry: OfflineQueueRetry,
     /// Serializes durable V13 `outbox` flushes per workspace so reconnect / manual flushes are
     /// strictly FIFO and idempotent.
     outbox_flush_lock: Arc<tokio::sync::Mutex<()>>,
@@ -707,6 +770,8 @@ impl<B: Backend> Core<B> {
             control,
             conn_epoch: Arc::clone(&conn_epoch),
         };
+        let offline_retry = OfflineQueueRetry::default();
+        let outbox_retry = OutboxRetry::with_offline_retry(offline_retry.clone());
         Self {
             backend,
             store,
@@ -737,6 +802,8 @@ impl<B: Backend> Core<B> {
             draft_locks: Arc::new(Mutex::new(HashMap::new())),
             mark_read_seq: Arc::new(AtomicU64::new(0)),
             mark_read_latest: Arc::new(Mutex::new(HashMap::new())),
+            message_mutation_seq: Arc::new(AtomicU64::new(0)),
+            message_mutation_latest: Arc::new(Mutex::new(HashMap::new())),
             dnd_order: Arc::new(Mutex::new(None)),
             sections_order: Arc::new(Mutex::new(None)),
             is_offline: false,
@@ -745,8 +812,9 @@ impl<B: Backend> Core<B> {
             activity_page_seq: Arc::new(AtomicU64::new(0)),
             offline_queue: persisted,
             offline_flush_lock: Arc::new(tokio::sync::Mutex::new(())),
+            offline_retry,
             outbox_flush_lock: Arc::new(tokio::sync::Mutex::new(())),
-            outbox_retry: OutboxRetry::default(),
+            outbox_retry,
             outbox_delivered_ids: Arc::new(Mutex::new(HashSet::new())),
             stealth_mode: Arc::new(AtomicBool::new(false)),
             save_huddle_transcripts: Arc::new(AtomicBool::new(true)),
@@ -820,6 +888,8 @@ impl<B: Backend> Core<B> {
         if let Some(task) = self.explicit_backfill.take() {
             task.handle.abort();
         }
+        self.outbox_retry.reset();
+        self.offline_retry.set_connected(false);
         self.tasks.abort_all();
         if let Some(rtm) = self.rtm.take() {
             rtm.close();

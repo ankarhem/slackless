@@ -287,9 +287,10 @@ impl<B: Backend> Core<B> {
             CollabCommand::UploadFiles {
                 channel,
                 thread_ts,
+                broadcast,
                 content,
                 files,
-            } => self.upload_files(channel, thread_ts, content, files),
+            } => self.upload_files(channel, thread_ts, broadcast, content, files),
             CollabCommand::DeleteFile { file_id } => self.delete_file(file_id),
             CollabCommand::RequestFilePermission {
                 file_id,

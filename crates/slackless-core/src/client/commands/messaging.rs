@@ -2,7 +2,11 @@
 //! scheduled messages, pins, bookmarks, and saved/Later command handlers.
 
 use super::super::*;
-use super::offline::{enqueue_and_flush_outbox, has_active_outbox_reaction, park_transient_send};
+use super::offline::{
+    OfflineQueueFlush, count_valid_offline_mutations, enqueue_and_flush_outbox,
+    has_active_outbox_reaction, is_message_mutation_superseded, park_transient_send,
+    record_message_mutation_seq,
+};
 use crate::api::{
     ActionContainer, ActivityEntry, AttachmentActionPayload, DraftHandle, MessageContent,
     SavedMark, new_client_msg_id,
@@ -116,16 +120,111 @@ impl<B: Backend> Core<B> {
     // (`message_changed`, `message_deleted`, `reaction_*`), which carries the edit ts.
     pub(super) fn edit_message(&self, channel: ChannelId, ts: Ts, content: MessageContent) {
         let ctx = self.ctx();
+        let offline_flush = self.offline_queue_flush();
+        let latest = Arc::clone(&self.message_mutation_latest);
+        let my_seq = record_message_mutation_seq(
+            &self.message_mutation_seq,
+            &self.message_mutation_latest,
+            &channel,
+            &ts,
+            &["EditMessage"],
+        );
         self.spawn("chat.update", async move {
-            ctx.backend.update_message(channel, ts, content).await?;
-            Ok(())
+            let ws_max = ctx.workspace.clone();
+            let offline_max_id = with_store(&ctx.store, move |s| s.max_offline_id(&ws_max))
+                .await
+                .ok();
+            match ctx
+                .backend
+                .update_message(channel.clone(), ts.clone(), content.clone())
+                .await
+            {
+                Ok(_) => {
+                    prune_superseded_offline_message_mutations(
+                        &offline_flush,
+                        channel,
+                        ts,
+                        &["EditMessage"],
+                        offline_max_id,
+                    )
+                    .await;
+                    Ok(())
+                }
+                Err(ref err) if is_transient_send_error(err) => {
+                    if !is_message_mutation_superseded(
+                        &latest,
+                        &channel,
+                        &ts,
+                        "EditMessage",
+                        my_seq,
+                    ) {
+                        park_transient_offline_mutation(
+                            &offline_flush,
+                            QueuedMutation::EditMessage {
+                                channel,
+                                ts,
+                                content,
+                            },
+                        )
+                        .await;
+                    }
+                    Ok(())
+                }
+                Err(err) => Err(err.into()),
+            }
         });
     }
 
     pub(super) fn delete_message(&self, channel: ChannelId, ts: Ts) {
         let ctx = self.ctx();
+        let offline_flush = self.offline_queue_flush();
+        let latest = Arc::clone(&self.message_mutation_latest);
+        let my_seq = record_message_mutation_seq(
+            &self.message_mutation_seq,
+            &self.message_mutation_latest,
+            &channel,
+            &ts,
+            &["EditMessage", "SetPinned", "DeleteMessage"],
+        );
         self.spawn("chat.delete", async move {
-            Ok(ctx.backend.delete_message(channel, ts).await?)
+            let ws_max = ctx.workspace.clone();
+            let offline_max_id = with_store(&ctx.store, move |s| s.max_offline_id(&ws_max))
+                .await
+                .ok();
+            match ctx
+                .backend
+                .delete_message(channel.clone(), ts.clone())
+                .await
+            {
+                Ok(()) => {
+                    prune_superseded_offline_message_mutations(
+                        &offline_flush,
+                        channel,
+                        ts,
+                        &["EditMessage", "SetPinned", "DeleteMessage"],
+                        offline_max_id,
+                    )
+                    .await;
+                    Ok(())
+                }
+                Err(ref err) if is_transient_send_error(err) => {
+                    if !is_message_mutation_superseded(
+                        &latest,
+                        &channel,
+                        &ts,
+                        "DeleteMessage",
+                        my_seq,
+                    ) {
+                        park_transient_offline_mutation(
+                            &offline_flush,
+                            QueuedMutation::DeleteMessage { channel, ts },
+                        )
+                        .await;
+                    }
+                    Ok(())
+                }
+                Err(err) => Err(err.into()),
+            }
         });
     }
 
@@ -343,6 +442,8 @@ impl<B: Backend> Core<B> {
             return;
         }
         let ctx = self.ctx();
+        let offline_flush = self.offline_queue_flush();
+        let stealth_mode = Arc::clone(&self.stealth_mode);
         let my_seq = self.mark_read_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let mark_read_latest = Arc::clone(&self.mark_read_latest);
         {
@@ -368,6 +469,7 @@ impl<B: Backend> Core<B> {
                 return Ok(());
             }
             let offline_max_id = if !allow_rewind {
+                let retry_gen = offline_flush.retry.generation();
                 let (ws_chk, ch_chk, ts_chk) = (ctx.workspace.clone(), channel.clone(), ts.clone());
                 let latest_chk = Arc::clone(&mark_read_latest);
                 let pre_check = with_store(&ctx.store, move |s| {
@@ -394,6 +496,9 @@ impl<B: Backend> Core<B> {
                 if let Some((true, cleared_remaining, _)) = pre_check {
                     if let Some(remaining) = cleared_remaining {
                         ctx.events.emit(Event::OfflineQueueChanged(remaining));
+                        if remaining == 0 {
+                            offline_flush.retry.reset_if_unchanged(retry_gen);
+                        }
                     }
                     return Ok(());
                 }
@@ -407,13 +512,66 @@ impl<B: Backend> Core<B> {
             if is_superseded(&mark_read_latest, &channel, my_seq) {
                 return Ok(());
             }
-            ctx.backend.mark_read(channel.clone(), ts.clone()).await?;
+            match ctx.backend.mark_read(channel.clone(), ts.clone()).await {
+                Ok(()) => {}
+                Err(ref err) if is_transient_send_error(err) => {
+                    // Park transient network/5xx/429 failures in SQLite `offline_queue` and arm
+                    // bounded-backoff auto-retry while connected, unless a newer mark superseded
+                    // this one or Stealth Mode was enabled while in flight.
+                    if !is_superseded(&mark_read_latest, &channel, my_seq)
+                        && !stealth_mode.load(Ordering::Relaxed)
+                    {
+                        let mutation = if allow_rewind {
+                            QueuedMutation::MarkUnread {
+                                channel: channel.clone(),
+                                ts: ts.clone(),
+                            }
+                        } else {
+                            QueuedMutation::MarkRead {
+                                channel: channel.clone(),
+                                ts: ts.clone(),
+                            }
+                        };
+                        let payload = serde_json::to_string(&mutation).unwrap_or_default();
+                        let ws = ctx.workspace.clone();
+                        let ch_db = channel.clone();
+                        match with_store(&ctx.store, move |s| {
+                            s.replace_offline_read_marker_for_channel(&ws, &ch_db, &payload)?;
+                            count_valid_offline_mutations(s, &ws)
+                        })
+                        .await
+                        {
+                            Ok(remaining) => {
+                                ctx.events.emit(Event::OfflineQueueChanged(remaining));
+                                offline_flush.retry.ensure_scheduled(offline_flush.clone());
+                            }
+                            Err(store_err) => {
+                                tracing::warn!(
+                                    %channel,
+                                    %store_err,
+                                    "failed to park transient conversations.mark in offline_queue"
+                                );
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+                Err(err) => return Err(err.into()),
+            }
             let superseded = is_superseded(&mark_read_latest, &channel, my_seq);
             if superseded && !allow_rewind {
                 return Ok(());
             }
             let clear_offline_max_id = if superseded { None } else { offline_max_id };
-            persist_mark_read(&ctx, channel, ts, allow_rewind, clear_offline_max_id).await;
+            persist_mark_read(
+                &ctx,
+                channel,
+                ts,
+                allow_rewind,
+                clear_offline_max_id,
+                Some(&offline_flush.retry),
+            )
+            .await;
             Ok(())
         });
     }
@@ -448,6 +606,7 @@ impl<B: Backend> Core<B> {
             return;
         }
         let ctx = self.ctx();
+        let offline_retry = self.offline_retry.clone();
         self.spawn_ordered(&self.sections_order, "users.markAllRead", async move {
             let ws_max = ctx.workspace.clone();
             let offline_max_id = with_store(&ctx.store, move |s| s.max_offline_id(&ws_max))
@@ -472,6 +631,7 @@ impl<B: Backend> Core<B> {
                     )
                 })
                 .collect();
+            let retry_gen = offline_retry.generation();
             let ws = ctx.workspace.clone();
             match with_store(&ctx.store, move |s| {
                 let mut changed_ids = Vec::new();
@@ -550,6 +710,9 @@ impl<B: Backend> Core<B> {
                     }
                     if let Some(remaining) = remaining {
                         ctx.events.emit(Event::OfflineQueueChanged(remaining));
+                        if remaining == 0 {
+                            offline_retry.reset_if_unchanged(retry_gen);
+                        }
                     }
                 }
                 Err(err) => {
@@ -635,11 +798,53 @@ impl<B: Backend> Core<B> {
 
     pub(super) fn set_pinned(&self, channel: ChannelId, ts: Ts, pinned: bool) {
         let ctx = self.ctx();
+        let offline_flush = self.offline_queue_flush();
+        let latest = Arc::clone(&self.message_mutation_latest);
+        let my_seq = record_message_mutation_seq(
+            &self.message_mutation_seq,
+            &self.message_mutation_latest,
+            &channel,
+            &ts,
+            &["SetPinned"],
+        );
         let method = if pinned { "pins.add" } else { "pins.remove" };
         self.spawn(method, async move {
-            ctx.backend
+            let ws_max = ctx.workspace.clone();
+            let offline_max_id = with_store(&ctx.store, move |s| s.max_offline_id(&ws_max))
+                .await
+                .ok();
+            match ctx
+                .backend
                 .set_pinned(channel.clone(), ts.clone(), pinned)
-                .await?;
+                .await
+            {
+                Ok(()) => {
+                    prune_superseded_offline_message_mutations(
+                        &offline_flush,
+                        channel.clone(),
+                        ts,
+                        &["SetPinned"],
+                        offline_max_id,
+                    )
+                    .await;
+                }
+                Err(ref err) if is_transient_send_error(err) => {
+                    if !is_message_mutation_superseded(&latest, &channel, &ts, "SetPinned", my_seq)
+                    {
+                        park_transient_offline_mutation(
+                            &offline_flush,
+                            QueuedMutation::SetPinned {
+                                channel,
+                                ts,
+                                pinned,
+                            },
+                        )
+                        .await;
+                    }
+                    return Ok(());
+                }
+                Err(err) => return Err(err.into()),
+            }
             let pins = ctx.backend.pins(channel.clone()).await;
             answer_load(&ctx.events, pins, |pins| Event::PinsLoaded {
                 channel,
@@ -1160,16 +1365,79 @@ pub(super) async fn mark_read_and_store<B: Backend>(
     allow_rewind: bool,
 ) -> Result<(), CoreError> {
     ctx.backend.mark_read(channel.clone(), ts.clone()).await?;
-    persist_mark_read(ctx, channel, ts, allow_rewind, None).await;
+    persist_mark_read(ctx, channel, ts, allow_rewind, None, None).await;
     Ok(())
 }
 
-fn count_valid_offline_mutations(store: &Store, ws: &TeamId) -> crate::store::Result<usize> {
-    Ok(store
-        .list_offline(ws)?
-        .into_iter()
-        .filter(|(_, payload)| serde_json::from_str::<QueuedMutation>(payload).is_ok())
-        .count())
+async fn park_transient_offline_mutation<B: Backend>(
+    offline_flush: &OfflineQueueFlush<B>,
+    mutation: QueuedMutation,
+) {
+    let payload = serde_json::to_string(&mutation).unwrap_or_default();
+    let ws = offline_flush.ctx.workspace.clone();
+    let prune_target = mutation
+        .superseded_message_variants()
+        .map(|(ch, ts, variants)| (ch.clone(), ts.clone(), variants));
+    match with_store(&offline_flush.ctx.store, move |s| {
+        if let Some((ch, ts, variants)) = prune_target {
+            s.replace_offline_message_mutation(&ws, &ch, &ts, variants, &payload)?;
+        } else {
+            s.enqueue_offline(&ws, &payload)?;
+        }
+        count_valid_offline_mutations(s, &ws)
+    })
+    .await
+    {
+        Ok(remaining) => {
+            offline_flush
+                .ctx
+                .events
+                .emit(Event::OfflineQueueChanged(remaining));
+            offline_flush.retry.ensure_scheduled(offline_flush.clone());
+        }
+        Err(store_err) => {
+            tracing::warn!(%store_err, "failed to park transient mutation in offline_queue");
+        }
+    }
+}
+
+async fn prune_superseded_offline_message_mutations<B: Backend>(
+    offline_flush: &OfflineQueueFlush<B>,
+    channel: ChannelId,
+    ts: Ts,
+    variants: &'static [&'static str],
+    max_id: Option<i64>,
+) {
+    let Some(max_id) = max_id.filter(|id| *id > 0) else {
+        return;
+    };
+    let retry_gen = offline_flush.retry.generation();
+    let ws = offline_flush.ctx.workspace.clone();
+    match with_store(&offline_flush.ctx.store, move |s| {
+        let cleared =
+            s.prune_offline_message_mutations(&ws, &channel, &ts, variants, Some(max_id))?;
+        if cleared > 0 {
+            Ok(Some(count_valid_offline_mutations(s, &ws)?))
+        } else {
+            Ok(None)
+        }
+    })
+    .await
+    {
+        Ok(Some(remaining)) => {
+            offline_flush
+                .ctx
+                .events
+                .emit(Event::OfflineQueueChanged(remaining));
+            if remaining == 0 {
+                offline_flush.retry.reset_if_unchanged(retry_gen);
+            }
+        }
+        Ok(None) => {}
+        Err(err) => {
+            tracing::warn!(%err, "failed to prune superseded offline message mutations");
+        }
+    }
 }
 
 fn clear_offline_read_markers_for_channel_in_store(
@@ -1192,7 +1460,9 @@ async fn persist_mark_read<B: Backend>(
     ts: Ts,
     allow_rewind: bool,
     clear_offline_max_id: Option<i64>,
+    offline_retry: Option<&OfflineQueueRetry>,
 ) {
+    let retry_gen = offline_retry.map(OfflineQueueRetry::generation);
     let ws = ctx.workspace.clone();
     match with_store(&ctx.store, move |s| {
         if allow_rewind {
@@ -1210,6 +1480,11 @@ async fn persist_mark_read<B: Backend>(
     {
         Ok(Some(remaining)) => {
             ctx.events.emit(Event::OfflineQueueChanged(remaining));
+            if remaining == 0
+                && let (Some(retry), Some(expected_gen)) = (offline_retry, retry_gen)
+            {
+                retry.reset_if_unchanged(expected_gen);
+            }
         }
         Ok(None) => {}
         Err(err) => {

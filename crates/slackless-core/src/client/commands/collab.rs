@@ -120,14 +120,46 @@ impl<B: Backend> Core<B> {
         &self,
         channel: ChannelId,
         thread_ts: Option<Ts>,
-        content: Option<MessageContent>,
+        broadcast: bool,
+        mut content: Option<MessageContent>,
         files: Vec<UploadFile>,
     ) {
         let ctx = self.ctx();
         self.spawn("files.upload", async move {
+            // `files.completeUploadExternal` only carries `blocks` / `initial_comment`, not
+            // legacy `attachments` (e.g. a staged GIF alongside uploaded files). Extract any
+            // staged attachments so they are posted cleanly alongside the upload instead of
+            // being silently dropped.
+            let attachments = content
+                .as_mut()
+                .map(|c| std::mem::take(&mut c.attachments))
+                .unwrap_or_default();
+            let upload_content =
+                content.filter(|c| !c.blocks.is_empty() || !c.text.trim().is_empty());
             ctx.backend
-                .upload_files(channel, thread_ts, content, files)
+                .upload_files_with_broadcast(
+                    channel.clone(),
+                    thread_ts.clone(),
+                    broadcast,
+                    upload_content,
+                    files,
+                )
                 .await?;
+            if !attachments.is_empty() {
+                super::messaging::post_message_and_store(
+                    &ctx,
+                    channel,
+                    MessageContent {
+                        text: String::new(),
+                        blocks: Vec::new(),
+                        attachments,
+                    },
+                    thread_ts,
+                    broadcast,
+                    None,
+                )
+                .await?;
+            }
             Ok(())
         });
     }

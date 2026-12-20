@@ -86,6 +86,67 @@ impl App {
             .update(cx, |list, cx| list.focus_action(action, window, cx));
     }
 
+    /// Post a reaction, edit or deletion a view already shows to Slack, routing inline edits
+    /// through the outgoing send pipeline (secret detection + outgoing transforms) so canceling
+    /// a secret warning rolls back the optimistic edit.
+    pub(super) fn post_change_in(
+        &mut self,
+        channel: &ChannelId,
+        change: &MessageChange,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let MessageChange::Edit { ts, content } = change {
+            let previous = self
+                .thread
+                .update(cx, |panel, _| panel.take_pre_edit(channel, ts))
+                .or_else(|| {
+                    self.threads
+                        .update(cx, |view, _| view.take_pre_edit(channel, ts))
+                })
+                .or_else(|| {
+                    self.messages
+                        .read(cx)
+                        .message_by_ts(channel, ts, cx)
+                        .filter(|m| m.text != content.text)
+                })
+                .or_else(|| {
+                    self.fixtures
+                        .sample
+                        .then(|| {
+                            self.fixtures
+                                .messages
+                                .get(channel)
+                                .and_then(|history| history.iter().find(|m| m.ts == *ts))
+                                .cloned()
+                                .or_else(|| {
+                                    self.fixtures.threads.iter().find_map(|((ch, _), replies)| {
+                                        (ch == channel)
+                                            .then(|| replies.iter().find(|m| m.ts == *ts).cloned())
+                                            .flatten()
+                                    })
+                                })
+                        })
+                        .flatten()
+                });
+            let msg = OutgoingMessage {
+                workspace: self.workspace,
+                channel: channel.clone(),
+                thread_ts: None,
+                broadcast: false,
+                content: content.clone(),
+                files: None,
+                origin: OutgoingOrigin::Edit {
+                    ts: ts.clone(),
+                    previous: previous.map(Box::new),
+                },
+            };
+            self.submit(msg, window, cx);
+            return;
+        }
+        self.post_change(channel, change);
+    }
+
     /// Post a reaction, edit or deletion a view already shows to Slack.
     pub(super) fn post_change(&self, channel: &ChannelId, change: &MessageChange) {
         let channel = channel.clone();
@@ -1642,12 +1703,16 @@ impl App {
 
 /// Where an [`OutgoingMessage`] originated, so cancelling a send guard restores the right
 /// composer (and rolls back any optimistic thread echo) without clobbering unrelated state.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(super) enum OutgoingOrigin {
     #[default]
     MainComposer,
     ThreadPanel,
     ThreadsView,
+    Edit {
+        ts: Ts,
+        previous: Option<Box<Message>>,
+    },
     Scheduled(Box<Entry>),
     UnreadsReply,
     External,
@@ -2328,6 +2393,10 @@ impl App {
         if origin_ws != self.workspace && !self.rail.contains(&origin_ws) {
             return false;
         }
+        if matches!(msg.origin, OutgoingOrigin::Edit { .. }) {
+            self.dispatch(msg, cx);
+            return true;
+        }
         let Some(ws_state) = (if origin_ws == self.workspace {
             Some(&self.ws)
         } else {
@@ -2682,6 +2751,16 @@ impl App {
             .workspace_fixtures(origin_ws)
             .unwrap_or_else(|| self.fixtures.clone());
         composer::apply_outgoing_transforms(&mut msg.content, &fixtures, cx);
+        if let OutgoingOrigin::Edit { ts, .. } = msg.origin {
+            if let Some(bridge) = self.workspace_bridge(origin_ws) {
+                bridge.send(MessagingCommand::EditMessage {
+                    channel: msg.channel,
+                    ts,
+                    content: msg.content,
+                });
+            }
+            return;
+        }
         if let Some(files) = msg.files.take() {
             self.upload(msg, files, cx);
             return;
@@ -2806,6 +2885,9 @@ impl App {
             }
             OutgoingOrigin::ThreadPanel => {
                 if let Some(thread_ts) = &msg.thread_ts {
+                    let files = msg.files.map_or_else(Vec::new, |files| {
+                        Rc::try_unwrap(files).unwrap_or_else(|shared| (*shared).clone())
+                    });
                     let target_thread = if origin_ws == self.workspace {
                         Some(self.thread.clone())
                     } else {
@@ -2822,6 +2904,9 @@ impl App {
                                 &msg.content.text,
                                 cx,
                             );
+                            if !files.is_empty() {
+                                panel.restore_reply_attachments(&msg.channel, thread_ts, files, cx);
+                            }
                         });
                     }
                     if origin_ws != self.workspace {
@@ -2842,11 +2927,17 @@ impl App {
                 }
             }
             OutgoingOrigin::ThreadsView => {
+                let files = msg.files.map_or_else(Vec::new, |files| {
+                    Rc::try_unwrap(files).unwrap_or_else(|shared| (*shared).clone())
+                });
                 if origin_ws == self.workspace
                     && let Some(thread_ts) = &msg.thread_ts
                 {
                     self.threads.update(cx, |view, cx| {
                         view.rollback_pending_reply(&msg.channel, thread_ts, &msg.content.text, cx);
+                        if !files.is_empty() {
+                            view.restore_reply_attachments(&msg.channel, thread_ts, files, cx);
+                        }
                     });
                 } else if let Some(thread_ts) = &msg.thread_ts {
                     if let Some(thread) = self
@@ -2862,6 +2953,9 @@ impl App {
                                 &msg.content.text,
                                 cx,
                             );
+                            if !files.is_empty() {
+                                panel.restore_reply_attachments(&msg.channel, thread_ts, files, cx);
+                            }
                         });
                     }
                     let is_sample = self
@@ -2879,11 +2973,176 @@ impl App {
                     }
                 }
             }
+            OutgoingOrigin::Edit { ts, previous } => {
+                self.restore_canceled_edit(origin_ws, &msg.channel, &ts, previous.map(|m| *m), cx);
+            }
             OutgoingOrigin::Scheduled(entry) => {
                 self.drafts
                     .update(cx, |drafts, cx| drafts.restore_scheduled(*entry, cx));
             }
             OutgoingOrigin::UnreadsReply | OutgoingOrigin::External => {}
+        }
+    }
+
+    /// Roll back an optimistic inline edit when a secret confirmation dialog is canceled (or when
+    /// switching workspaces while one is open), targeting `origin_ws` in both live and sample
+    /// modes (including parked views when `origin_ws != self.workspace`).
+    fn restore_canceled_edit(
+        &mut self,
+        origin_ws: usize,
+        channel: &ChannelId,
+        ts: &Ts,
+        previous: Option<Message>,
+        cx: &mut Context<Self>,
+    ) {
+        if origin_ws == self.workspace {
+            if let Some(prev) = previous.as_ref() {
+                self.thread.update(cx, |panel, cx| {
+                    panel.restore_message(channel, prev.clone(), cx);
+                });
+                self.threads.update(cx, |view, cx| {
+                    view.restore_message(channel, prev.clone(), cx);
+                });
+            }
+            if self.fixtures.sample {
+                let fixtures = self.fixtures.clone();
+                Self::restore_sample_message_list(
+                    &self.messages,
+                    &fixtures,
+                    channel,
+                    ts,
+                    previous.as_ref(),
+                    cx,
+                );
+            } else {
+                self.reload_visible_messages_from_store(cx);
+                if *channel != self.channel
+                    && let Some(read) = self.bridge.history_with_floor(channel.clone(), None)
+                {
+                    let ch = channel.clone();
+                    let list = self.messages.clone();
+                    cx.spawn(async move |this, cx| {
+                        let (history, floor_state) = cx.background_executor().spawn(read).await;
+                        let floor = floor_state.map(|s| s.floor);
+                        let _ = this.update(cx, |_, cx| {
+                            if !history.is_empty() {
+                                list.update(cx, |list, cx| {
+                                    list.set_history_with_floor(ch, history, floor.as_ref(), cx);
+                                });
+                            }
+                        });
+                    })
+                    .detach();
+                }
+            }
+            return;
+        }
+
+        // The user switched workspaces before canceling: restore `origin_ws`'s parked views.
+        let Some(slot) = self.slots.get(origin_ws) else {
+            return;
+        };
+        let Some(parked) = slot.parked.as_ref() else {
+            return;
+        };
+        let parked_messages = parked.views.messages.clone();
+        let parked_thread = parked.views.thread.clone();
+        let parked_fixtures = parked.fixtures.clone();
+        let is_sample = parked_fixtures.sample;
+
+        if let Some(prev) = previous.as_ref() {
+            parked_thread.update(cx, |panel, cx| {
+                panel.restore_message(channel, prev.clone(), cx);
+            });
+        }
+        if is_sample {
+            Self::restore_sample_message_list(
+                &parked_messages,
+                &parked_fixtures,
+                channel,
+                ts,
+                previous.as_ref(),
+                cx,
+            );
+        } else if let Some(bridge) = slot.bridge.as_ref() {
+            if let Some(read) = bridge.history_with_floor(channel.clone(), None) {
+                let ch = channel.clone();
+                let list = parked_messages.clone();
+                cx.spawn(async move |this, cx| {
+                    let (history, floor_state) = cx.background_executor().spawn(read).await;
+                    let floor = floor_state.map(|s| s.floor);
+                    let _ = this.update(cx, |_, cx| {
+                        if !history.is_empty() {
+                            list.update(cx, |list, cx| {
+                                list.set_history_with_floor(ch, history, floor.as_ref(), cx);
+                            });
+                        }
+                    });
+                })
+                .detach();
+            }
+            if let Some((thread_ch, thread_ts)) = parked_thread.read(cx).open_thread()
+                && thread_ch == *channel
+                && let Some(read) = bridge.thread(thread_ch.clone(), thread_ts.clone())
+            {
+                let thread = parked_thread.clone();
+                cx.spawn(async move |this, cx| {
+                    let msgs = cx.background_executor().spawn(read).await;
+                    let _ = this.update(cx, |_, cx| {
+                        thread.update(cx, |panel, cx| {
+                            panel.set_thread(thread_ch, thread_ts, msgs, cx);
+                        });
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    fn restore_sample_message_list(
+        messages: &Entity<MessageList>,
+        fixtures: &Fixtures,
+        channel: &ChannelId,
+        ts: &Ts,
+        previous: Option<&Message>,
+        cx: &mut Context<Self>,
+    ) {
+        if !messages.read(cx).has_message(channel, ts) {
+            return;
+        }
+        let mut history: Vec<Message> = if let Some(fh) = fixtures.messages.get(channel) {
+            fh.iter()
+                .map(|m| {
+                    if m.ts == *ts {
+                        previous.cloned().unwrap_or_else(|| m.clone())
+                    } else {
+                        messages
+                            .read(cx)
+                            .message_by_ts(channel, &m.ts, cx)
+                            .unwrap_or_else(|| m.clone())
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if !history.iter().any(|m| m.ts == *ts)
+            && let Some(prev) = previous
+        {
+            history.push(prev.clone());
+            history.sort_by(|a, b| a.ts.cmp(&b.ts));
+        }
+        if let Some(newest) = messages.read(cx).newest_ts()
+            && history.last().is_none_or(|last| newest > last.ts)
+            && newest != *ts
+            && let Some(tail) = messages.read(cx).message_by_ts(channel, &newest, cx)
+        {
+            history.push(tail);
+        }
+        if !history.is_empty() {
+            messages.update(cx, |list, cx| {
+                list.set_history(channel.clone(), history, cx);
+            });
         }
     }
 
@@ -3021,6 +3280,31 @@ impl App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let origin = if thread_ts.is_none() {
+            OutgoingOrigin::MainComposer
+        } else {
+            OutgoingOrigin::ThreadPanel
+        };
+        self.upload_files_from(
+            channel, thread_ts, false, content, files, origin, window, cx,
+        );
+    }
+
+    /// Upload staged files (with optional message text and thread `broadcast` flag) from an
+    /// explicit [`OutgoingOrigin`], so canceling a secret or `@channel` guard restores both text
+    /// and staged files back to the originating composer or thread draft.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn upload_files_from(
+        &mut self,
+        channel: ChannelId,
+        thread_ts: Option<Ts>,
+        broadcast: bool,
+        content: Option<MessageContent>,
+        files: Vec<composer::PendingAttachment>,
+        origin: OutgoingOrigin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if files.is_empty() {
             return;
         }
@@ -3043,17 +3327,13 @@ impl App {
             return;
         }
         let count = valid_files.len();
+        let from_main = origin == OutgoingOrigin::MainComposer;
         // The message rides the one send pipeline (secret check, `@channel` guard) with its files.
-        let origin = if thread_ts.is_none() {
-            OutgoingOrigin::MainComposer
-        } else {
-            OutgoingOrigin::External
-        };
         let msg = OutgoingMessage {
             workspace: self.workspace,
             channel,
             thread_ts,
-            broadcast: false,
+            broadcast,
             content: content.unwrap_or_default(),
             files: Some(Rc::new(valid_files)),
             origin,
@@ -3067,7 +3347,9 @@ impl App {
                 cx,
             );
         }
-        self.save_draft(cx);
+        if from_main {
+            self.save_draft(cx);
+        }
     }
 
     /// Upload `files` with `msg`'s text (if any) to its channel or thread in `msg.workspace`, or
@@ -3083,6 +3365,7 @@ impl App {
             workspace: origin_ws,
             channel,
             thread_ts,
+            broadcast,
             content,
             ..
         } = msg;
@@ -3118,6 +3401,7 @@ impl App {
                 bridge.send(CollabCommand::UploadFiles {
                     channel,
                     thread_ts,
+                    broadcast,
                     content,
                     files: uploads,
                 });
@@ -3443,7 +3727,7 @@ impl App {
                         channel: channel.clone(),
                         thread_ts: Some(thread_ts),
                         broadcast: true,
-                        content: crate::composer::content_of(&message.text, &self.fixtures),
+                        content: crate::threads::broadcast_content_of(&message, &self.fixtures),
                         files: None,
                         origin: OutgoingOrigin::External,
                     };
@@ -7433,5 +7717,947 @@ mod tests {
             )),
             "maybe_mark_open_read at live bottom without explicit_unread must emit MarkRead: {cmds_live:?}"
         );
+    }
+
+    /// Regression (Wave 23-2): inline edits run outgoing transforms (tracking-param stripping &
+    /// emoticon conversion) and trigger the secret confirmation dialog when
+    /// `warn_before_sending_secrets` is enabled, rolling back optimistic UI edits on cancel and
+    /// dispatching transformed `EditMessage` on confirm.
+    #[gpui_kit::gpui::test]
+    fn inline_edit_applies_outgoing_transforms_and_guards_secrets(cx: &mut gpui::TestAppContext) {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+        use std::rc::Rc;
+        use std::sync::{Arc, Mutex};
+
+        use gpui_kit::base::Root;
+        use gpui_kit::component::WindowExt as _;
+        use slackless_core::auth::Session;
+        use slackless_core::store::Store;
+        use slackless_core::types::{ChannelId, Conversation, Message, Team, TeamId, Ts, UserId};
+        use slackless_core::{Command, MessagingCommand, SharedStore};
+
+        use super::{App, CoreBridge, MessageChange};
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+            crate::composer::set_outgoing_guard_prefs(true, true, cx);
+        });
+
+        let team_id = TeamId::from("T0EDIT");
+        let ch = ChannelId::from("C0GEN");
+        let me = UserId::from("U0ME");
+        let ts1 = Ts::from("1700000001.000100");
+        let orig_msg = Message {
+            channel: Some(ch.clone()),
+            ts: ts1.clone(),
+            user: Some(me.clone()),
+            text: "original safe text".into(),
+            ..Default::default()
+        };
+
+        let (bridge, handle) = cx.update(|cx| {
+            let mut store = Store::open_in_memory().expect("in-memory store");
+            store
+                .upsert_team(
+                    &team_id,
+                    &Team {
+                        id: team_id.clone(),
+                        name: "Edit".into(),
+                        domain: "edit".into(),
+                        ..Default::default()
+                    },
+                )
+                .expect("upsert team");
+            store
+                .upsert_conversation(
+                    &team_id,
+                    &Conversation {
+                        id: ch.clone(),
+                        name: Some("general".into()),
+                        is_channel: true,
+                        is_member: true,
+                        ..Default::default()
+                    },
+                )
+                .expect("upsert channel");
+            store
+                .upsert_messages(&team_id, &ch, std::slice::from_ref(&orig_msg))
+                .expect("seed message");
+            let shared: SharedStore = Arc::new(Mutex::new(store));
+            let session = Session {
+                team_id: team_id.clone(),
+                user_id: me.clone(),
+                workspace_url: "https://edit.slack.com".into(),
+                xoxc_token: "xoxc-test".into(),
+                d_cookie: "xoxd-test".into(),
+            };
+            CoreBridge::test_harness(session, shared, cx)
+        });
+
+        let fx = Arc::new(bridge.snapshot(&HashMap::new()).expect("snapshot"));
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new_multi(fx, vec![bridge], window, cx);
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted App");
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            crate::composer::set_outgoing_guard_prefs(true, true, cx);
+            app.update(cx, |a, cx| {
+                a.select(ch.clone(), cx);
+            });
+        });
+        vcx.run_until_parked();
+        let _ = handle.drain_commands();
+
+        // 1. Safe edit runs tracking-param stripping before dispatching EditMessage.
+        vcx.update(|window, cx| {
+            let fx = app.read(cx).fixtures.clone();
+            let content = crate::composer::content_of(
+                "see https://example.com/page?utm_source=newsletter&keep=1",
+                &fx,
+            );
+            app.update(cx, |a, cx| {
+                a.post_change_in(
+                    &ch,
+                    &MessageChange::Edit {
+                        ts: ts1.clone(),
+                        content,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        vcx.run_until_parked();
+        let cmds = handle.drain_commands();
+        let edited = cmds.iter().find_map(|c| match c {
+            Command::Messaging(MessagingCommand::EditMessage {
+                channel,
+                ts,
+                content,
+            }) if channel == &ch && ts == &ts1 => Some(content.clone()),
+            _ => None,
+        });
+        let edited = edited.expect("safe inline edit must emit EditMessage");
+        assert!(
+            !edited.text.contains("utm_source"),
+            "EditMessage must strip tracking params: {:?}",
+            edited.text
+        );
+        assert!(
+            edited.text.contains("keep=1"),
+            "EditMessage must preserve non-tracking query params: {:?}",
+            edited.text
+        );
+
+        // 2. Secret edit opens confirmation dialog; canceling rolls back optimistic edit from SQLite.
+        let secret = format!("key AKIA{}", "IOSFODNN7EXAMPLE");
+        vcx.update(|window, cx| {
+            let fx = app.read(cx).fixtures.clone();
+            let content = crate::composer::content_of(&secret, &fx);
+            app.update(cx, |a, cx| {
+                let mut opt = orig_msg.clone();
+                opt.text = secret.clone();
+                a.messages
+                    .update(cx, |list, cx| list.set_history(ch.clone(), vec![opt], cx));
+                a.post_change_in(
+                    &ch,
+                    &MessageChange::Edit {
+                        ts: ts1.clone(),
+                        content,
+                    },
+                    window,
+                    cx,
+                );
+            });
+            let _ = window.draw(cx);
+            assert!(
+                window.has_active_dialog(cx),
+                "inline edit containing a secret must open confirmation dialog"
+            );
+        });
+        assert!(
+            !handle
+                .drain_commands()
+                .iter()
+                .any(|c| matches!(c, Command::Messaging(MessagingCommand::EditMessage { .. }))),
+            "EditMessage must not dispatch before confirming secret dialog"
+        );
+
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        assert!(
+            !handle
+                .drain_commands()
+                .iter()
+                .any(|c| matches!(c, Command::Messaging(MessagingCommand::EditMessage { .. }))),
+            "canceling secret dialog must not dispatch EditMessage"
+        );
+        vcx.read(|cx| {
+            let restored = app
+                .read(cx)
+                .messages
+                .read(cx)
+                .message_by_ts(&ch, &ts1, cx)
+                .map(|m| m.text);
+            assert_eq!(
+                restored.as_deref(),
+                Some("original safe text"),
+                "canceling secret edit dialog must roll back optimistic edit from SQLite"
+            );
+        });
+
+        // 3. Confirming secret edit dialog dispatches EditMessage with tracking params stripped.
+        let secret_with_utm = format!(
+            "key AKIA{} https://example.com/a?utm_medium=cpc&id=9",
+            "IOSFODNN7EXAMPLE"
+        );
+        vcx.update(|window, cx| {
+            let fx = app.read(cx).fixtures.clone();
+            let content = crate::composer::content_of(&secret_with_utm, &fx);
+            app.update(cx, |a, cx| {
+                a.post_change_in(
+                    &ch,
+                    &MessageChange::Edit {
+                        ts: ts1.clone(),
+                        content,
+                    },
+                    window,
+                    cx,
+                );
+            });
+            let _ = window.draw(cx);
+            assert!(window.has_active_dialog(cx));
+        });
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        let confirmed_cmds = handle.drain_commands();
+        let confirmed = confirmed_cmds.iter().find_map(|c| match c {
+            Command::Messaging(MessagingCommand::EditMessage {
+                channel,
+                ts,
+                content,
+            }) if channel == &ch && ts == &ts1 => Some(content.clone()),
+            _ => None,
+        });
+        let confirmed = confirmed.expect("confirming secret edit must dispatch EditMessage");
+        assert!(
+            !confirmed.text.contains("utm_medium"),
+            "confirmed secret EditMessage must still strip tracking params: {:?}",
+            confirmed.text
+        );
+        assert!(confirmed.text.contains("id=9"));
+    }
+
+    /// Regression (Wave 23-2):
+    /// 1. Thread file uploads forward `broadcast: true` into `CollabCommand::UploadFiles`.
+    /// 2. Canceling a secret confirmation dialog during a thread file upload restores BOTH the
+    ///    reply caption text AND all staged files back to the thread composer.
+    /// 3. `MessageAction::SendToChannel` on `MessageSurface::Threads` preserves `blocks` and
+    ///    `attachments`.
+    #[gpui_kit::gpui::test]
+    fn thread_file_upload_broadcast_cancel_restore_and_send_to_channel_rich_content(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+        use std::rc::Rc;
+        use std::sync::{Arc, Mutex};
+
+        use gpui_kit::base::Root;
+        use gpui_kit::component::WindowExt as _;
+        use slackless_core::api::MessageContent;
+        use slackless_core::auth::Session;
+        use slackless_core::store::Store;
+        use slackless_core::types::{
+            Attachment, ChannelId, Conversation, Message, Team, TeamId, Ts, UserId,
+        };
+        use slackless_core::{CollabCommand, Command, MessagingCommand, SharedStore};
+
+        use super::{App, CoreBridge, MessageAction, MessageSurface, MessageTarget};
+        use crate::composer::PendingAttachment;
+        use crate::threads::ThreadPanelEvent;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+            crate::composer::set_outgoing_guard_prefs(true, true, cx);
+        });
+
+        let team_id = TeamId::from("T0THUP");
+        let ch = ChannelId::from("C0GEN");
+        let me = UserId::from("U0ME");
+        let root_ts = Ts::from("1700000001.000100");
+        let root_msg = Message {
+            channel: Some(ch.clone()),
+            ts: root_ts.clone(),
+            user: Some(me.clone()),
+            text: "thread root".into(),
+            ..Default::default()
+        };
+
+        let (bridge, handle) = cx.update(|cx| {
+            let mut store = Store::open_in_memory().expect("in-memory store");
+            store
+                .upsert_team(
+                    &team_id,
+                    &Team {
+                        id: team_id.clone(),
+                        name: "ThUp".into(),
+                        domain: "thup".into(),
+                        ..Default::default()
+                    },
+                )
+                .expect("upsert team");
+            store
+                .upsert_conversation(
+                    &team_id,
+                    &Conversation {
+                        id: ch.clone(),
+                        name: Some("general".into()),
+                        is_channel: true,
+                        is_member: true,
+                        ..Default::default()
+                    },
+                )
+                .expect("upsert channel");
+            store
+                .upsert_messages(&team_id, &ch, std::slice::from_ref(&root_msg))
+                .expect("seed root");
+            let shared: SharedStore = Arc::new(Mutex::new(store));
+            let session = Session {
+                team_id: team_id.clone(),
+                user_id: me.clone(),
+                workspace_url: "https://thup.slack.com".into(),
+                xoxc_token: "xoxc-test".into(),
+                d_cookie: "xoxd-test".into(),
+            };
+            CoreBridge::test_harness(session, shared, cx)
+        });
+
+        let fx = Arc::new(bridge.snapshot(&HashMap::new()).expect("snapshot"));
+        let mounted = Rc::new(RefCell::new(None));
+        let slot = mounted.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let app = App::new_multi(fx, vec![bridge], window, cx);
+            *slot.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let app = mounted.borrow_mut().take().expect("mounted App");
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            crate::composer::set_outgoing_guard_prefs(true, true, cx);
+            app.update(cx, |a, cx| {
+                a.select(ch.clone(), cx);
+                a.open_thread(ch.clone(), root_ts.clone(), cx);
+            });
+        });
+        vcx.run_until_parked();
+        let _ = handle.drain_commands();
+
+        let att = PendingAttachment {
+            id: 42,
+            filename: "diagram.png".into(),
+            bytes: b"pngbytes".to_vec(),
+            preview: None,
+        };
+
+        // 1. Safe thread file upload with `broadcast: true` emits `UploadFiles { broadcast: true }`.
+        vcx.update(|_, cx| {
+            let thread = app.read(cx).thread.clone();
+            thread.update(cx, |_, cx| {
+                cx.emit(ThreadPanelEvent::ReplyWithFiles {
+                    channel: ch.clone(),
+                    thread_ts: root_ts.clone(),
+                    content: Some(MessageContent::plain("broadcast upload")),
+                    files: vec![att.clone()],
+                    broadcast: true,
+                });
+            });
+        });
+        vcx.run_until_parked();
+        let upload_cmds = handle.drain_commands();
+        assert!(
+            upload_cmds.iter().any(|c| matches!(
+                c,
+                Command::Collab(CollabCommand::UploadFiles {
+                    channel,
+                    thread_ts,
+                    broadcast: true,
+                    files,
+                    ..
+                }) if channel == &ch
+                    && thread_ts.as_ref() == Some(&root_ts)
+                    && files.len() == 1
+                    && files[0].filename == "diagram.png"
+            )),
+            "ReplyWithFiles with broadcast=true must emit UploadFiles with broadcast=true: {upload_cmds:?}"
+        );
+
+        // 2. Secret caption on thread file upload opens secret dialog; canceling restores BOTH
+        //    reply text AND staged files back into ThreadPanel's composer.
+        let secret_caption = format!("leaked AKIA{}", "IOSFODNN7EXAMPLE");
+        vcx.update(|_window, cx| {
+            let thread = app.read(cx).thread.clone();
+            thread.update(cx, |_, cx| {
+                cx.emit(ThreadPanelEvent::ReplyWithFiles {
+                    channel: ch.clone(),
+                    thread_ts: root_ts.clone(),
+                    content: Some(MessageContent::plain(secret_caption.clone())),
+                    files: vec![att.clone()],
+                    broadcast: true,
+                });
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(
+                window.has_active_dialog(cx),
+                "thread file upload with secret caption must open secret confirmation dialog"
+            );
+        });
+        assert!(
+            !handle
+                .drain_commands()
+                .iter()
+                .any(|c| matches!(c, Command::Collab(CollabCommand::UploadFiles { .. }))),
+            "UploadFiles must wait for secret dialog confirmation"
+        );
+
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.read(|cx| {
+            let thread = app.read(cx).thread.read(cx);
+            assert_eq!(
+                thread.composer_text_for_test(cx),
+                secret_caption,
+                "canceling secret dialog on thread upload must restore reply caption text"
+            );
+            let restored_files = thread.composer_attachments_for_test(cx);
+            assert_eq!(
+                restored_files.len(),
+                1,
+                "canceling secret dialog on thread upload must restore staged files"
+            );
+            assert_eq!(restored_files[0].filename, "diagram.png");
+        });
+
+        // 3. `MessageAction::SendToChannel` on `MessageSurface::Threads` preserves rich blocks & attachments.
+        vcx.update(|window, cx| {
+            let fx = app.read(cx).fixtures.clone();
+            let rich = crate::composer::content_of("<u>pinned note</u> *bold*", &fx);
+            let gif = Attachment {
+                fallback: Some("wow.gif".into()),
+                image_url: Some("https://example.com/wow.gif".into()),
+                ..Default::default()
+            };
+            let reply_msg = Message {
+                channel: Some(ch.clone()),
+                ts: Ts::from("1700000001.000200"),
+                thread_ts: Some(root_ts.clone()),
+                user: Some(me.clone()),
+                text: rich.text.clone(),
+                blocks: rich.blocks.clone(),
+                attachments: vec![gif.clone()],
+                ..Default::default()
+            };
+            app.update(cx, |a, cx| {
+                a.handle_message_action(
+                    MessageTarget {
+                        surface: MessageSurface::Threads,
+                        channel: ch.clone(),
+                        thread_ts: Some(root_ts.clone()),
+                    },
+                    reply_msg,
+                    MessageAction::SendToChannel,
+                    window,
+                    cx,
+                );
+            });
+            let cmds = handle.drain_commands();
+            let sent = cmds.iter().find_map(|c| match c {
+                Command::Messaging(MessagingCommand::ReplyThread {
+                    channel,
+                    thread_ts,
+                    broadcast: true,
+                    content,
+                }) if channel == &ch && thread_ts == &root_ts => Some(content.clone()),
+                _ => None,
+            });
+            let sent = sent.expect("SendToChannel must emit ReplyThread with broadcast=true");
+            assert_eq!(sent.blocks, rich.blocks);
+            assert_eq!(sent.attachments, vec![gif]);
+        });
+
+        // 4. ThreadsView file upload secret-cancel restores BOTH reply caption text and staged
+        //    files back into ThreadsView's docked composer via `OutgoingOrigin::ThreadsView`.
+        vcx.update(|window, cx| {
+            let threads = app.read(cx).threads.clone();
+            threads.update(cx, |v, cx| {
+                v.set_remote(
+                    slackless_core::api::ThreadsView {
+                        threads: vec![slackless_core::api::ThreadSubscription {
+                            root: root_msg.clone(),
+                            latest_replies: vec![],
+                            unread_replies: vec![],
+                        }],
+                        has_more: false,
+                        total_unread_replies: 0,
+                    },
+                    cx,
+                );
+                v.activate_thread(&ch, &root_ts, window, cx);
+                cx.emit(crate::threads_view::ThreadsEvent::ReplyWithFiles {
+                    channel: ch.clone(),
+                    thread_ts: root_ts.clone(),
+                    content: Some(MessageContent::plain(secret_caption.clone())),
+                    files: vec![att.clone()],
+                });
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(
+                window.has_active_dialog(cx),
+                "ThreadsView file upload with secret caption must open confirmation dialog"
+            );
+        });
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.read(|cx| {
+            let threads = app.read(cx).threads.read(cx);
+            assert_eq!(
+                threads.composer_text_for_test(cx),
+                secret_caption,
+                "canceling secret dialog on ThreadsView upload must restore caption text"
+            );
+            let restored = threads.composer_attachments_for_test(cx);
+            assert_eq!(
+                restored.len(),
+                1,
+                "canceling secret dialog on ThreadsView upload must restore staged files"
+            );
+            assert_eq!(restored[0].filename, "diagram.png");
+        });
+    }
+
+    /// Regression (Wave 23R-3): canceling an inline edit secret dialog restores the exact
+    /// pre-edit message even in sample mode (`MessageList`, `ThreadPanel`, `ThreadsView`) and
+    /// even when the user switched workspaces before canceling (restoring parked views).
+    #[gpui_kit::gpui::test]
+    fn inline_edit_secret_cancel_restores_pre_edit_in_sample_mode_and_after_workspace_switch(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+        use std::rc::Rc;
+        use std::sync::{Arc, Mutex};
+
+        use gpui_kit::base::Root;
+        use gpui_kit::component::WindowExt as _;
+        use slackless_core::SharedStore;
+        use slackless_core::api::MessageContent;
+        use slackless_core::auth::Session;
+        use slackless_core::store::Store;
+        use slackless_core::types::{ChannelId, Conversation, Message, Team, TeamId, Ts, UserId};
+
+        use super::{
+            App, CoreBridge, MessageAction, MessageChange, OutgoingMessage, OutgoingOrigin,
+        };
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+            crate::composer::set_outgoing_guard_prefs(true, true, cx);
+        });
+
+        let secret = format!("leaked AKIA{}", "IOSFODNN7EXAMPLE");
+
+        // 1. Sample mode: canceling secret edit restores MessageList, ThreadPanel, and ThreadsView.
+        let sample_fx = Arc::new(crate::fixtures::load());
+        let sample_ch = sample_fx.channels[0].id.clone();
+        let sample_me = sample_fx.self_user.clone();
+        let sample_orig = sample_fx
+            .messages
+            .get(&sample_ch)
+            .and_then(|h| h.first())
+            .cloned()
+            .expect("sample channel has fixture messages");
+        let sample_orig_ts = sample_orig.ts.clone();
+        let sample_orig_text = sample_orig.text.clone();
+
+        let mounted_sample = Rc::new(RefCell::new(None));
+        let slot_s = mounted_sample.clone();
+        let fx_s = sample_fx.clone();
+        let (_root_s, vcx_s) = cx.add_window_view(move |window, cx| {
+            let app = App::new(fx_s, CoreBridge::offline(), window, cx);
+            *slot_s.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let sample_app = mounted_sample.borrow_mut().take().expect("sample App");
+        vcx_s.run_until_parked();
+
+        // 1a. Sample mode MessageList secret edit cancel restores original fixture message.
+        vcx_s.update(|window, cx| {
+            crate::composer::set_outgoing_guard_prefs(true, true, cx);
+            sample_app.update(cx, |a, cx| {
+                a.select(sample_ch.clone(), cx);
+                let mut mutated = sample_orig.clone();
+                mutated.text = secret.clone();
+                let mut history = sample_fx
+                    .messages
+                    .get(&sample_ch)
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(slot) = history.iter_mut().find(|m| m.ts == sample_orig_ts) {
+                    *slot = mutated;
+                }
+                a.messages.update(cx, |list, cx| {
+                    list.set_history(sample_ch.clone(), history, cx)
+                });
+                a.post_change_in(
+                    &sample_ch,
+                    &MessageChange::Edit {
+                        ts: sample_orig_ts.clone(),
+                        content: MessageContent::plain(secret.clone()),
+                    },
+                    window,
+                    cx,
+                );
+            });
+            let _ = window.draw(cx);
+            assert!(
+                window.has_active_dialog(cx),
+                "sample mode MessageList edit with secret must open confirmation dialog"
+            );
+        });
+        vcx_s.simulate_keystrokes("escape");
+        vcx_s.run_until_parked();
+        vcx_s.read(|cx| {
+            let restored = sample_app
+                .read(cx)
+                .messages
+                .read(cx)
+                .message_by_ts(&sample_ch, &sample_orig_ts, cx)
+                .map(|m| m.text);
+            assert_eq!(
+                restored.as_deref(),
+                Some(sample_orig_text.as_str()),
+                "sample mode MessageList must restore exact pre-edit text on secret cancel"
+            );
+        });
+
+        // 1b. Sample mode ThreadPanel secret edit cancel restores exact pre-edit reply.
+        let sample_reply_ts = Ts::from("1700090001.000200");
+        let sample_reply = Message {
+            channel: Some(sample_ch.clone()),
+            ts: sample_reply_ts.clone(),
+            thread_ts: Some(sample_orig_ts.clone()),
+            user: Some(sample_me.clone()),
+            text: "sample thread reply before edit".into(),
+            ..Default::default()
+        };
+        vcx_s.update(|window, cx| {
+            sample_app.update(cx, |a, cx| {
+                a.open_thread(sample_ch.clone(), sample_orig_ts.clone(), cx);
+                a.thread.update(cx, |panel, cx| {
+                    panel.set_thread(
+                        sample_ch.clone(),
+                        sample_orig_ts.clone(),
+                        vec![sample_orig.clone(), sample_reply.clone()],
+                        cx,
+                    );
+                    panel.run_action_for_test(&sample_reply_ts, MessageAction::Edit, window, cx);
+                    panel.save_edit_for_test(MessageContent::plain(secret.clone()), cx);
+                });
+            });
+        });
+        vcx_s.run_until_parked();
+        vcx_s.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(
+                window.has_active_dialog(cx),
+                "sample mode ThreadPanel edit with secret must open confirmation dialog"
+            );
+        });
+        vcx_s.simulate_keystrokes("escape");
+        vcx_s.run_until_parked();
+        vcx_s.read(|cx| {
+            let restored = sample_app
+                .read(cx)
+                .thread
+                .read(cx)
+                .message_for_test(&sample_reply_ts)
+                .map(|m| m.text);
+            assert_eq!(
+                restored.as_deref(),
+                Some("sample thread reply before edit"),
+                "sample mode ThreadPanel must restore exact pre-edit reply on secret cancel"
+            );
+        });
+
+        // 1c. Sample mode ThreadsView secret edit cancel restores exact pre-edit card reply.
+        vcx_s.update(|window, cx| {
+            let threads = sample_app.read(cx).threads.clone();
+            threads.update(cx, |v, cx| {
+                v.set_remote(
+                    slackless_core::api::ThreadsView {
+                        threads: vec![slackless_core::api::ThreadSubscription {
+                            root: sample_orig.clone(),
+                            latest_replies: vec![sample_reply.clone()],
+                            unread_replies: vec![],
+                        }],
+                        has_more: false,
+                        total_unread_replies: 0,
+                    },
+                    cx,
+                );
+                v.start_edit(sample_ch.clone(), &sample_reply, window, cx);
+                v.set_edit_value_for_test(secret.clone(), window, cx);
+                v.save_edit_for_test(cx);
+            });
+        });
+        vcx_s.run_until_parked();
+        vcx_s.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(
+                window.has_active_dialog(cx),
+                "sample mode ThreadsView edit with secret must open confirmation dialog"
+            );
+        });
+        vcx_s.simulate_keystrokes("escape");
+        vcx_s.run_until_parked();
+        vcx_s.read(|cx| {
+            let restored = sample_app
+                .read(cx)
+                .threads
+                .read(cx)
+                .message_in_for_test(&sample_ch, &sample_orig_ts, &sample_reply_ts)
+                .map(|m| m.text);
+            assert_eq!(
+                restored.as_deref(),
+                Some("sample thread reply before edit"),
+                "sample mode ThreadsView must restore exact pre-edit reply on secret cancel"
+            );
+        });
+
+        // 2. Switched workspaces before canceling: restoring `OutgoingOrigin::Edit` for parked
+        //    workspace 0 while viewing workspace 1 restores both parked MessageList & ThreadPanel.
+        let team_a = TeamId::from("T0WSA");
+        let team_b = TeamId::from("T0WSB");
+        let ch_a = ChannelId::from("C0WSA");
+        let ch_b = ChannelId::from("C0WSB");
+        let me_a = UserId::from("U0MEA");
+        let me_b = UserId::from("U0MEB");
+        let root_a_ts = Ts::from("1700100001.000100");
+        let reply_a_ts = Ts::from("1700100001.000200");
+        let root_a = Message {
+            channel: Some(ch_a.clone()),
+            ts: root_a_ts.clone(),
+            user: Some(me_a.clone()),
+            text: "ws A original channel message".into(),
+            reply_count: Some(1),
+            ..Default::default()
+        };
+        let reply_a = Message {
+            channel: Some(ch_a.clone()),
+            ts: reply_a_ts.clone(),
+            thread_ts: Some(root_a_ts.clone()),
+            user: Some(me_a.clone()),
+            text: "ws A original thread reply".into(),
+            ..Default::default()
+        };
+
+        let ((bridge_a, _handle_a), (bridge_b, _handle_b)) = cx.update(|cx| {
+            let mut store_a = Store::open_in_memory().expect("store A");
+            store_a
+                .upsert_team(
+                    &team_a,
+                    &Team {
+                        id: team_a.clone(),
+                        name: "Alpha".into(),
+                        domain: "alpha".into(),
+                        ..Default::default()
+                    },
+                )
+                .expect("team A");
+            store_a
+                .upsert_conversation(
+                    &team_a,
+                    &Conversation {
+                        id: ch_a.clone(),
+                        name: Some("general".into()),
+                        is_channel: true,
+                        is_member: true,
+                        ..Default::default()
+                    },
+                )
+                .expect("conv A");
+            store_a
+                .upsert_messages(&team_a, &ch_a, &[root_a.clone(), reply_a.clone()])
+                .expect("msgs A");
+            let shared_a: SharedStore = Arc::new(Mutex::new(store_a));
+            let session_a = Session {
+                team_id: team_a.clone(),
+                user_id: me_a.clone(),
+                workspace_url: "https://alpha.slack.com".into(),
+                xoxc_token: "xoxc-a".into(),
+                d_cookie: "xoxd-a".into(),
+            };
+            let a = CoreBridge::test_harness(session_a, shared_a, cx);
+
+            let mut store_b = Store::open_in_memory().expect("store B");
+            store_b
+                .upsert_team(
+                    &team_b,
+                    &Team {
+                        id: team_b.clone(),
+                        name: "Beta".into(),
+                        domain: "beta".into(),
+                        ..Default::default()
+                    },
+                )
+                .expect("team B");
+            store_b
+                .upsert_conversation(
+                    &team_b,
+                    &Conversation {
+                        id: ch_b.clone(),
+                        name: Some("beta".into()),
+                        is_channel: true,
+                        is_member: true,
+                        ..Default::default()
+                    },
+                )
+                .expect("conv B");
+            let shared_b: SharedStore = Arc::new(Mutex::new(store_b));
+            let session_b = Session {
+                team_id: team_b.clone(),
+                user_id: me_b.clone(),
+                workspace_url: "https://beta.slack.com".into(),
+                xoxc_token: "xoxc-b".into(),
+                d_cookie: "xoxd-b".into(),
+            };
+            let b = CoreBridge::test_harness(session_b, shared_b, cx);
+            (a, b)
+        });
+
+        let mut fx_a = bridge_a.snapshot(&HashMap::new()).expect("snapshot A");
+        fx_a.set_rail_workspaces(vec![
+            Team {
+                id: team_a.clone(),
+                name: "Alpha".into(),
+                domain: "alpha".into(),
+                ..Default::default()
+            },
+            Team {
+                id: team_b.clone(),
+                name: "Beta".into(),
+                domain: "beta".into(),
+                ..Default::default()
+            },
+        ]);
+        let fx_a = Arc::new(fx_a);
+        let mounted_m = Rc::new(RefCell::new(None));
+        let slot_m = mounted_m.clone();
+        let (_root_m, vcx_m) = cx.add_window_view(move |window, cx| {
+            let app = App::new_multi(fx_a, vec![bridge_a, bridge_b], window, cx);
+            *slot_m.borrow_mut() = Some(app.clone());
+            Root::new(app, window, cx)
+        });
+        let multi_app = mounted_m.borrow_mut().take().expect("multi App");
+        vcx_m.run_until_parked();
+
+        vcx_m.update(|window, cx| {
+            crate::composer::set_outgoing_guard_prefs(true, true, cx);
+            multi_app.update(cx, |a, cx| {
+                a.select(ch_a.clone(), cx);
+                a.open_thread(ch_a.clone(), root_a_ts.clone(), cx);
+            });
+            let _ = window.draw(cx);
+        });
+        vcx_m.run_until_parked();
+
+        // Switch to workspace 1, mutate workspace 0's parked views as if an optimistic edit was
+        // pending before workspace switch, then cancel the edit for `workspace: 0`.
+        vcx_m.update(|window, cx| {
+            multi_app.update(cx, |a, cx| {
+                a.switch_workspace(1, window, cx);
+                assert_eq!(a.workspace, 1);
+
+                let parked = a.slots[0].parked.as_ref().expect("ws 0 parked");
+                let mut mutated_root = root_a.clone();
+                mutated_root.text = secret.clone();
+                let mut mutated_reply = reply_a.clone();
+                mutated_reply.text = secret.clone();
+                parked.views.messages.update(cx, |list, cx| {
+                    list.set_history(ch_a.clone(), vec![mutated_root], cx);
+                });
+                parked.views.thread.update(cx, |panel, cx| {
+                    panel.set_thread(
+                        ch_a.clone(),
+                        root_a_ts.clone(),
+                        vec![root_a.clone(), mutated_reply],
+                        cx,
+                    );
+                });
+
+                a.restore_canceled_send(
+                    OutgoingMessage {
+                        workspace: 0,
+                        channel: ch_a.clone(),
+                        thread_ts: None,
+                        broadcast: false,
+                        content: MessageContent::plain(secret.clone()),
+                        files: None,
+                        origin: OutgoingOrigin::Edit {
+                            ts: reply_a_ts.clone(),
+                            previous: Some(Box::new(reply_a.clone())),
+                        },
+                    },
+                    cx,
+                );
+            });
+        });
+        vcx_m.run_until_parked();
+        vcx_m.read(|cx| {
+            let parked = multi_app.read(cx).slots[0]
+                .parked
+                .as_ref()
+                .expect("ws 0 still parked");
+            let parked_ch_text = parked
+                .views
+                .messages
+                .read(cx)
+                .message_by_ts(&ch_a, &root_a_ts, cx)
+                .map(|m| m.text);
+            assert_eq!(
+                parked_ch_text.as_deref(),
+                Some("ws A original channel message"),
+                "canceling edit after workspace switch must restore parked workspace MessageList"
+            );
+            let parked_th_text = parked
+                .views
+                .thread
+                .read(cx)
+                .message_for_test(&reply_a_ts)
+                .map(|m| m.text);
+            assert_eq!(
+                parked_th_text.as_deref(),
+                Some("ws A original thread reply"),
+                "canceling edit after workspace switch must restore parked workspace ThreadPanel"
+            );
+        });
     }
 }

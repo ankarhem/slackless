@@ -16,7 +16,7 @@
 //! / `SlashCommand(Invocation)`
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -183,6 +183,18 @@ pub struct ThreadsView {
     filter: ThreadsFilter,
     /// Unsent per-thread reply drafts keyed by `(channel, thread_ts)`.
     drafts: HashMap<(ChannelId, Ts), String>,
+    /// Staged file attachments preserved per thread when switching cards or after a guard-canceled
+    /// upload.
+    draft_attachments: HashMap<(ChannelId, Ts), Vec<PendingAttachment>>,
+    /// Synthetic optimistic reply timestamps appended by `reply()`, keyed by `(channel, thread_ts)`,
+    /// so `discard_pending_optimistic` can strip failed sends even on uncached or collapsed cards.
+    pending_optimistic: HashMap<(ChannelId, Ts), Vec<Ts>>,
+    /// Pre-edit snapshot captured in `save_edit` immediately before `actions::apply_edit`,
+    /// consumed by `App::post_change_in` so canceling a secret guard restores the exact original.
+    pre_edit_backup: Option<(ChannelId, Ts, Message)>,
+    /// `also_send` ("Also send to #channel") flags captured when the docked reply composer submits
+    /// files, popped by `App` when handling `ThreadsEvent::ReplyWithFiles`.
+    pending_upload_broadcast: VecDeque<bool>,
     /// Virtualized list state backing the flattened thread cards.
     list_state: ListState,
     /// Flattened virtualized rows backing `list_state`.
@@ -224,7 +236,13 @@ impl ThreadsView {
                         ComposerEvent::Submit(content) => this.reply(content.clone(), cx),
                         ComposerEvent::SubmitWithFiles { content, files } => {
                             if let Some((channel, thread_ts)) = this.active_thread() {
-                                this.drafts.remove(&(channel.clone(), thread_ts.clone()));
+                                let key = (channel.clone(), thread_ts.clone());
+                                this.drafts.remove(&key);
+                                this.draft_attachments.remove(&key);
+                                let broadcast = this
+                                    .composer
+                                    .update(cx, |composer, cx| composer.take_also_send(cx));
+                                this.pending_upload_broadcast.push_back(broadcast);
                                 cx.emit(ThreadsEvent::ReplyWithFiles {
                                     channel,
                                     thread_ts,
@@ -243,7 +261,9 @@ impl ThreadsView {
                             match invocation.command.map(|command| command.kind) {
                                 Some(SlashKind::Shrug) => {
                                     let text = crate::composer::format_shrug(&invocation.args);
-                                    this.reply(MessageContent::plain(text), cx);
+                                    let content =
+                                        crate::composer::content_of(&text, &this.fixtures);
+                                    this.reply(content, cx);
                                 }
                                 _ => cx.emit(ThreadsEvent::SlashCommand(invocation.clone())),
                             }
@@ -270,6 +290,10 @@ impl ThreadsView {
                 editing: None,
                 filter: ThreadsFilter::All,
                 drafts: HashMap::new(),
+                draft_attachments: HashMap::new(),
+                pending_optimistic: HashMap::new(),
+                pre_edit_backup: None,
+                pending_upload_broadcast: VecDeque::new(),
                 list_state: ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW)),
                 rows: Vec::new(),
                 body_cache: RefCell::new(BodyCache::default()),
@@ -338,6 +362,60 @@ impl ThreadsView {
     #[cfg(test)]
     pub(crate) fn block_kit_for_test(&self) -> Entity<BlockKitState> {
         self.kit.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn composer_text_for_test(&self, cx: &App) -> String {
+        self.composer.read(cx).text()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn composer_attachments_for_test(&self, cx: &App) -> Vec<PendingAttachment> {
+        self.composer.read(cx).attachments().to_vec()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reply_for_test(&mut self, content: MessageContent, cx: &mut Context<Self>) {
+        self.reply(content, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn card_reply_count_for_test(
+        &self,
+        channel: &ChannelId,
+        thread_ts: &Ts,
+    ) -> Option<usize> {
+        self.cards
+            .iter()
+            .find(|c| c.channel == *channel && c.thread_ts == *thread_ts)
+            .map(|c| c.replies.len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn message_in_for_test(
+        &self,
+        channel: &ChannelId,
+        thread_ts: &Ts,
+        ts: &Ts,
+    ) -> Option<Message> {
+        self.message_in(channel, thread_ts, ts).cloned()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn save_edit_for_test(&mut self, cx: &mut Context<Self>) {
+        self.save_edit(cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_edit_value_for_test(
+        &mut self,
+        value: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((_, _, input, _)) = &self.editing {
+            input.update(cx, |state, cx| state.set_value(value, window, cx));
+        }
     }
 
     fn recompute_participant_summaries(&mut self) {
@@ -529,6 +607,8 @@ impl ThreadsView {
         self.remote = false;
         self.loading = false;
         self.cards = cards;
+        self.pending_optimistic.clear();
+        self.pre_edit_backup = None;
         self.recompute_participant_summaries();
         self.expanded.clear();
         self.active = self.cards.first().map(card_key);
@@ -566,6 +646,10 @@ impl ThreadsView {
         self.filter = ThreadsFilter::All;
         self.active = None;
         self.drafts.clear();
+        self.draft_attachments.clear();
+        self.pending_optimistic.clear();
+        self.pre_edit_backup = None;
+        self.pending_upload_broadcast.clear();
         self.body_cache.borrow_mut().clear();
         self.kit.update(cx, |kit, cx| {
             *kit = BlockKitState::default();
@@ -741,6 +825,8 @@ impl ThreadsView {
             let removed_key = (removed.channel, removed.thread_ts);
             let was_active = self.active.is_some();
             self.drafts.remove(&removed_key);
+            self.draft_attachments.remove(&removed_key);
+            self.pending_optimistic.remove(&removed_key);
             self.expanded.remove(&removed_key);
             self.retain_active();
             if was_active && self.active.is_none() {
@@ -756,6 +842,13 @@ impl ThreadsView {
                 card.replies.retain(|m| m.ts != *ts);
                 if card.replies.len() < before {
                     card.reply_total = card.reply_total.saturating_sub(1);
+                    let key = (card.channel.clone(), card.thread_ts.clone());
+                    if let Some(tss) = self.pending_optimistic.get_mut(&key) {
+                        tss.retain(|t| t != ts);
+                        if tss.is_empty() {
+                            self.pending_optimistic.remove(&key);
+                        }
+                    }
                     changed = true;
                 }
             }
@@ -787,10 +880,10 @@ impl ThreadsView {
         if let Some((prev_ch, prev_ts, _, _)) = self.editing.take() {
             self.remeasure_message(&prev_ch, &prev_ts);
         }
-        // Seed with the raw mrkdwn / rich_text source, like the popout's inline edit: a plain-text
-        // seed strips formatting and flattens mentions to `@name` text, which is what gets sent.
+        // Seed with the editable draft representation (`Doc::to_draft()`), preserving underlines
+        // (`<u>...</u>`) and structured mentions/channels/emoji for `save_edit`'s `content_of`.
         let initial = crate::editor::from_rich_text(&message.blocks, &*self.fixtures)
-            .map(|doc| doc.to_mrkdwn())
+            .map(|doc| doc.to_draft())
             .filter(|text| !text.is_empty())
             .unwrap_or_else(|| message.text.clone());
         let enter_sends = crate::preferences::enter_sends_pref(cx);
@@ -835,8 +928,10 @@ impl ThreadsView {
         let content = composer::content_of(&text, &self.fixtures);
         let me = self.fixtures.self_user.clone();
         if let Some(msg) = self.find_message_mut(&channel, &ts) {
+            let previous = msg.clone();
             actions::apply_edit(msg, &me, content.clone());
             let updated = msg.clone();
+            self.pre_edit_backup = Some((channel.clone(), ts.clone(), previous));
             self.refresh_message_row(&channel, &ts, &updated);
         } else {
             self.remeasure_message(&channel, &ts);
@@ -849,6 +944,35 @@ impl ThreadsView {
         cx.notify();
     }
 
+    /// Consume the pre-edit snapshot captured in `save_edit` for `(channel, ts)`.
+    pub fn take_pre_edit(&mut self, channel: &ChannelId, ts: &Ts) -> Option<Message> {
+        if self
+            .pre_edit_backup
+            .as_ref()
+            .is_some_and(|(ch, msg_ts, _)| ch == channel && msg_ts == ts)
+        {
+            self.pre_edit_backup.take().map(|(_, _, msg)| msg)
+        } else {
+            None
+        }
+    }
+
+    /// Restore a message in-place inside its thread card after canceling an inline edit
+    /// confirmation dialog.
+    pub fn restore_message(
+        &mut self,
+        channel: &ChannelId,
+        message: Message,
+        cx: &mut Context<Self>,
+    ) {
+        let ts = message.ts.clone();
+        if let Some(slot) = self.find_message_mut(channel, &ts) {
+            *slot = message.clone();
+            self.refresh_message_row(channel, &ts, &message);
+            cx.notify();
+        }
+    }
+
     /// Cancel any active inline edit.
     pub(super) fn cancel_edit(&mut self, cx: &mut Context<Self>) {
         if let Some((channel, ts, _, _)) = self.editing.take() {
@@ -857,7 +981,8 @@ impl ThreadsView {
         }
     }
 
-    /// Save the active card's unsent draft text before moving the shared composer elsewhere.
+    /// Save the active card's unsent draft text and staged attachments before moving the shared
+    /// composer elsewhere.
     fn save_active_draft(&mut self, cx: &Context<Self>) {
         let Some(prev) = self.active.clone() else {
             return;
@@ -866,7 +991,13 @@ impl ThreadsView {
         if text.trim().is_empty() {
             self.drafts.remove(&prev);
         } else {
-            self.drafts.insert(prev, text);
+            self.drafts.insert(prev.clone(), text);
+        }
+        let attachments = self.composer.read(cx).attachments().to_vec();
+        if attachments.is_empty() {
+            self.draft_attachments.remove(&prev);
+        } else {
+            self.draft_attachments.insert(prev, attachments);
         }
     }
 
@@ -890,8 +1021,13 @@ impl ThreadsView {
             self.save_active_draft(cx);
             let prev = self.active.clone();
             let next_draft = self.drafts.get(&key).cloned().unwrap_or_default();
-            self.composer
-                .update(cx, |composer, cx| composer.load_draft(&next_draft, cx));
+            let next_files = self.draft_attachments.remove(&key).unwrap_or_default();
+            self.composer.update(cx, |composer, cx| {
+                composer.load_draft(&next_draft, cx);
+                if !next_files.is_empty() {
+                    composer.restore_attachments(next_files, cx);
+                }
+            });
             self.active = Some(key.clone());
             if let Some(prev_key) = prev {
                 self.remeasure_footer(&prev_key);
@@ -956,6 +1092,8 @@ impl ThreadsView {
         }
         self.loading = false;
         self.cards = cards;
+        self.pending_optimistic.clear();
+        self.pre_edit_backup = None;
         self.recompute_participant_summaries();
         self.active = self.cards.first().map(card_key);
         self.sync_rows(true, false);
@@ -978,8 +1116,21 @@ impl ThreadsView {
                 self.expanded
                     .contains(&(c.channel.clone(), c.thread_ts.clone()))
             })
-            .map(|c| (card_key(c), c.replies.clone()))
+            .map(|c| {
+                let key = card_key(c);
+                let replies = match self.pending_optimistic.get(&key) {
+                    Some(opt_tss) => c
+                        .replies
+                        .iter()
+                        .filter(|m| !opt_tss.contains(&m.ts))
+                        .cloned()
+                        .collect(),
+                    None => c.replies.clone(),
+                };
+                (key, replies)
+            })
             .collect();
+        self.pending_optimistic.clear();
         let preserved_list_cards: Vec<ThreadCard> = self
             .cards
             .iter()
@@ -1056,6 +1207,8 @@ impl ThreadsView {
         {
             card.reply_total = card.reply_total.max(replies.len() as u32);
             card.replies = replies;
+            self.pending_optimistic
+                .remove(&(channel.clone(), thread_ts.clone()));
             let summary = SharedString::from(participant_summary(&self.fixtures, card));
             if let Some(slot) = self.participant_summaries.get_mut(ix) {
                 *slot = summary;
@@ -1075,9 +1228,8 @@ impl ThreadsView {
         replies: Vec<Message>,
         cx: &mut Context<Self>,
     ) {
-        let is_expanded = self
-            .expanded
-            .contains(&(channel.clone(), thread_ts.clone()));
+        let key = (channel.clone(), thread_ts.clone());
+        let is_expanded = self.expanded.contains(&key);
         let Some((ix, card)) = self
             .cards
             .iter_mut()
@@ -1090,6 +1242,58 @@ impl ThreadsView {
             return;
         }
         let mut changed = false;
+        if !replies.is_empty()
+            && let Some(pending_list) = self.pending_optimistic.get_mut(&key)
+        {
+            let self_user = &self.fixtures.self_user;
+            let pending_set: HashSet<Ts> = pending_list.iter().cloned().collect();
+            let preexisting_ts: HashSet<Ts> = card
+                .replies
+                .iter()
+                .filter(|m| !pending_set.contains(&m.ts))
+                .map(|m| m.ts.clone())
+                .collect();
+            let mut matched_incoming: HashSet<usize> = HashSet::new();
+            let mut confirmed_opt: HashSet<Ts> = HashSet::new();
+            pending_list.retain(|opt_ts| {
+                let Some(opt_msg) = card.replies.iter().find(|m| m.ts == *opt_ts) else {
+                    return false;
+                };
+                let matched_ix = replies.iter().enumerate().position(|(r_ix, incoming)| {
+                    if matched_incoming.contains(&r_ix) {
+                        return false;
+                    }
+                    if incoming.ts == *opt_ts {
+                        return true;
+                    }
+                    if incoming.user.as_ref() != Some(self_user)
+                        || preexisting_ts.contains(&incoming.ts)
+                    {
+                        return false;
+                    }
+                    incoming.text == opt_msg.text
+                        || slackless_core::domain::mrkdwn::mrkdwn_to_plain(&incoming.text)
+                            == slackless_core::domain::mrkdwn::mrkdwn_to_plain(&opt_msg.text)
+                });
+                if let Some(r_ix) = matched_ix {
+                    matched_incoming.insert(r_ix);
+                    confirmed_opt.insert(opt_ts.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            if pending_list.is_empty() {
+                self.pending_optimistic.remove(&key);
+            }
+            if !confirmed_opt.is_empty() {
+                let before = card.replies.len();
+                card.replies.retain(|m| !confirmed_opt.contains(&m.ts));
+                let removed = before.saturating_sub(card.replies.len()) as u32;
+                card.reply_total = card.reply_total.saturating_sub(removed);
+                changed = true;
+            }
+        }
         let prev_visible_replies = card.replies.len() as u32;
         let prev_total = card.reply_total;
         let root_rc = root.as_ref().and_then(|r| r.reply_count);
@@ -1136,6 +1340,7 @@ impl ThreadsView {
         }
 
         if card.reply_total == 0 {
+            self.pending_optimistic.remove(&key);
             if !card.replies.is_empty() {
                 card.replies.clear();
                 changed = true;
@@ -1150,12 +1355,19 @@ impl ThreadsView {
                 merge_replies_by_ts(&mut card.replies, replies);
             } else {
                 card.replies = replies;
+                if let Some(tss) = self.pending_optimistic.get_mut(&key) {
+                    tss.retain(|t| card.replies.iter().any(|m| m.ts == *t));
+                    if tss.is_empty() {
+                        self.pending_optimistic.remove(&key);
+                    }
+                }
             }
             card.reply_total = card
                 .reply_total
                 .max(u32::try_from(card.replies.len()).unwrap_or(u32::MAX));
             changed = true;
         } else if is_expanded && authoritative_deletion && !card.replies.is_empty() {
+            self.pending_optimistic.remove(&key);
             card.replies.clear();
             changed = true;
         }
@@ -1223,7 +1435,8 @@ impl ThreadsView {
         let Some((channel, thread_ts)) = self.active.clone() else {
             return;
         };
-        self.drafts.remove(&(channel.clone(), thread_ts.clone()));
+        let key = (channel.clone(), thread_ts.clone());
+        self.drafts.remove(&key);
         let Some((card_ix, card)) = self
             .cards
             .iter_mut()
@@ -1241,11 +1454,16 @@ impl ThreadsView {
                 .local_message(&channel, content.text.clone(), Some(thread_ts.clone()));
         message.blocks = content.blocks.clone();
         message.attachments = content.attachments.clone();
-        card.root.latest_reply = Some(message.ts.clone());
+        let optimistic_ts = message.ts.clone();
+        card.root.latest_reply = Some(optimistic_ts.clone());
         card.replies.push(message);
         card.reply_total += 1;
         card.unread = 0;
         card.last_read = None;
+        self.pending_optimistic
+            .entry(key)
+            .or_default()
+            .push(optimistic_ts);
         let summary = SharedString::from(participant_summary(&self.fixtures, card));
         if let Some(slot) = self.participant_summaries.get_mut(card_ix) {
             *slot = summary;
@@ -1260,8 +1478,15 @@ impl ThreadsView {
         cx.notify();
     }
 
-    /// Undo an optimistic reply on `(channel, thread_ts)` and put `text` back in the composer when
-    /// a send guard (secret warning or `@channel` confirmation) was cancelled.
+    /// Pop the `broadcast` ("Also send to #channel") flag captured when the docked reply composer
+    /// submitted files.
+    pub fn take_pending_upload_broadcast(&mut self) -> bool {
+        self.pending_upload_broadcast.pop_front().unwrap_or(false)
+    }
+
+    /// Undo an optimistic reply on `(channel, thread_ts)` and put `text` back in the composer (or
+    /// saved per-thread draft if another card is active) when a send guard (secret warning or
+    /// `@channel` confirmation) was cancelled.
     pub fn rollback_pending_reply(
         &mut self,
         channel: &ChannelId,
@@ -1269,29 +1494,125 @@ impl ThreadsView {
         text: &str,
         cx: &mut Context<Self>,
     ) {
+        let key = (channel.clone(), thread_ts.clone());
         let me = self.fixtures.self_user.clone();
+        let mut changed = false;
         if let Some((card_ix, card)) = self
             .cards
             .iter_mut()
             .enumerate()
             .find(|(_, card)| card.channel == *channel && card.thread_ts == *thread_ts)
-            && let Some(pos) = card
-                .replies
-                .iter()
-                .rposition(|m| m.user.as_ref() == Some(&me) && m.text == text)
         {
-            card.replies.remove(pos);
-            card.reply_total = card.reply_total.saturating_sub(1);
-            let summary = SharedString::from(participant_summary(&self.fixtures, card));
-            if let Some(slot) = self.participant_summaries.get_mut(card_ix) {
-                *slot = summary;
+            let opt_pos = self
+                .pending_optimistic
+                .get(&key)
+                .and_then(|tss| {
+                    tss.iter().rev().find_map(|opt_ts| {
+                        card.replies
+                            .iter()
+                            .rposition(|m| m.ts == *opt_ts && m.text == text)
+                    })
+                })
+                .or_else(|| {
+                    card.replies
+                        .iter()
+                        .rposition(|m| m.user.as_ref() == Some(&me) && m.text == text)
+                });
+            if let Some(pos) = opt_pos {
+                let removed = card.replies.remove(pos);
+                card.reply_total = card.reply_total.saturating_sub(1);
+                if card.root.latest_reply.as_ref() == Some(&removed.ts) {
+                    card.root.latest_reply = card.replies.last().map(|m| m.ts.clone());
+                }
+                if let Some(tss) = self.pending_optimistic.get_mut(&key) {
+                    tss.retain(|t| *t != removed.ts);
+                    if tss.is_empty() {
+                        self.pending_optimistic.remove(&key);
+                    }
+                }
+                let summary = SharedString::from(participant_summary(&self.fixtures, card));
+                if let Some(slot) = self.participant_summaries.get_mut(card_ix) {
+                    *slot = summary;
+                }
+                self.sync_rows(false, true);
+                changed = true;
             }
-            self.sync_rows(false, true);
-            if self.active.as_ref() == Some(&(channel.clone(), thread_ts.clone())) {
-                self.composer
-                    .update(cx, |composer, cx| composer.load_draft(text, cx));
-            }
+        }
+        if !text.trim().is_empty() {
+            self.drafts.insert(key.clone(), text.to_owned());
+        } else {
+            self.drafts.remove(&key);
+        }
+        if self.active.as_ref() == Some(&key) {
+            self.composer
+                .update(cx, |composer, cx| composer.load_draft(text, cx));
+            changed = true;
+        }
+        if changed {
             cx.notify();
+        }
+    }
+
+    /// Immediately strip all synthetic optimistic replies appended by `reply()` across every card
+    /// (including uncached or collapsed cards) when `chat.postMessage` fails permanently.
+    pub fn discard_pending_optimistic(&mut self, cx: &mut Context<Self>) {
+        if self.pending_optimistic.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_optimistic);
+        let mut changed = false;
+        for (ix, card) in self.cards.iter_mut().enumerate() {
+            let key = (card.channel.clone(), card.thread_ts.clone());
+            let Some(opt_ts_list) = pending.get(&key) else {
+                continue;
+            };
+            let before = card.replies.len();
+            card.replies.retain(|m| !opt_ts_list.contains(&m.ts));
+            let removed = before.saturating_sub(card.replies.len());
+            if removed > 0 {
+                card.reply_total = card.reply_total.saturating_sub(removed as u32);
+                if card
+                    .root
+                    .latest_reply
+                    .as_ref()
+                    .is_some_and(|latest| opt_ts_list.contains(latest))
+                {
+                    card.root.latest_reply = card.replies.last().map(|m| m.ts.clone());
+                }
+                let summary = SharedString::from(participant_summary(&self.fixtures, card));
+                if let Some(slot) = self.participant_summaries.get_mut(ix) {
+                    *slot = summary;
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            self.sync_rows(false, true);
+            cx.notify();
+        }
+    }
+
+    /// Restore staged file attachments back into `(channel, thread_ts)`'s reply composer (or its
+    /// saved per-thread attachments if another card is active) after a canceled send guard during
+    /// a thread file upload.
+    pub fn restore_reply_attachments(
+        &mut self,
+        channel: &ChannelId,
+        thread_ts: &Ts,
+        files: Vec<PendingAttachment>,
+        cx: &mut Context<Self>,
+    ) {
+        if files.is_empty() {
+            return;
+        }
+        let key = (channel.clone(), thread_ts.clone());
+        if self.active.as_ref() == Some(&key) {
+            self.composer.update(cx, |composer, cx| {
+                composer.restore_attachments(files, cx);
+            });
+            cx.notify();
+        } else {
+            self.draft_attachments.insert(key, files);
         }
     }
 
@@ -1321,6 +1642,16 @@ impl ThreadsView {
             .iter()
             .filter(|card| &card.channel == channel && card.list_item.is_none())
             .map(|card| card.thread_ts.clone())
+            .collect()
+    }
+
+    /// All message-thread `(channel, thread_ts)` cards currently shown, for rolling back
+    /// optimistic mutations from SQLite on permanent API errors.
+    pub fn all_message_cards(&self) -> Vec<(ChannelId, Ts)> {
+        self.cards
+            .iter()
+            .filter(|card| card.list_item.is_none())
+            .map(|card| (card.channel.clone(), card.thread_ts.clone()))
             .collect()
     }
 
@@ -3375,6 +3706,454 @@ mod tests {
                 kit.read(cx).block_error("b_ext").is_none(),
                 "clear_for_workspace must reset ThreadsView BlockKitState block errors"
             );
+        });
+    }
+
+    /// Regression (Wave 23-2):
+    /// 1. `/shrug` in ThreadsView produces rich-text blocks preserving mentions and emoji.
+    /// 2. `start_edit` -> `save_edit` seeds from `Doc::to_draft()` and preserves underline styling.
+    /// 3. `SubmitWithFiles` captures & resets `also_send` (`broadcast`) and rollback restores both
+    ///    caption text and staged files (both active and switched-away cards).
+    #[gpui::test]
+    fn shrug_rich_text_inline_edit_underline_and_file_upload_broadcast_rollback(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::{BorrowAppContext as _, Modifiers};
+        use gpui_kit::base::Root;
+        use slackless_core::types::rich_text::{RichTextContainer, RichTextElement};
+        use slackless_core::types::{Block, UserId};
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+            cx.update_default_global::<crate::preferences::DisplayPrefs, _>(|_, _| {});
+        });
+
+        let fixtures = Arc::new(crate::fixtures::load());
+        let eng = fixtures.channels[0].id.clone();
+        let me = fixtures.self_user.clone();
+        let peer_id = fixtures
+            .dms
+            .iter()
+            .find_map(|d| d.user.clone())
+            .filter(|id| *id != me)
+            .unwrap_or_else(|| UserId::from("U0ALICE"));
+        let root_a = Ts::from("1760095000.000100");
+        let root_b = Ts::from("1760095001.000100");
+        let reply_ts = Ts::from("1760095000.000200");
+
+        let underlined_content = crate::composer::content_of(
+            &format!("<u>important</u> ping <@{}>", peer_id.as_str()),
+            &fixtures,
+        );
+        let underlined_reply = Message {
+            channel: Some(eng.clone()),
+            ts: reply_ts.clone(),
+            thread_ts: Some(root_a.clone()),
+            user: Some(me.clone()),
+            text: underlined_content.text.clone(),
+            blocks: underlined_content.blocks.clone(),
+            ..Default::default()
+        };
+
+        let view_slot: Rc<RefCell<Option<Entity<ThreadsView>>>> = Rc::new(RefCell::new(None));
+        let slot_in = view_slot.clone();
+        let fx_in = fixtures.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let view = ThreadsView::new(fx_in, window, cx);
+            *slot_in.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = view_slot.borrow_mut().take().expect("mounted ThreadsView");
+
+        let replies_emitted: Rc<RefCell<Vec<MessageContent>>> = Rc::new(RefCell::new(Vec::new()));
+        let edits_emitted: Rc<RefCell<Vec<MessageContent>>> = Rc::new(RefCell::new(Vec::new()));
+        let r_in = replies_emitted.clone();
+        let e_in = edits_emitted.clone();
+        let _sub = vcx.update(|_, cx| {
+            cx.subscribe(&view, move |_, event, _| match event {
+                ThreadsEvent::Reply { content, .. } => r_in.borrow_mut().push(content.clone()),
+                ThreadsEvent::EditMessage { content, .. } => {
+                    e_in.borrow_mut().push(content.clone());
+                }
+                _ => {}
+            })
+        });
+
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.set_remote(
+                    SlackThreads {
+                        threads: vec![
+                            ThreadSubscription {
+                                root: Message {
+                                    channel: Some(eng.clone()),
+                                    ts: root_a.clone(),
+                                    user: Some(me.clone()),
+                                    text: "thread A".into(),
+                                    reply_count: Some(1),
+                                    ..Default::default()
+                                },
+                                latest_replies: vec![underlined_reply.clone()],
+                                unread_replies: vec![],
+                            },
+                            ThreadSubscription {
+                                root: Message {
+                                    channel: Some(eng.clone()),
+                                    ts: root_b.clone(),
+                                    user: Some(me.clone()),
+                                    text: "thread B".into(),
+                                    reply_count: Some(0),
+                                    ..Default::default()
+                                },
+                                latest_replies: vec![],
+                                unread_replies: vec![],
+                            },
+                        ],
+                        has_more: false,
+                        total_unread_replies: 0,
+                    },
+                    cx,
+                );
+                v.activate_thread(&eng, &root_a, window, cx);
+            });
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+        });
+
+        // 1. `/shrug` with a mention and emoji emits rich_text blocks (not plain text only).
+        vcx.update(|_, cx| {
+            let composer = view.read(cx).composer.clone();
+            let inv = crate::slash::parse(&format!("/shrug hi <@{}> :rocket:", peer_id.as_str()))
+                .expect("parse /shrug");
+            composer.update(cx, |_, cx| {
+                cx.emit(ComposerEvent::SlashCommand(inv));
+            });
+        });
+        vcx.run_until_parked();
+        {
+            let sent = replies_emitted.borrow();
+            assert_eq!(sent.len(), 1);
+            assert!(sent[0].text.contains("¯\\_(ツ)_/¯"));
+            let has_user_and_emoji = sent[0].blocks.iter().any(|b| match b {
+                Block::RichText(rt) => rt.elements.iter().any(|c| match c {
+                    RichTextContainer::Section(sec) => {
+                        let has_user = sec
+                            .elements
+                            .iter()
+                            .any(|el| matches!(el, RichTextElement::User { .. }));
+                        let has_emoji = sec
+                            .elements
+                            .iter()
+                            .any(|el| matches!(el, RichTextElement::Emoji { .. }));
+                        has_user && has_emoji
+                    }
+                    _ => false,
+                }),
+                _ => false,
+            });
+            assert!(
+                has_user_and_emoji,
+                "/shrug in ThreadsView must preserve rich_text mention and emoji blocks: {:?}",
+                sent[0]
+            );
+        }
+
+        // 2. `start_edit` -> `save_edit` preserves underline formatting via `Doc::to_draft()`.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.start_edit(eng.clone(), &underlined_reply, window, cx);
+                let seeded = v
+                    .editing
+                    .as_ref()
+                    .map(|(_, _, input, _)| input.read(cx).value().to_string())
+                    .expect("edit input seeded");
+                assert!(
+                    seeded.contains("<u>important</u>"),
+                    "start_edit must seed from Doc::to_draft() with <u>...</u>: {seeded:?}"
+                );
+                v.save_edit(cx);
+            });
+        });
+        vcx.run_until_parked();
+        {
+            let edits = edits_emitted.borrow();
+            assert_eq!(edits.len(), 1);
+            let has_underline = edits[0].blocks.iter().any(|b| match b {
+                Block::RichText(rt) => rt.elements.iter().any(|c| match c {
+                    RichTextContainer::Section(sec) => sec.elements.iter().any(|el| match el {
+                        RichTextElement::Text(t) => {
+                            t.text.contains("important")
+                                && t.style.as_ref().is_some_and(|s| s.underline)
+                        }
+                        _ => false,
+                    }),
+                    _ => false,
+                }),
+                _ => false,
+            });
+            assert!(
+                has_underline,
+                "save_edit must preserve underline rich_text styling: {:?}",
+                edits[0]
+            );
+        }
+
+        // 3. Tick "Also send to", submit files -> `take_pending_upload_broadcast()` returns true
+        //    then resets to false for the next upload.
+        let also_pt = vcx
+            .debug_bounds("also-send")
+            .expect("also-send checkbox rendered in ThreadsView")
+            .center();
+        vcx.simulate_click(also_pt, Modifiers::default());
+        vcx.run_until_parked();
+
+        let att = PendingAttachment {
+            id: 91,
+            filename: "spec.txt".into(),
+            bytes: b"data".to_vec(),
+            preview: None,
+        };
+        vcx.update(|_, cx| {
+            let composer = view.read(cx).composer.clone();
+            composer.update(cx, |_, cx| {
+                cx.emit(ComposerEvent::SubmitWithFiles {
+                    content: Some(MessageContent::plain("upload caption")),
+                    files: vec![att.clone()],
+                });
+                cx.emit(ComposerEvent::SubmitWithFiles {
+                    content: Some(MessageContent::plain("second upload")),
+                    files: vec![att.clone()],
+                });
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            view.update(cx, |v, _| {
+                assert!(
+                    v.take_pending_upload_broadcast(),
+                    "first file upload must capture also_send=true"
+                );
+                assert!(
+                    !v.take_pending_upload_broadcast(),
+                    "second file upload must see checkbox reset to false"
+                );
+            });
+        });
+
+        // 4. Rolling back a file upload restores BOTH caption text and staged files on the active
+        //    card, AND preserves both across card switches.
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.rollback_pending_reply(&eng, &root_a, "ghp_upload_secret", cx);
+                v.restore_reply_attachments(&eng, &root_a, vec![att.clone()], cx);
+                assert_eq!(v.composer.read(cx).text(), "ghp_upload_secret");
+                assert_eq!(v.composer.read(cx).attachments().len(), 1);
+                assert_eq!(v.composer.read(cx).attachments()[0].filename, "spec.txt");
+
+                // Switch to card B, then roll back an upload for card A -> preserved until return.
+                v.composer.update(cx, |c, cx| {
+                    c.load_draft("", cx);
+                });
+                v.activate_thread(&eng, &root_b, window, cx);
+                v.rollback_pending_reply(&eng, &root_a, "switched caption", cx);
+                v.restore_reply_attachments(&eng, &root_a, vec![att.clone()], cx);
+                assert_eq!(v.composer.read(cx).text(), "");
+                v.activate_thread(&eng, &root_a, window, cx);
+                assert_eq!(v.composer.read(cx).text(), "switched caption");
+                assert!(
+                    v.composer
+                        .read(cx)
+                        .attachments()
+                        .iter()
+                        .any(|a| a.filename == "spec.txt"),
+                    "switching back to card A must restore staged attachments"
+                );
+            });
+        });
+    }
+
+    /// Regression (Wave 23R-3):
+    /// 1. Switching thread cards preserves staged file attachments per card.
+    /// 2. `discard_pending_optimistic` immediately removes synthetic optimistic replies on
+    ///    uncached/collapsed cards (decrementing `reply_total` and restoring `latest_reply`),
+    ///    while confirmed echoes via `update_card_from_store` clear `pending_optimistic` without
+    ///    duplicating replies.
+    #[gpui::test]
+    fn switching_cards_preserves_staged_files_and_discard_pending_optimistic_rolls_back(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::base::Root;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let fixtures = Arc::new(crate::fixtures::load());
+        let eng = fixtures.channels[0].id.clone();
+        let me = fixtures.self_user.clone();
+        let root_a = Ts::from("1700040000.000100");
+        let existing_reply_ts = Ts::from("1700040000.000150");
+        let root_b = Ts::from("1700040000.000200");
+
+        let card_a_root = Message {
+            channel: Some(eng.clone()),
+            ts: root_a.clone(),
+            user: Some(me.clone()),
+            text: "card A root".into(),
+            reply_count: Some(1),
+            latest_reply: Some(existing_reply_ts.clone()),
+            ..Default::default()
+        };
+        let card_a_reply = Message {
+            channel: Some(eng.clone()),
+            ts: existing_reply_ts.clone(),
+            thread_ts: Some(root_a.clone()),
+            user: Some(me.clone()),
+            text: "existing reply".into(),
+            ..Default::default()
+        };
+        let card_b_root = Message {
+            channel: Some(eng.clone()),
+            ts: root_b.clone(),
+            user: Some(me.clone()),
+            text: "card B root".into(),
+            ..Default::default()
+        };
+
+        let slot: Rc<RefCell<Option<Entity<ThreadsView>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let fx_in = fixtures.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let v = ThreadsView::new(fx_in, window, cx);
+            *slot_in.borrow_mut() = Some(v.clone());
+            Root::new(v, window, cx)
+        });
+        let view = slot.borrow_mut().take().expect("mounted ThreadsView");
+
+        let att = PendingAttachment {
+            id: 101,
+            filename: "capture.png".into(),
+            bytes: b"png".to_vec(),
+            preview: None,
+        };
+
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.set_remote(
+                    SlackThreads {
+                        threads: vec![
+                            slackless_core::api::ThreadSubscription {
+                                root: card_a_root.clone(),
+                                latest_replies: vec![card_a_reply.clone()],
+                                unread_replies: vec![],
+                            },
+                            slackless_core::api::ThreadSubscription {
+                                root: card_b_root.clone(),
+                                latest_replies: vec![],
+                                unread_replies: vec![],
+                            },
+                        ],
+                        has_more: false,
+                        total_unread_replies: 0,
+                    },
+                    cx,
+                );
+
+                // 1. Staged files on card A survive switching to card B and back to card A.
+                v.activate_thread(&eng, &root_a, window, cx);
+                v.composer
+                    .update(cx, |c, cx| c.load_draft("draft on A", cx));
+                v.restore_reply_attachments(&eng, &root_a, vec![att.clone()], cx);
+                assert_eq!(v.composer.read(cx).attachments().len(), 1);
+
+                v.activate_thread(&eng, &root_b, window, cx);
+                assert!(v.composer.read(cx).attachments().is_empty());
+
+                v.activate_thread(&eng, &root_a, window, cx);
+                assert_eq!(v.composer.read(cx).text(), "draft on A");
+                let restored = v.composer.read(cx).attachments();
+                assert_eq!(
+                    restored.len(),
+                    1,
+                    "switching cards must preserve staged attachments on card A"
+                );
+                assert_eq!(restored[0].filename, "capture.png");
+
+                // 2. Optimistic reply on collapsed uncached card A is removed by
+                //    `discard_pending_optimistic`, restoring `reply_total` and `latest_reply`.
+                assert!(!v.expanded.contains(&(eng.clone(), root_a.clone())));
+                v.reply(MessageContent::plain("phantom failed reply"), cx);
+                let card_a = v
+                    .cards
+                    .iter()
+                    .find(|c| c.channel == eng && c.thread_ts == root_a)
+                    .expect("card A present");
+                assert_eq!(card_a.replies.len(), 2);
+                assert_eq!(card_a.reply_total, 2);
+                assert!(v.pending_optimistic.contains_key(&(eng.clone(), root_a.clone())));
+
+                v.discard_pending_optimistic(cx);
+                let card_a = v
+                    .cards
+                    .iter()
+                    .find(|c| c.channel == eng && c.thread_ts == root_a)
+                    .expect("card A present after discard");
+                assert_eq!(
+                    card_a.replies.len(),
+                    1,
+                    "discard_pending_optimistic must strip synthetic reply on collapsed uncached card"
+                );
+                assert_eq!(card_a.reply_total, 1);
+                assert_eq!(
+                    card_a.root.latest_reply.as_ref(),
+                    Some(&existing_reply_ts),
+                    "discard_pending_optimistic must restore latest_reply"
+                );
+                assert!(v.pending_optimistic.is_empty());
+
+                // 3. Confirmed echo via `update_card_from_store` clears `pending_optimistic`
+                //    and replaces the synthetic reply without duplication.
+                v.reply(MessageContent::plain("confirmed reply"), cx);
+                assert_eq!(v.pending_optimistic.len(), 1);
+                let echoed_ts = Ts::from("1700040001.000500");
+                let echoed = Message {
+                    channel: Some(eng.clone()),
+                    ts: echoed_ts.clone(),
+                    thread_ts: Some(root_a.clone()),
+                    user: Some(me.clone()),
+                    text: "confirmed reply".into(),
+                    ..Default::default()
+                };
+                let mut updated_root = card_a_root.clone();
+                updated_root.reply_count = Some(2);
+                updated_root.latest_reply = Some(echoed_ts.clone());
+                v.update_card_from_store(
+                    &eng,
+                    &root_a,
+                    Some(updated_root),
+                    vec![card_a_reply.clone(), echoed],
+                    cx,
+                );
+                assert!(
+                    v.pending_optimistic.is_empty(),
+                    "confirmed store echo must clear pending_optimistic"
+                );
+                let card_a = v
+                    .cards
+                    .iter()
+                    .find(|c| c.channel == eng && c.thread_ts == root_a)
+                    .expect("card A present after confirm");
+                assert_eq!(
+                    card_a.replies.len(),
+                    2,
+                    "confirmed store echo must replace synthetic reply without duplicating"
+                );
+                assert!(card_a.replies.iter().any(|m| m.ts == echoed_ts));
+            });
         });
     }
 }

@@ -188,6 +188,17 @@ impl App {
             }
             Event::Error(error) => {
                 tracing::warn!(workspace = %slot.team.id, error = %error, "background workspace core error");
+                if super::core::is_message_mutation_error(error) {
+                    let team = slot
+                        .bridge
+                        .as_ref()
+                        .and_then(CoreBridge::team_id)
+                        .cloned()
+                        .or_else(|| {
+                            (!slot.team.id.as_str().is_empty()).then(|| slot.team.id.clone())
+                        });
+                    crate::popout::reload_from_store_for_workspace(ws_index, team.as_ref(), cx);
+                }
                 if error.starts_with("chat.scheduleMessage:") {
                     let had_replacement = self.on_schedule_message_error(ws_index, cx);
                     if had_replacement

@@ -74,6 +74,98 @@ pub(super) fn compose_payload(doc: Option<&Doc>, gif: Option<GifItem>) -> Option
     }
 }
 
+fn gif_share_url(gif: &GifItem) -> &str {
+    let url = gif.url.trim();
+    if !url.is_empty() {
+        url
+    } else {
+        let preview = gif.preview_url.trim();
+        if !preview.is_empty() {
+            preview
+        } else {
+            gif.still_url.trim()
+        }
+    }
+}
+
+/// Combine an optional draft document and optional staged GIF into a [`MessageContent`] payload
+/// for `files.completeUploadExternal`, which sends `blocks` / `initial_comment` but does not
+/// serialize `attachments`. Embeds the GIF URL into `text` and `rich_text` blocks instead of
+/// silently dropping it.
+pub(super) fn compose_payload_for_files(
+    doc: Option<&Doc>,
+    gif: Option<GifItem>,
+) -> Option<MessageContent> {
+    use slackless_core::types::rich_text::{LinkElement, RichTextSection, TextElement};
+    use slackless_core::types::{Block, RichTextBlock, RichTextContainer, RichTextElement};
+
+    let Some(gif) = gif else {
+        return doc.map(content);
+    };
+    let url = gif_share_url(&gif);
+    if url.is_empty() {
+        return doc.map(content);
+    }
+    let mrkdwn_url = url
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let gif_link = RichTextElement::Link(LinkElement {
+        url: url.to_owned(),
+        text: None,
+        style: None,
+    });
+    match doc {
+        None => Some(MessageContent {
+            text: mrkdwn_url,
+            blocks: vec![
+                RichTextBlock {
+                    block_id: None,
+                    elements: vec![RichTextContainer::Section(RichTextSection {
+                        elements: vec![gif_link],
+                    })],
+                }
+                .into(),
+            ],
+            attachments: Vec::new(),
+        }),
+        Some(doc) => {
+            let mut msg = content(doc);
+            if !msg.text.is_empty() {
+                msg.text.push('\n');
+            }
+            msg.text.push_str(&mrkdwn_url);
+            if let Some(Block::RichText(rich)) = msg.blocks.last_mut() {
+                if let Some(RichTextContainer::Section(section)) = rich.elements.last_mut() {
+                    if !section.elements.is_empty() {
+                        section.elements.push(RichTextElement::Text(TextElement {
+                            text: "\n".to_owned(),
+                            style: None,
+                        }));
+                    }
+                    section.elements.push(gif_link);
+                } else {
+                    rich.elements
+                        .push(RichTextContainer::Section(RichTextSection {
+                            elements: vec![gif_link],
+                        }));
+                }
+            } else {
+                msg.blocks.push(
+                    RichTextBlock {
+                        block_id: None,
+                        elements: vec![RichTextContainer::Section(RichTextSection {
+                            elements: vec![gif_link],
+                        })],
+                    }
+                    .into(),
+                );
+            }
+            Some(msg)
+        }
+    }
+}
+
 /// Return the draft text if non-blank for scheduling via the Custom Schedule Send dialog.
 pub(super) fn custom_schedule_text(doc: &Doc) -> Option<String> {
     let trimmed = doc.trimmed();
@@ -109,7 +201,7 @@ impl Composer {
             self.clear_upload_warning();
             self.selected_slash_target = None;
             self.invalidate_layout_measure();
-            let msg = compose_payload(doc.as_ref(), gif);
+            let msg = compose_payload_for_files(doc.as_ref(), gif);
             cx.emit(ComposerEvent::SubmitWithFiles {
                 content: msg,
                 files,
@@ -552,5 +644,122 @@ mod tests {
             shrug_content.text,
             format!("<@U01ALICE> Q&amp;A &gt; roadmap {}", crate::slash::SHRUG)
         );
+    }
+
+    #[::gpui::test]
+    fn submit_with_files_and_staged_gif_preserves_gif_url_in_content(
+        cx: &mut ::gpui::TestAppContext,
+    ) {
+        use slackless_core::types::{Block, RichTextContainer, RichTextElement};
+
+        use super::super::ComposerEvent;
+        use super::compose_payload_for_files;
+        use crate::editor::Doc;
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+        let fx = Arc::new(crate::fixtures::load());
+        let slot: Rc<RefCell<Option<::gpui::Entity<Composer>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let composer = Composer::new("Message #general".into(), fx, window, &mut *cx);
+            *slot_in.borrow_mut() = Some(composer.clone());
+            gpui_kit::base::Root::new(composer, window, cx)
+        });
+        let composer = slot.borrow_mut().take().expect("mounted Composer");
+
+        type UploadRecord = (Option<slackless_core::api::MessageContent>, usize);
+        let uploaded: Rc<RefCell<Vec<UploadRecord>>> = Rc::new(RefCell::new(Vec::new()));
+        let uploaded_in = uploaded.clone();
+        let _sub = vcx.update(|_, cx| {
+            cx.subscribe(&composer, move |_, event, _| {
+                if let ComposerEvent::SubmitWithFiles { content, files } = event {
+                    uploaded_in
+                        .borrow_mut()
+                        .push((content.clone(), files.len()));
+                }
+            })
+        });
+
+        let sample_gif = || GifItem {
+            id: "g1".into(),
+            title: "Ship it".into(),
+            still_url: "https://media.example/g1_s.gif".into(),
+            preview_url: "https://media.example/g1_p.gif".into(),
+            url: "https://media.example/g1.gif".into(),
+        };
+
+        let has_link = |msg: &slackless_core::api::MessageContent, expected_url: &str| {
+            msg.blocks.iter().any(|block| {
+                let Block::RichText(rt) = block else {
+                    return false;
+                };
+                rt.elements.iter().any(|container| {
+                    let RichTextContainer::Section(sec) = container else {
+                        return false;
+                    };
+                    sec.elements
+                        .iter()
+                        .any(|el| matches!(el, RichTextElement::Link(l) if l.url == expected_url))
+                })
+            })
+        };
+
+        // 1. Staged file + staged GIF without caption preserves GIF URL in text and rich_text blocks.
+        vcx.update(|window, cx| {
+            composer.update(cx, |c, cx| {
+                c.attachments.push(PendingAttachment::new(
+                    "report.pdf".into(),
+                    b"%PDF".to_vec(),
+                    None,
+                ));
+                c.pending_gif = Some(sample_gif());
+                c.submit(window, cx);
+            });
+        });
+        let (msg, count) = uploaded
+            .borrow_mut()
+            .pop()
+            .expect("emitted SubmitWithFiles");
+        assert_eq!(count, 1);
+        let msg = msg.expect("GIF URL must produce non-empty content");
+        assert_eq!(msg.text, "https://media.example/g1.gif");
+        assert!(msg.attachments.is_empty());
+        assert!(has_link(&msg, "https://media.example/g1.gif"));
+
+        // 2. Staged file + caption + staged GIF preserves both caption and GIF URL.
+        vcx.update(|window, cx| {
+            composer.update(cx, |c, cx| {
+                c.editor.replace_all("Release notes attached");
+                c.attachments.push(PendingAttachment::new(
+                    "notes.md".into(),
+                    b"# v1".to_vec(),
+                    None,
+                ));
+                c.pending_gif = Some(sample_gif());
+                c.submit(window, cx);
+            });
+        });
+        let (msg, count) = uploaded
+            .borrow_mut()
+            .pop()
+            .expect("emitted SubmitWithFiles with caption");
+        assert_eq!(count, 1);
+        let msg = msg.expect("caption + GIF URL must produce content");
+        assert_eq!(
+            msg.text,
+            "Release notes attached\nhttps://media.example/g1.gif"
+        );
+        assert!(msg.attachments.is_empty());
+        assert!(has_link(&msg, "https://media.example/g1.gif"));
+
+        // 3. Caption ending in a code block places the GIF URL in its own trailing section.
+        let code_doc = Doc::from("```\nlet ok = true;\n```");
+        let with_code = compose_payload_for_files(Some(&code_doc), Some(sample_gif()))
+            .expect("code caption + GIF");
+        assert!(with_code.text.ends_with("\nhttps://media.example/g1.gif"));
+        assert!(has_link(&with_code, "https://media.example/g1.gif"));
     }
 }

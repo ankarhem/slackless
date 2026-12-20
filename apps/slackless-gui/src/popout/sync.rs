@@ -13,7 +13,7 @@ use crate::fixtures::Fixtures;
 use super::{HuddleDrawer, PopoutKind, PopoutWindow};
 
 impl PopoutWindow {
-    pub(super) fn reload_from_store(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn reload_from_store(&mut self, cx: &mut Context<Self>) {
         match &self.kind {
             PopoutKind::Activity { source, .. } => {
                 if let Some(feed) = source.upgrade() {

@@ -802,6 +802,19 @@ pub trait FilesBackend: Clone + Send + Sync + 'static {
         content: Option<MessageContent>,
         files: Vec<UploadFile>,
     ) -> impl Future<Output = api::Result<Vec<File>>> + Send;
+    /// Upload files into `channel` via external upload v2, optionally broadcasting a thread reply
+    /// to the channel when `thread_ts.is_some() && broadcast`.
+    fn upload_files_with_broadcast(
+        &self,
+        channel: ChannelId,
+        thread_ts: Option<Ts>,
+        broadcast: bool,
+        content: Option<MessageContent>,
+        files: Vec<UploadFile>,
+    ) -> impl Future<Output = api::Result<Vec<File>>> + Send {
+        let _ = broadcast;
+        self.upload_files(channel, thread_ts, content, files)
+    }
     /// Permanently delete a user-owned file/clip (`files.delete`, `F-CORE-130`).
     fn delete_file(&self, _file_id: String) -> impl Future<Output = api::Result<()>> + Send {
         async { Ok(()) }

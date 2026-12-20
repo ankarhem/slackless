@@ -547,6 +547,7 @@ impl App {
                                             bridge.send(CollabCommand::UploadFiles {
                                                 channel: ch_u.clone(),
                                                 thread_ts: None,
+                                                broadcast: false,
                                                 content: None,
                                                 files: vec![slackless_core::api::UploadFile {
                                                     filename: filename.clone(),

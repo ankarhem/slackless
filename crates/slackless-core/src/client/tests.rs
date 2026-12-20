@@ -57,6 +57,15 @@ enum FakeHistoryError {
     Status(u16, String),
 }
 
+type PostedAttachmentsCall = (ChannelId, Option<Ts>, bool, Vec<crate::types::Attachment>);
+type UploadCall = (
+    ChannelId,
+    Option<Ts>,
+    bool,
+    Option<MessageContent>,
+    Vec<String>,
+);
+
 #[derive(Default)]
 struct FakeState {
     history: Vec<Message>,
@@ -110,6 +119,19 @@ struct FakeState {
     posted_messages: Vec<(ChannelId, String)>,
     /// `chat.postMessage` thread replies: `(channel, thread_ts, text, broadcast)`.
     posted_thread_replies: Vec<(ChannelId, Ts, String, bool)>,
+    /// `chat.postMessage` calls carrying attachments: `(channel, thread_ts, broadcast, attachments)`.
+    posted_attachments: Vec<PostedAttachmentsCall>,
+    /// `chat.update` asks: `(channel, ts, content)`.
+    edit_calls: Vec<(ChannelId, Ts, MessageContent)>,
+    /// `chat.delete` asks: `(channel, ts)`.
+    delete_calls: Vec<(ChannelId, Ts)>,
+    /// Optional explicit error overrides for edit / delete / pin / mark_read.
+    edit_message_error: Option<FakeSendError>,
+    delete_message_error: Option<FakeSendError>,
+    pin_error: Option<FakeSendError>,
+    mark_read_error: Option<FakeSendError>,
+    /// `files.upload` asks: `(channel, thread_ts, broadcast, content, filenames)`.
+    upload_calls: Vec<UploadCall>,
     /// Optional explicit error override returned by `post_message`.
     post_message_error: Option<FakeSendError>,
     /// Optional gate blocking `post_message` to test concurrent `FlushOutbox` idempotency.
@@ -1031,6 +1053,14 @@ impl crate::backend::MessagingBackend for FakeBackend {
                     broadcast,
                 ));
             }
+            if !content.attachments.is_empty() {
+                state.posted_attachments.push((
+                    channel.clone(),
+                    thread_ts.clone(),
+                    broadcast,
+                    content.attachments.clone(),
+                ));
+            }
         }
         let ts = Ts::from("100.0");
         let message = Message {
@@ -1047,6 +1077,29 @@ impl crate::backend::MessagingBackend for FakeBackend {
             message: Some(message),
             client_msg_id,
         })
+    }
+
+    async fn update_message(
+        &self,
+        channel: ChannelId,
+        ts: Ts,
+        content: MessageContent,
+    ) -> api::Result<PostedMessage> {
+        let mut state = self.state.lock().expect("lock fake state");
+        if let Some(ref err) = state.edit_message_error {
+            return Err(err.to_api_error());
+        }
+        state.edit_calls.push((channel, ts, content));
+        Ok(PostedMessage::default())
+    }
+
+    async fn delete_message(&self, channel: ChannelId, ts: Ts) -> api::Result<()> {
+        let mut state = self.state.lock().expect("lock fake state");
+        if let Some(ref err) = state.delete_message_error {
+            return Err(err.to_api_error());
+        }
+        state.delete_calls.push((channel, ts));
+        Ok(())
     }
 
     async fn add_reaction(&self, ch: ChannelId, ts: Ts, name: String) -> api::Result<()> {
@@ -1210,8 +1263,11 @@ impl crate::backend::MessagingBackend for FakeBackend {
     }
 
     async fn mark_read(&self, channel: ChannelId, ts: Ts) -> api::Result<()> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().expect("lock fake state");
         state.mark_calls.push((channel, ts));
+        if let Some(ref err) = state.mark_read_error {
+            return Err(err.to_api_error());
+        }
         if state.mark_read_ok {
             Ok(())
         } else {
@@ -1257,11 +1313,11 @@ impl crate::backend::MessagingBackend for FakeBackend {
     }
 
     async fn set_pinned(&self, channel: ChannelId, ts: Ts, pinned: bool) -> api::Result<()> {
-        self.state
-            .lock()
-            .unwrap()
-            .pin_calls
-            .push((channel, ts, pinned));
+        let mut state = self.state.lock().expect("lock fake state");
+        if let Some(ref err) = state.pin_error {
+            return Err(err.to_api_error());
+        }
+        state.pin_calls.push((channel, ts, pinned));
         Ok(())
     }
 
@@ -2070,11 +2126,29 @@ impl crate::backend::FilesBackend for FakeBackend {
 
     async fn upload_files(
         &self,
-        _channel: ChannelId,
-        _thread_ts: Option<Ts>,
-        _content: Option<MessageContent>,
+        channel: ChannelId,
+        thread_ts: Option<Ts>,
+        content: Option<MessageContent>,
         files: Vec<api::UploadFile>,
     ) -> api::Result<Vec<File>> {
+        self.upload_files_with_broadcast(channel, thread_ts, false, content, files)
+            .await
+    }
+
+    async fn upload_files_with_broadcast(
+        &self,
+        channel: ChannelId,
+        thread_ts: Option<Ts>,
+        broadcast: bool,
+        content: Option<MessageContent>,
+        files: Vec<api::UploadFile>,
+    ) -> api::Result<Vec<File>> {
+        let names = files.iter().map(|f| f.filename.clone()).collect();
+        self.state
+            .lock()
+            .expect("lock fake state")
+            .upload_calls
+            .push((channel, thread_ts, broadcast, content, names));
         Ok(files
             .into_iter()
             .enumerate()
@@ -14129,6 +14203,7 @@ async fn collab_files_lists_apps_dialogs_and_connect_commands_emit_expected_even
     core.handle(Command::Collab(CollabCommand::UploadFiles {
         channel: ch.clone(),
         thread_ts: None,
+        broadcast: false,
         content: Some(MessageContent::plain("attached")),
         files: vec![UploadFile {
             filename: "note.txt".into(),
@@ -15674,6 +15749,875 @@ async fn pref_write_failure_emits_activity_setting_failed() {
     assert!(
         matches!(ev4, Event::Error(ref msg) if msg.contains("invalid_pref")),
         "expected Error alongside ActivitySettingFailed; got {ev4:?}"
+    );
+
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn offline_edit_delete_and_set_pinned_queue_and_flush_on_reconnect() {
+    let fake = FakeBackend::default();
+    let (store, events, mut rx) = fake_core_parts();
+    let ws = TeamId::from("T1");
+    let ch = c1();
+    let ts_edit = Ts::from("1700000010.000100");
+    let ts_del = Ts::from("1700000011.000100");
+    let ts_pin = Ts::from("1700000012.000100");
+    let mut core = Core::new(
+        fake.clone(),
+        Arc::clone(&store),
+        ws.clone(),
+        events,
+        test_media_tx(),
+    )
+    .await;
+
+    // Go offline.
+    core.on_rtm(RtmEvent::State(ConnectionState::Disconnected {
+        reason: "offline".into(),
+    }))
+    .await;
+    while rx.try_recv().is_ok() {}
+
+    // Queue EditMessage, DeleteMessage, and SetPinned while offline.
+    core.handle(Command::Messaging(MessagingCommand::EditMessage {
+        channel: ch.clone(),
+        ts: ts_edit.clone(),
+        content: MessageContent::plain("updated body"),
+    }))
+    .await;
+    assert!(matches!(next(&mut rx).await, Event::OfflineQueueChanged(1)));
+
+    core.handle(Command::Messaging(MessagingCommand::DeleteMessage {
+        channel: ch.clone(),
+        ts: ts_del.clone(),
+    }))
+    .await;
+    assert!(matches!(next(&mut rx).await, Event::OfflineQueueChanged(2)));
+
+    core.handle(Command::Messaging(MessagingCommand::SetPinned {
+        channel: ch.clone(),
+        ts: ts_pin.clone(),
+        pinned: true,
+    }))
+    .await;
+    assert!(matches!(next(&mut rx).await, Event::OfflineQueueChanged(3)));
+
+    // Verify all 3 mutations are persisted in SQLite and none hit the backend while offline.
+    {
+        let rows = store
+            .lock()
+            .expect("store lock")
+            .list_offline(&ws)
+            .expect("list offline");
+        assert_eq!(rows.len(), 3);
+        let st = fake.state.lock().expect("fake state");
+        assert!(st.edit_calls.is_empty());
+        assert!(st.delete_calls.is_empty());
+        assert!(st.pin_calls.is_empty());
+    }
+
+    // Reconnect and wait for all 3 queued mutations to flush cleanly.
+    core.on_rtm(RtmEvent::State(ConnectionState::Connected {
+        fast_reconnect: false,
+    }))
+    .await;
+    wait_until("offline edit/delete/pin flushed", || {
+        store
+            .lock()
+            .expect("store lock")
+            .list_offline(&ws)
+            .expect("list offline")
+            .is_empty()
+            && fake.state.lock().expect("fake state").pin_calls.len() == 1
+    })
+    .await;
+
+    {
+        let st = fake.state.lock().expect("fake state");
+        assert_eq!(
+            st.edit_calls,
+            vec![(
+                ch.clone(),
+                ts_edit.clone(),
+                MessageContent::plain("updated body"),
+            )]
+        );
+        assert_eq!(st.delete_calls, vec![(ch.clone(), ts_del.clone())]);
+        assert_eq!(st.pin_calls, vec![(ch.clone(), ts_pin.clone(), true)]);
+    }
+
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn online_mark_read_and_mark_unread_park_transient_errors_and_reject_permanent_errors() {
+    let fake = FakeBackend::default();
+    let (store, events, mut rx) = fake_core_parts();
+    let ws = TeamId::from("T1");
+    let ch = c1();
+    let ts_read = Ts::from("1700000100.000100");
+    let ts_unread = Ts::from("1700000050.000100");
+    let mut core = Core::new(
+        fake.clone(),
+        Arc::clone(&store),
+        ws.clone(),
+        events,
+        test_media_tx(),
+    )
+    .await;
+
+    // 1. Transient HTTP 503 on online MarkRead parks MarkRead in offline_queue.
+    fake.state.lock().expect("fake state").mark_read_error =
+        Some(FakeSendError::Status(503, "service unavailable"));
+    core.handle(Command::Messaging(MessagingCommand::MarkRead {
+        channel: ch.clone(),
+        ts: ts_read.clone(),
+    }))
+    .await;
+    assert!(
+        matches!(next(&mut rx).await, Event::OfflineQueueChanged(1)),
+        "transient 503 on online MarkRead must emit OfflineQueueChanged(1)"
+    );
+    {
+        let rows = store
+            .lock()
+            .expect("store lock")
+            .list_offline(&ws)
+            .expect("list offline");
+        assert_eq!(rows.len(), 1);
+        let queued: super::QueuedMutation =
+            serde_json::from_str(&rows[0].1).expect("decode queued MarkRead");
+        assert!(matches!(
+            queued,
+            super::QueuedMutation::MarkRead { ref channel, ref ts }
+                if *channel == ch && *ts == ts_read
+        ));
+    }
+
+    // 2. Transient 429 on online MarkUnread replaces the channel's marker with MarkUnread.
+    fake.state.lock().expect("fake state").mark_read_error = Some(FakeSendError::RateLimited(2));
+    core.handle(Command::Messaging(MessagingCommand::MarkUnread {
+        channel: ch.clone(),
+        ts: ts_unread.clone(),
+    }))
+    .await;
+    assert!(
+        matches!(next(&mut rx).await, Event::OfflineQueueChanged(1)),
+        "transient 429 on online MarkUnread must replace marker and emit OfflineQueueChanged(1)"
+    );
+    {
+        let rows = store
+            .lock()
+            .expect("store lock")
+            .list_offline(&ws)
+            .expect("list offline");
+        assert_eq!(rows.len(), 1);
+        let queued: super::QueuedMutation =
+            serde_json::from_str(&rows[0].1).expect("decode queued MarkUnread");
+        assert!(matches!(
+            queued,
+            super::QueuedMutation::MarkUnread { ref channel, ref ts }
+                if *channel == ch && *ts == ts_unread
+        ));
+    }
+
+    // 3. Reconnect with healthy backend flushes the parked MarkUnread and clears offline_queue.
+    {
+        let mut st = fake.state.lock().expect("fake state");
+        st.mark_read_error = None;
+        st.mark_read_ok = true;
+        st.mark_calls.clear();
+    }
+    core.on_rtm(RtmEvent::State(ConnectionState::Connected {
+        fast_reconnect: false,
+    }))
+    .await;
+    wait_until("parked MarkUnread flushed on reconnect", || {
+        store
+            .lock()
+            .expect("store lock")
+            .list_offline(&ws)
+            .expect("list offline")
+            .is_empty()
+            && !fake.state.lock().expect("fake state").mark_calls.is_empty()
+    })
+    .await;
+    assert_eq!(
+        fake.state.lock().expect("fake state").mark_calls,
+        vec![(ch.clone(), ts_unread.clone())]
+    );
+    while rx.try_recv().is_ok() {}
+
+    // 4. Permanent Slack error (`channel_not_found`) must NOT enqueue into offline_queue.
+    fake.state.lock().expect("fake state").mark_read_error =
+        Some(FakeSendError::Slack("channel_not_found"));
+    core.handle(Command::Messaging(MessagingCommand::MarkRead {
+        channel: ch.clone(),
+        ts: Ts::from("1700000200.000100"),
+    }))
+    .await;
+    let ev = next(&mut rx).await;
+    assert!(
+        matches!(ev, Event::Error(ref msg) if msg.contains("channel_not_found")),
+        "permanent mark_read error must emit Event::Error; got {ev:?}"
+    );
+    assert!(
+        store
+            .lock()
+            .expect("store lock")
+            .list_offline(&ws)
+            .expect("list offline")
+            .is_empty(),
+        "permanent channel_not_found must not be persisted in offline_queue"
+    );
+
+    // 5. AuthExpired must emit Event::AuthExpired and must NOT enqueue into offline_queue.
+    fake.state.lock().expect("fake state").mark_read_error =
+        Some(FakeSendError::AuthExpired("invalid_auth"));
+    core.handle(Command::Messaging(MessagingCommand::MarkUnread {
+        channel: ch.clone(),
+        ts: Ts::from("1700000010.000100"),
+    }))
+    .await;
+    let ev = next(&mut rx).await;
+    assert!(
+        matches!(ev, Event::AuthExpired(ref code) if code == "invalid_auth"),
+        "AuthExpired mark_unread error must emit Event::AuthExpired; got {ev:?}"
+    );
+    assert!(
+        store
+            .lock()
+            .expect("store lock")
+            .list_offline(&ws)
+            .expect("list offline")
+            .is_empty(),
+        "AuthExpired must not be persisted in offline_queue"
+    );
+
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn upload_files_forwards_thread_broadcast_and_posts_staged_attachments() {
+    let fake = FakeBackend::default();
+    let (store, events, _rx) = fake_core_parts();
+    let mut core = Core::new(
+        fake.clone(),
+        Arc::clone(&store),
+        TeamId::from("T1"),
+        events,
+        test_media_tx(),
+    )
+    .await;
+
+    let ch = c1();
+    let root = Ts::from("1700000001.000100");
+    let gif = crate::types::Attachment {
+        fallback: Some("party gif".into()),
+        image_url: Some("https://media.giphy.com/media/123/giphy.gif".into()),
+        ..Default::default()
+    };
+    let mut content = MessageContent::plain("check this out");
+    content.attachments.push(gif.clone());
+
+    core.handle(Command::Collab(CollabCommand::UploadFiles {
+        channel: ch.clone(),
+        thread_ts: Some(root.clone()),
+        broadcast: true,
+        content: Some(content),
+        files: vec![api::UploadFile {
+            filename: "shot.png".into(),
+            bytes: b"png-bytes".to_vec().into(),
+        }],
+    }))
+    .await;
+
+    wait_until("upload + staged attachment follow-up completed", || {
+        let st = fake.state.lock().expect("fake state");
+        st.upload_calls.len() == 1 && st.posted_attachments.len() == 1
+    })
+    .await;
+
+    {
+        let st = fake.state.lock().expect("fake state");
+        assert_eq!(
+            st.upload_calls,
+            vec![(
+                ch.clone(),
+                Some(root.clone()),
+                true,
+                Some(MessageContent::plain("check this out")),
+                vec!["shot.png".to_owned()],
+            )]
+        );
+        assert_eq!(
+            st.posted_attachments,
+            vec![(ch.clone(), Some(root.clone()), true, vec![gif])]
+        );
+    }
+
+    core.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn online_parked_edit_and_mark_read_auto_retry_without_reconnect() {
+    let fake = FakeBackend::default();
+    let (store, events, mut rx) = fake_core_parts();
+    let ws = TeamId::from("T1");
+    let ch = c1();
+    let ts_edit = Ts::from("1700000101.000100");
+    let ts_read = Ts::from("1700000200.000100");
+    let mut core = Core::new(
+        fake.clone(),
+        Arc::clone(&store),
+        ws.clone(),
+        events,
+        test_media_tx(),
+    )
+    .await;
+
+    // Enter RTM Connected state once; subsequent transient failures happen while staying connected.
+    core.on_rtm(RtmEvent::State(ConnectionState::Connected {
+        fast_reconnect: false,
+    }))
+    .await;
+    while rx.try_recv().is_ok() {}
+
+    {
+        let mut st = fake.state.lock().expect("fake state");
+        st.mark_read_ok = true;
+        st.edit_message_error = Some(FakeSendError::Status(503, "service unavailable"));
+        st.mark_read_error = Some(FakeSendError::Status(503, "service unavailable"));
+    }
+
+    core.handle(Command::Messaging(MessagingCommand::EditMessage {
+        channel: ch.clone(),
+        ts: ts_edit.clone(),
+        content: MessageContent::plain("auto-retried edit"),
+    }))
+    .await;
+    wait_until("transient EditMessage parked in offline_queue", || {
+        store
+            .lock()
+            .expect("store lock")
+            .list_offline(&ws)
+            .expect("list offline")
+            .len()
+            == 1
+    })
+    .await;
+
+    core.handle(Command::Messaging(MessagingCommand::MarkRead {
+        channel: ch.clone(),
+        ts: ts_read.clone(),
+    }))
+    .await;
+    wait_until("transient MarkRead parked in offline_queue", || {
+        store
+            .lock()
+            .expect("store lock")
+            .list_offline(&ws)
+            .expect("list offline")
+            .len()
+            == 2
+            && core.offline_retry.has_pending()
+    })
+    .await;
+    while rx.try_recv().is_ok() {}
+
+    // Backend recovers while RTM stays Connected — NO reconnect event is injected.
+    {
+        let mut st = fake.state.lock().expect("fake state");
+        st.edit_message_error = None;
+        st.mark_read_error = None;
+        st.mark_calls.clear();
+    }
+
+    // Advance mocked clock past the initial 2s backoff delay.
+    tokio::time::advance(Duration::from_secs(3)).await;
+    tokio::task::yield_now().await;
+
+    let mut saw_zero = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(Event::OfflineQueueChanged(0))) =
+            tokio::time::timeout(Duration::from_millis(200), rx.next()).await
+        {
+            saw_zero = true;
+            break;
+        }
+    }
+    assert!(
+        saw_zero,
+        "automatic online retry must drain parked offline_queue mutations and emit OfflineQueueChanged(0)"
+    );
+    drop(core.offline_flush_lock.lock().await);
+
+    assert!(
+        store
+            .lock()
+            .expect("store lock")
+            .list_offline(&ws)
+            .expect("list offline")
+            .is_empty(),
+        "offline_queue must be empty after automatic retry"
+    );
+    {
+        let st = fake.state.lock().expect("fake state");
+        assert_eq!(
+            st.edit_calls,
+            vec![(
+                ch.clone(),
+                ts_edit.clone(),
+                MessageContent::plain("auto-retried edit"),
+            )]
+        );
+        assert_eq!(st.mark_calls, vec![(ch, ts_read)]);
+    }
+
+    core.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn online_parked_offline_queue_backs_off_and_stops_on_max_retries_or_auth_expired() {
+    let fake = FakeBackend::default();
+    let (store, events, mut rx) = fake_core_parts();
+    let ws = TeamId::from("T1");
+    let ch = c1();
+    let ts1 = Ts::from("1700000100.000100");
+    let ts2 = Ts::from("1700000200.000100");
+    let mut core = Core::new(
+        fake.clone(),
+        Arc::clone(&store),
+        ws.clone(),
+        events,
+        test_media_tx(),
+    )
+    .await;
+
+    core.on_rtm(RtmEvent::State(ConnectionState::Connected {
+        fast_reconnect: false,
+    }))
+    .await;
+    while rx.try_recv().is_ok() {}
+
+    // Case 1: persistent 503 exercises bounded backoff (2s, 5s, 15s, 30s) and stops after 4 retries.
+    {
+        let mut st = fake.state.lock().expect("fake state");
+        st.mark_read_ok = true;
+        st.mark_read_error = Some(FakeSendError::Status(503, "still down"));
+    }
+    core.handle(Command::Messaging(MessagingCommand::MarkRead {
+        channel: ch.clone(),
+        ts: ts1.clone(),
+    }))
+    .await;
+    wait_until("initial MarkRead parked", || {
+        fake.state.lock().expect("fake state").mark_calls.len() == 1
+            && store
+                .lock()
+                .expect("store lock")
+                .list_offline(&ws)
+                .expect("list offline")
+                .len()
+                == 1
+            && core.offline_retry.has_pending()
+    })
+    .await;
+    while rx.try_recv().is_ok() {}
+
+    for (retry_idx, delay_secs) in [2u64, 5, 15, 30].into_iter().enumerate() {
+        let expected_calls = retry_idx + 2;
+        tokio::time::advance(Duration::from_secs(delay_secs) + Duration::from_millis(200)).await;
+        tokio::task::yield_now().await;
+        wait_until("scheduled offline_queue retry attempted", || {
+            fake.state.lock().expect("fake state").mark_calls.len() == expected_calls
+        })
+        .await;
+        drop(core.offline_flush_lock.lock().await);
+        let expect_next_timer = retry_idx < 3;
+        wait_until("offline_retry pending timer settled", || {
+            core.offline_retry.has_pending() == expect_next_timer
+        })
+        .await;
+    }
+
+    // Final retry exhaustion must surface OfflineMutationFailed so the user can retry/discard.
+    let mut saw_failed = false;
+    while let Ok(ev) = rx.try_recv() {
+        if matches!(ev, Event::OfflineMutationFailed(_)) {
+            saw_failed = true;
+        }
+    }
+    assert!(
+        saw_failed,
+        "exhausting bounded offline_queue auto-retries must emit Event::OfflineMutationFailed"
+    );
+
+    // Advancing well past the ceiling must NOT trigger any further retries.
+    tokio::time::advance(Duration::from_secs(120)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        fake.state.lock().expect("fake state").mark_calls.len(),
+        5,
+        "auto-retry must stop after max retries (1 initial + 4 bounded retries)"
+    );
+
+    // Case 2: AuthExpired during an automatic retry halts retries immediately.
+    {
+        let mut st = fake.state.lock().expect("fake state");
+        st.mark_calls.clear();
+        st.mark_read_error = Some(FakeSendError::Status(503, "blip"));
+    }
+    core.handle(Command::Messaging(MessagingCommand::MarkRead {
+        channel: ch.clone(),
+        ts: ts2.clone(),
+    }))
+    .await;
+    wait_until("second MarkRead parked and restarted retry budget", || {
+        fake.state.lock().expect("fake state").mark_calls.len() == 1
+            && core.offline_retry.has_pending()
+    })
+    .await;
+    while rx.try_recv().is_ok() {}
+
+    fake.state.lock().expect("fake state").mark_read_error =
+        Some(FakeSendError::AuthExpired("token_revoked"));
+    tokio::time::advance(Duration::from_secs(3)).await;
+    tokio::task::yield_now().await;
+    wait_until("retry hit AuthExpired", || {
+        fake.state.lock().expect("fake state").mark_calls.len() == 2
+            && !core.offline_retry.has_pending()
+    })
+    .await;
+    drop(core.offline_flush_lock.lock().await);
+
+    let mut saw_auth_expired = false;
+    while let Ok(ev) = rx.try_recv() {
+        if matches!(ev, Event::AuthExpired(ref code) if code == "token_revoked") {
+            saw_auth_expired = true;
+        }
+    }
+    assert!(
+        saw_auth_expired,
+        "AuthExpired during offline_queue auto-retry must emit Event::AuthExpired"
+    );
+
+    tokio::time::advance(Duration::from_secs(120)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        fake.state.lock().expect("fake state").mark_calls.len(),
+        2,
+        "AuthExpired must halt further offline_queue auto-retries"
+    );
+
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn stale_clobber_prevention_prunes_superseded_edit_pin_and_delete_mutations() {
+    let fake = FakeBackend::default();
+    let (store, events, mut rx) = fake_core_parts();
+    let ws = TeamId::from("T1");
+    let ch = c1();
+    let ts_edit = Ts::from("1700000100.000100");
+    let ts_del = Ts::from("1700000200.000100");
+    let ts_pin = Ts::from("1700000300.000100");
+    let ts_offline = Ts::from("1700000400.000100");
+    let mut core = Core::new(
+        fake.clone(),
+        Arc::clone(&store),
+        ws.clone(),
+        events,
+        test_media_tx(),
+    )
+    .await;
+
+    // 1. Online Edit "v1" fails transiently (parked) -> online Edit "v2" succeeds ->
+    //    reconnect/flush must NOT replay "v1" to clobber "v2".
+    fake.state.lock().expect("fake state").edit_message_error =
+        Some(FakeSendError::Status(503, "upstream"));
+    core.handle(Command::Messaging(MessagingCommand::EditMessage {
+        channel: ch.clone(),
+        ts: ts_edit.clone(),
+        content: MessageContent::plain("v1"),
+    }))
+    .await;
+    assert_eq!(next(&mut rx).await, Event::OfflineQueueChanged(1));
+    assert_eq!(
+        store
+            .lock()
+            .expect("store lock")
+            .list_offline(&ws)
+            .expect("list offline")
+            .len(),
+        1
+    );
+
+    fake.state.lock().expect("fake state").edit_message_error = None;
+    core.handle(Command::Messaging(MessagingCommand::EditMessage {
+        channel: ch.clone(),
+        ts: ts_edit.clone(),
+        content: MessageContent::plain("v2"),
+    }))
+    .await;
+    assert_eq!(next(&mut rx).await, Event::OfflineQueueChanged(0));
+    assert!(
+        store
+            .lock()
+            .expect("store lock")
+            .list_offline(&ws)
+            .expect("list offline")
+            .is_empty(),
+        "successful online Edit v2 must prune parked Edit v1"
+    );
+
+    core.on_rtm(RtmEvent::State(ConnectionState::Connected {
+        fast_reconnect: false,
+    }))
+    .await;
+    wait_until("reconnect tasks settled", || core.tasks.active_count() == 0).await;
+    assert_eq!(
+        fake.state.lock().expect("fake state").edit_calls,
+        vec![(ch.clone(), ts_edit.clone(), MessageContent::plain("v2"))],
+        "reconnect must NOT replay stale parked Edit v1 after online Edit v2 succeeded"
+    );
+    while rx.try_recv().is_ok() {}
+
+    // 2. Parked EditMessage + SetPinned for ts_del are both pruned when online DeleteMessage succeeds.
+    {
+        let mut st = fake.state.lock().expect("fake state");
+        st.edit_calls.clear();
+        st.pin_calls.clear();
+        st.delete_calls.clear();
+        st.edit_message_error = Some(FakeSendError::Status(503, "upstream"));
+        st.pin_error = Some(FakeSendError::Status(503, "upstream"));
+    }
+    core.handle(Command::Messaging(MessagingCommand::EditMessage {
+        channel: ch.clone(),
+        ts: ts_del.clone(),
+        content: MessageContent::plain("stale edit before delete"),
+    }))
+    .await;
+    assert_eq!(next(&mut rx).await, Event::OfflineQueueChanged(1));
+    core.handle(Command::Messaging(MessagingCommand::SetPinned {
+        channel: ch.clone(),
+        ts: ts_del.clone(),
+        pinned: true,
+    }))
+    .await;
+    assert_eq!(next(&mut rx).await, Event::OfflineQueueChanged(2));
+
+    {
+        let mut st = fake.state.lock().expect("fake state");
+        st.edit_message_error = None;
+        st.pin_error = None;
+    }
+    core.handle(Command::Messaging(MessagingCommand::DeleteMessage {
+        channel: ch.clone(),
+        ts: ts_del.clone(),
+    }))
+    .await;
+    assert_eq!(next(&mut rx).await, Event::OfflineQueueChanged(0));
+    assert!(
+        store
+            .lock()
+            .expect("store lock")
+            .list_offline(&ws)
+            .expect("list offline")
+            .is_empty(),
+        "successful online DeleteMessage must prune parked EditMessage and SetPinned"
+    );
+
+    core.on_rtm(RtmEvent::State(ConnectionState::Connected {
+        fast_reconnect: false,
+    }))
+    .await;
+    wait_until("reconnect after delete settled", || {
+        core.tasks.active_count() == 0
+    })
+    .await;
+    {
+        let st = fake.state.lock().expect("fake state");
+        assert!(
+            st.edit_calls.is_empty(),
+            "pruned EditMessage must not replay after DeleteMessage"
+        );
+        assert!(
+            st.pin_calls.is_empty(),
+            "pruned SetPinned must not replay after DeleteMessage"
+        );
+        assert_eq!(st.delete_calls, vec![(ch.clone(), ts_del.clone())]);
+    }
+    while rx.try_recv().is_ok() {}
+
+    // 3. Parked SetPinned(true) is pruned when online SetPinned(false) succeeds.
+    fake.state.lock().expect("fake state").pin_error = Some(FakeSendError::Status(503, "upstream"));
+    core.handle(Command::Messaging(MessagingCommand::SetPinned {
+        channel: ch.clone(),
+        ts: ts_pin.clone(),
+        pinned: true,
+    }))
+    .await;
+    assert_eq!(next(&mut rx).await, Event::OfflineQueueChanged(1));
+
+    fake.state.lock().expect("fake state").pin_error = None;
+    core.handle(Command::Messaging(MessagingCommand::SetPinned {
+        channel: ch.clone(),
+        ts: ts_pin.clone(),
+        pinned: false,
+    }))
+    .await;
+    let mut saw_zero = false;
+    let mut saw_pins = false;
+    while !(saw_zero && saw_pins) {
+        match next(&mut rx).await {
+            Event::OfflineQueueChanged(0) => saw_zero = true,
+            Event::PinsLoaded { .. } => saw_pins = true,
+            _ => {}
+        }
+    }
+    assert!(
+        store
+            .lock()
+            .expect("store lock")
+            .list_offline(&ws)
+            .expect("list offline")
+            .is_empty()
+    );
+    core.on_rtm(RtmEvent::State(ConnectionState::Connected {
+        fast_reconnect: false,
+    }))
+    .await;
+    wait_until("reconnect after unpin settled", || {
+        core.tasks.active_count() == 0
+    })
+    .await;
+    assert_eq!(
+        fake.state.lock().expect("fake state").pin_calls,
+        vec![(ch.clone(), ts_pin, false)],
+        "reconnect must not replay stale SetPinned(true) after online SetPinned(false) succeeded"
+    );
+    while rx.try_recv().is_ok() {}
+
+    // 4. Offline coalescing: Edit v1 -> Edit v2 -> Pin -> Delete leaves ONLY DeleteMessage.
+    {
+        let mut st = fake.state.lock().expect("fake state");
+        st.edit_calls.clear();
+        st.pin_calls.clear();
+        st.delete_calls.clear();
+    }
+    core.on_rtm(RtmEvent::State(ConnectionState::Disconnected {
+        reason: "offline".into(),
+    }))
+    .await;
+    while rx.try_recv().is_ok() {}
+
+    core.handle(Command::Messaging(MessagingCommand::EditMessage {
+        channel: ch.clone(),
+        ts: ts_offline.clone(),
+        content: MessageContent::plain("offline v1"),
+    }))
+    .await;
+    assert_eq!(next(&mut rx).await, Event::OfflineQueueChanged(1));
+
+    core.handle(Command::Messaging(MessagingCommand::EditMessage {
+        channel: ch.clone(),
+        ts: ts_offline.clone(),
+        content: MessageContent::plain("offline v2"),
+    }))
+    .await;
+    assert_eq!(next(&mut rx).await, Event::OfflineQueueChanged(1));
+
+    core.handle(Command::Messaging(MessagingCommand::SetPinned {
+        channel: ch.clone(),
+        ts: ts_offline.clone(),
+        pinned: true,
+    }))
+    .await;
+    assert_eq!(next(&mut rx).await, Event::OfflineQueueChanged(2));
+
+    core.handle(Command::Messaging(MessagingCommand::DeleteMessage {
+        channel: ch.clone(),
+        ts: ts_offline.clone(),
+    }))
+    .await;
+    assert_eq!(next(&mut rx).await, Event::OfflineQueueChanged(1));
+
+    core.on_rtm(RtmEvent::State(ConnectionState::Connected {
+        fast_reconnect: false,
+    }))
+    .await;
+    wait_until("offline delete flushed", || {
+        store
+            .lock()
+            .expect("store lock")
+            .list_offline(&ws)
+            .expect("list offline")
+            .is_empty()
+            && fake.state.lock().expect("fake state").delete_calls.len() == 1
+    })
+    .await;
+    {
+        let st = fake.state.lock().expect("fake state");
+        assert!(st.edit_calls.is_empty());
+        assert!(st.pin_calls.is_empty());
+        assert_eq!(st.delete_calls, vec![(ch, ts_offline)]);
+    }
+
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn retry_offline_mutation_while_offline_emits_persisted_sqlite_count() {
+    let fake = FakeBackend::default();
+    let (store, events, mut rx) = fake_core_parts();
+    let ws = TeamId::from("T1");
+    let ch = c1();
+    let mut core = Core::new(
+        fake.clone(),
+        Arc::clone(&store),
+        ws.clone(),
+        events,
+        test_media_tx(),
+    )
+    .await;
+
+    // Seed two stranded persisted mutations in SQLite while `core.offline_queue` is empty.
+    let (id1, _id2) = {
+        let mut s = store.lock().expect("store lock");
+        let p1 = serde_json::to_string(&super::QueuedMutation::MarkRead {
+            channel: ch.clone(),
+            ts: Ts::from("1700000010.000100"),
+        })
+        .expect("encode p1");
+        let p2 = serde_json::to_string(&super::QueuedMutation::MarkRead {
+            channel: ChannelId::from("C2"),
+            ts: Ts::from("1700000020.000100"),
+        })
+        .expect("encode p2");
+        (
+            s.enqueue_offline(&ws, &p1).expect("enqueue p1"),
+            s.enqueue_offline(&ws, &p2).expect("enqueue p2"),
+        )
+    };
+    assert!(core.offline_queue.is_empty());
+
+    core.on_rtm(RtmEvent::State(ConnectionState::Disconnected {
+        reason: "offline".into(),
+    }))
+    .await;
+    while rx.try_recv().is_ok() {}
+
+    core.handle(Command::Messaging(MessagingCommand::RetryOfflineMutation(
+        id1,
+    )))
+    .await;
+    assert_eq!(
+        next(&mut rx).await,
+        Event::OfflineQueueChanged(2),
+        "retrying one stranded offline mutation while offline must emit persisted SQLite count (2), not in-memory len (1)"
     );
 
     core.shutdown().await;

@@ -117,7 +117,7 @@ fn popout_message_actions_mutate_state_and_forward_commands(cx: &mut TestAppCont
             input.update(cx, |s, cx| {
                 s.set_value("Updated inline".to_owned(), window, cx)
             });
-            win.save_edit(cx);
+            win.save_edit(Some(window), cx);
             assert!(win.editing.is_none());
             assert_eq!(win.messages[0].text, "Updated inline");
 
@@ -7140,4 +7140,499 @@ fn huddle_popout_later_sync_theme_none_tile_and_invite_scroll(cx: &mut TestAppCo
         vcx.debug_bounds("popout-huddle-inv-14").is_some(),
         "invite panel must render all 15 eligible users without a .take(12) cap"
     );
+}
+
+#[gpui::test]
+fn popout_save_edit_guards_secrets_on_cancel_and_commits_on_confirm(cx: &mut TestAppContext) {
+    use gpui_kit::component::WindowExt as _;
+
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+        composer::set_outgoing_guard_prefs(true, true, cx);
+    });
+
+    let fixtures = Arc::new(crate::fixtures::load());
+    let channel = ChannelId::from("C0GENERAL");
+    let sent: Arc<Mutex<Vec<Command>>> = Arc::new(Mutex::new(Vec::new()));
+    let sent_cb = Arc::clone(&sent);
+    let slot: Rc<RefCell<Option<Entity<PopoutWindow>>>> = Rc::new(RefCell::new(None));
+    let slot_in = Rc::clone(&slot);
+    let ch_in = channel.clone();
+    let fx_in = Arc::clone(&fixtures);
+    let win = cx.open_window(gpui::size(px(760.), px(640.)), move |window, cx| {
+        let pop = cx.new(|cx| {
+            PopoutWindow::new(
+                PopoutRequest {
+                    kind: PopoutKind::Conversation {
+                        channel: ch_in,
+                        on_jump: Rc::new(|_, _, _, _| {}),
+                    },
+                    title: "# general".to_owned(),
+                    fixtures: fx_in,
+                    store: None,
+                    team: None,
+                    send: Arc::new(move |cmd| sent_cb.lock().expect("lock").push(cmd)),
+                    later_sync: None,
+                    display_id: None,
+                },
+                window,
+                cx,
+            )
+        });
+        *slot_in.borrow_mut() = Some(pop.clone());
+        gpui_kit::component::Root::new(pop, window, cx)
+    });
+    let popout = slot.borrow_mut().take().expect("conversation popout");
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    vcx.run_until_parked();
+
+    let first = vcx.read(|cx| popout.read(cx).messages[0].clone());
+    let original_text = first.text.clone();
+    let secret_edit = "rotate xoxb-1234567890-1234567890-abcdef123456";
+
+    // 1. Saving an inline edit containing a secret opens the secret dialog BEFORE mutating
+    //    local state or emitting MessagingCommand::EditMessage.
+    vcx.update(|window, cx| {
+        popout.update(cx, |win, cx| {
+            win.start_edit(channel.clone(), &first, window, cx);
+            let input = win.editing.as_ref().expect("editing active").2.clone();
+            input.update(cx, |ta, cx| {
+                ta.set_value(secret_edit.to_owned(), window, cx)
+            });
+            win.save_edit(Some(window), cx);
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "save_edit with a secret must open secret confirmation dialog"
+        );
+        let win = popout.read(cx);
+        assert!(
+            win.editing.is_some(),
+            "inline edit must remain open while secret dialog awaits confirmation"
+        );
+        assert_eq!(
+            win.messages[0].text, original_text,
+            "message must NOT mutate before secret dialog is confirmed"
+        );
+    });
+    assert!(
+        sent.lock().expect("lock").is_empty(),
+        "EditMessage must NOT emit before secret dialog is confirmed"
+    );
+
+    // 2. Canceling the secret dialog (Escape) preserves the inline edit text with zero data loss
+    //    and emits no EditMessage.
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        assert!(
+            !window.has_active_dialog(cx),
+            "Escape must dismiss the secret confirmation dialog"
+        );
+        let win = popout.read(cx);
+        let (_, _, input, _) = win
+            .editing
+            .as_ref()
+            .expect("canceling secret dialog must keep inline edit open");
+        assert_eq!(
+            input.read(cx).value().as_str(),
+            secret_edit,
+            "canceling secret dialog must preserve the user's edited text"
+        );
+        assert_eq!(
+            win.messages[0].text, original_text,
+            "canceling secret dialog must leave message text untouched"
+        );
+    });
+    assert!(
+        sent.lock().expect("lock").is_empty(),
+        "canceling secret dialog must NOT emit EditMessage"
+    );
+
+    // 3. Re-saving and confirming (Enter) applies the edit locally and emits EditMessage.
+    vcx.update(|window, cx| {
+        popout.update(cx, |win, cx| {
+            win.save_edit(Some(window), cx);
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(window.has_active_dialog(cx));
+    });
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        assert!(
+            !window.has_active_dialog(cx),
+            "Enter must confirm and close the secret dialog"
+        );
+        let win = popout.read(cx);
+        assert!(
+            win.editing.is_none(),
+            "confirming secret dialog must close the inline editor"
+        );
+        assert_eq!(
+            win.messages[0].text, secret_edit,
+            "confirming secret dialog must apply the edit locally"
+        );
+    });
+    {
+        let cmds = sent.lock().expect("lock");
+        let edits: Vec<&str> = cmds
+            .iter()
+            .filter_map(|cmd| match cmd {
+                Command::Messaging(MessagingCommand::EditMessage { ts, content, .. })
+                    if *ts == first.ts =>
+                {
+                    Some(content.text.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            edits,
+            vec![secret_edit],
+            "confirming secret dialog must emit exactly one EditMessage"
+        );
+    }
+
+    // 4. With warn_before_sending_secrets disabled, save_edit commits immediately without dialog.
+    let updated_first = vcx.read(|cx| popout.read(cx).messages[0].clone());
+    vcx.update(|window, cx| {
+        composer::set_outgoing_guard_prefs(true, false, cx);
+        popout.update(cx, |win, cx| {
+            win.start_edit(channel.clone(), &updated_first, window, cx);
+            let input = win.editing.as_ref().expect("editing active").2.clone();
+            input.update(cx, |ta, cx| {
+                ta.set_value(
+                    "second xoxb-9999999999-9999999999-zyxwvu654321".to_owned(),
+                    window,
+                    cx,
+                );
+            });
+            win.save_edit(Some(window), cx);
+        });
+        let _ = window.draw(cx);
+        assert!(
+            !window.has_active_dialog(cx),
+            "save_edit must not open dialog when warn_before_sending_secrets is false"
+        );
+        assert!(popout.read(cx).editing.is_none());
+        assert_eq!(
+            popout.read(cx).messages[0].text,
+            "second xoxb-9999999999-9999999999-zyxwvu654321"
+        );
+    });
+}
+
+#[gpui::test]
+fn popout_reload_from_store_for_workspace_rolls_back_optimistic_edit(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        cx.set_global(crate::zoom::Zoom::default());
+        gpui_kit::init(cx);
+        crate::theme::init(cx);
+        composer::set_outgoing_guard_prefs(true, false, cx);
+    });
+
+    let fixtures = Arc::new(crate::fixtures::load());
+    let me = fixtures.self_user.clone();
+    let team1 = TeamId::from("T0ROLL1");
+    let team2 = TeamId::from("T0ROLL2");
+    let ch = ChannelId::from("C0GENERAL");
+    let ch_ts = Ts::from("1700001000.000100");
+    let root_ts = Ts::from("1700001001.000100");
+    let reply_ts = Ts::from("1700001002.000100");
+
+    let store: SharedStore = Arc::new(Mutex::new(
+        slackless_core::store::Store::open_in_memory().expect("in-memory store"),
+    ));
+    {
+        let mut s = store.lock().expect("lock store");
+        s.upsert_message(
+            &team1,
+            &ch,
+            &Message {
+                ts: ch_ts.clone(),
+                user: Some(me.clone()),
+                text: "Authoritative channel text".to_owned(),
+                ..Default::default()
+            },
+        )
+        .expect("upsert team1 channel msg");
+        s.upsert_message(
+            &team1,
+            &ch,
+            &Message {
+                ts: root_ts.clone(),
+                user: Some(me.clone()),
+                text: "Thread root".to_owned(),
+                reply_count: Some(1),
+                ..Default::default()
+            },
+        )
+        .expect("upsert team1 thread root");
+        s.upsert_message(
+            &team1,
+            &ch,
+            &Message {
+                ts: reply_ts.clone(),
+                thread_ts: Some(root_ts.clone()),
+                user: Some(me.clone()),
+                text: "Authoritative thread reply".to_owned(),
+                ..Default::default()
+            },
+        )
+        .expect("upsert team1 thread reply");
+        s.upsert_message(
+            &team2,
+            &ch,
+            &Message {
+                ts: ch_ts.clone(),
+                user: Some(me),
+                text: "Team two text".to_owned(),
+                ..Default::default()
+            },
+        )
+        .expect("upsert team2 channel msg");
+    }
+
+    let send: CommandForward = Arc::new(|_| {});
+
+    let conv1_slot: Rc<RefCell<Option<Entity<PopoutWindow>>>> = Rc::new(RefCell::new(None));
+    let conv1_slot_in = Rc::clone(&conv1_slot);
+    let conv1_win = cx.add_window({
+        let ch = ch.clone();
+        let fx = Arc::clone(&fixtures);
+        let store = Arc::clone(&store);
+        let team = team1.clone();
+        let send = Arc::clone(&send);
+        move |window, cx| {
+            let pop = cx.new(|cx| {
+                PopoutWindow::new(
+                    PopoutRequest {
+                        kind: PopoutKind::Conversation {
+                            channel: ch,
+                            on_jump: Rc::new(|_, _, _, _| {}),
+                        },
+                        title: "# general".to_owned(),
+                        fixtures: fx,
+                        store: Some(store),
+                        team: Some(team),
+                        send,
+                        later_sync: None,
+                        display_id: None,
+                    },
+                    window,
+                    cx,
+                )
+            });
+            *conv1_slot_in.borrow_mut() = Some(pop.clone());
+            gpui_kit::component::Root::new(pop, window, cx)
+        }
+    });
+    let conv1 = conv1_slot.borrow_mut().take().expect("conv1 popout");
+
+    let thread1_slot: Rc<RefCell<Option<Entity<PopoutWindow>>>> = Rc::new(RefCell::new(None));
+    let thread1_slot_in = Rc::clone(&thread1_slot);
+    let thread1_win = cx.add_window({
+        let ch = ch.clone();
+        let root_ts = root_ts.clone();
+        let fx = Arc::clone(&fixtures);
+        let store = Arc::clone(&store);
+        let team = team1.clone();
+        let send = Arc::clone(&send);
+        move |window, cx| {
+            let pop = cx.new(|cx| {
+                PopoutWindow::new(
+                    PopoutRequest {
+                        kind: PopoutKind::Thread {
+                            channel: ch,
+                            thread_ts: root_ts,
+                            on_jump: Rc::new(|_, _, _, _| {}),
+                        },
+                        title: "Thread".to_owned(),
+                        fixtures: fx,
+                        store: Some(store),
+                        team: Some(team),
+                        send,
+                        later_sync: None,
+                        display_id: None,
+                    },
+                    window,
+                    cx,
+                )
+            });
+            *thread1_slot_in.borrow_mut() = Some(pop.clone());
+            gpui_kit::component::Root::new(pop, window, cx)
+        }
+    });
+    let thread1 = thread1_slot.borrow_mut().take().expect("thread1 popout");
+
+    let conv2_slot: Rc<RefCell<Option<Entity<PopoutWindow>>>> = Rc::new(RefCell::new(None));
+    let conv2_slot_in = Rc::clone(&conv2_slot);
+    let conv2_win = cx.add_window({
+        let ch = ch.clone();
+        let fx = Arc::clone(&fixtures);
+        let store = Arc::clone(&store);
+        let team = team2.clone();
+        let send = Arc::clone(&send);
+        move |window, cx| {
+            let pop = cx.new(|cx| {
+                PopoutWindow::new(
+                    PopoutRequest {
+                        kind: PopoutKind::Conversation {
+                            channel: ch,
+                            on_jump: Rc::new(|_, _, _, _| {}),
+                        },
+                        title: "# general (T2)".to_owned(),
+                        fixtures: fx,
+                        store: Some(store),
+                        team: Some(team),
+                        send,
+                        later_sync: None,
+                        display_id: None,
+                    },
+                    window,
+                    cx,
+                )
+            });
+            *conv2_slot_in.borrow_mut() = Some(pop.clone());
+            gpui_kit::component::Root::new(pop, window, cx)
+        }
+    });
+    let conv2 = conv2_slot.borrow_mut().take().expect("conv2 popout");
+
+    cx.run_until_parked();
+
+    // Perform optimistic edits in all three popouts without writing to SQLite.
+    let edit_in = |win_handle: gpui::AnyWindowHandle,
+                   pop: &Entity<PopoutWindow>,
+                   target_ts: &Ts,
+                   new_text: &str,
+                   cx: &mut TestAppContext| {
+        let ch = ch.clone();
+        let target_ts = target_ts.clone();
+        let new_text = new_text.to_owned();
+        cx.update_window(win_handle, |_, window, cx| {
+            pop.update(cx, |win, cx| {
+                let msg = win
+                    .messages
+                    .iter()
+                    .find(|m| m.ts == target_ts)
+                    .cloned()
+                    .expect("message present from SQLite");
+                win.start_edit(ch, &msg, window, cx);
+                let input = win.editing.as_ref().expect("editing active").2.clone();
+                input.update(cx, |ta, cx| ta.set_value(new_text, window, cx));
+                win.save_edit(Some(window), cx);
+            });
+        })
+        .expect("update window");
+    };
+
+    edit_in(
+        conv1_win.into(),
+        &conv1,
+        &ch_ts,
+        "Failed optimistic channel edit",
+        cx,
+    );
+    edit_in(
+        thread1_win.into(),
+        &thread1,
+        &reply_ts,
+        "Failed optimistic thread edit",
+        cx,
+    );
+    edit_in(
+        conv2_win.into(),
+        &conv2,
+        &ch_ts,
+        "Team two optimistic edit",
+        cx,
+    );
+
+    cx.read(|cx| {
+        assert_eq!(
+            conv1
+                .read(cx)
+                .messages
+                .iter()
+                .find(|m| m.ts == ch_ts)
+                .expect("conv1 msg")
+                .text,
+            "Failed optimistic channel edit"
+        );
+        assert_eq!(
+            thread1
+                .read(cx)
+                .messages
+                .iter()
+                .find(|m| m.ts == reply_ts)
+                .expect("thread1 reply")
+                .text,
+            "Failed optimistic thread edit"
+        );
+        assert_eq!(
+            conv2
+                .read(cx)
+                .messages
+                .iter()
+                .find(|m| m.ts == ch_ts)
+                .expect("conv2 msg")
+                .text,
+            "Team two optimistic edit"
+        );
+    });
+
+    // Trigger workspace rollback for team1: conv1 + thread1 reload from SQLite while team2 stays intact.
+    cx.update(|cx| {
+        reload_from_store_for_workspace(0, Some(&team1), cx);
+    });
+    cx.run_until_parked();
+
+    cx.read(|cx| {
+        assert_eq!(
+            conv1
+                .read(cx)
+                .messages
+                .iter()
+                .find(|m| m.ts == ch_ts)
+                .expect("conv1 msg")
+                .text,
+            "Authoritative channel text",
+            "conversation popout for team1 must roll back optimistic edit from SQLite"
+        );
+        assert_eq!(
+            thread1
+                .read(cx)
+                .messages
+                .iter()
+                .find(|m| m.ts == reply_ts)
+                .expect("thread1 reply")
+                .text,
+            "Authoritative thread reply",
+            "thread popout for team1 must roll back optimistic edit from SQLite"
+        );
+        assert_eq!(
+            conv2
+                .read(cx)
+                .messages
+                .iter()
+                .find(|m| m.ts == ch_ts)
+                .expect("conv2 msg")
+                .text,
+            "Team two optimistic edit",
+            "popout belonging to another workspace must not be reloaded"
+        );
+    });
 }

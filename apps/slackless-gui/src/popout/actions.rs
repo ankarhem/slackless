@@ -68,6 +68,31 @@ fn extract_staged_gif(attachments: &[Attachment], cached: Option<&GifItem>) -> O
     None
 }
 
+/// Preserve structured `blocks` and `attachments` when broadcasting an existing thread reply
+/// back to the parent channel, falling back to `composer::content_of` for plain/mrkdwn replies.
+fn broadcast_content_for_reply(
+    message: &Message,
+    fixtures: &crate::fixtures::Fixtures,
+) -> MessageContent {
+    if !message.blocks.is_empty() {
+        MessageContent {
+            text: message.text.clone(),
+            blocks: message.blocks.clone(),
+            attachments: message.attachments.clone(),
+        }
+    } else if !message.attachments.is_empty() {
+        let mut content = if message.text.is_empty() {
+            MessageContent::default()
+        } else {
+            composer::content_of(&message.text, fixtures)
+        };
+        content.attachments = message.attachments.clone();
+        content
+    } else {
+        composer::content_of(&message.text, fixtures)
+    }
+}
+
 /// Deterministic offline suggestions for `external_select` controls in sample/fixture mode.
 fn sample_external_suggestions(query: &str) -> Vec<(String, String)> {
     const CATALOG: [(&str, &str); 4] = [
@@ -492,10 +517,11 @@ impl PopoutWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Seed with raw mrkdwn/rich_text source rather than plain_text so formatting & mentions
-        // are never stripped during inline editing.
+        // Seed with draft mrkdwn from rich_text rather than `to_mrkdwn()` or `plain_text` so
+        // formatting, underlines (`<u>...</u>`), and mentions round-trip cleanly during inline
+        // editing.
         let initial = crate::editor::from_rich_text(&message.blocks, &*self.fixtures)
-            .map(|doc| doc.to_mrkdwn())
+            .map(|doc| doc.to_draft())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| message.text.clone());
         let enter_sends = crate::preferences::enter_sends_pref(cx);
@@ -514,8 +540,10 @@ impl PopoutWindow {
                 if let InputEvent::PressEnter { secondary, shift } = event {
                     let enter_sends = crate::preferences::enter_sends_pref(cx);
                     if *secondary || (enter_sends && !*shift) {
-                        this.save_edit(cx);
-                        this.focus.focus(window, cx);
+                        this.save_edit(Some(window), cx);
+                        if this.editing.is_none() {
+                            this.focus.focus(window, cx);
+                        }
                     }
                 }
             },
@@ -539,18 +567,70 @@ impl PopoutWindow {
         true
     }
 
-    pub(super) fn save_edit(&mut self, cx: &mut Context<Self>) {
-        let Some((channel, ts, input, _sub)) = self.editing.take() else {
+    pub(super) fn save_edit(&mut self, mut window: Option<&mut Window>, cx: &mut Context<Self>) {
+        let Some((channel, ts, input)) = self
+            .editing
+            .as_ref()
+            .map(|(ch, ts, input, _)| (ch.clone(), ts.clone(), input.clone()))
+        else {
             return;
         };
         let show_deleted = crate::preferences::display_prefs(cx).show_deleted_messages;
         let text = input.read(cx).value().trim().to_owned();
         if text.is_empty() {
+            self.editing = None;
             self.sync_rows(show_deleted, false);
             cx.notify();
             return;
         }
-        let content = composer::content_of(&text, &self.fixtures);
+        let mut content = composer::content_of(&text, &self.fixtures);
+        composer::apply_outgoing_transforms(&mut content, &self.fixtures, cx);
+        if let Some(window) = window.as_deref_mut()
+            && composer::outgoing_guard_prefs(cx).warn_before_sending_secrets
+        {
+            let matches = slackless_core::detect_secrets(&content.text);
+            if !matches.is_empty() {
+                let this_confirm = cx.entity().downgrade();
+                let pending = Rc::new(Cell::new(Some((channel, ts, content))));
+                let pending_confirm = Rc::clone(&pending);
+                composer::confirm_secret_send_dialog(
+                    matches,
+                    window,
+                    cx,
+                    move |window, cx| {
+                        if let Some((channel, ts, content)) = pending_confirm.take() {
+                            let _ = this_confirm.update(cx, |win, cx| {
+                                win.commit_edit(channel, ts, content, Some(window), cx);
+                            });
+                        }
+                    },
+                    move |_, _| {
+                        // Canceled: drop the pending payload and keep the inline edit open intact.
+                        let _ = pending.take();
+                    },
+                );
+                return;
+            }
+        }
+        self.commit_edit(channel, ts, content, window, cx);
+    }
+
+    fn commit_edit(
+        &mut self,
+        channel: ChannelId,
+        ts: Ts,
+        content: MessageContent,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .editing
+            .as_ref()
+            .is_some_and(|(ch, edit_ts, _, _)| *ch == channel && *edit_ts == ts)
+        {
+            self.editing = None;
+        }
+        let show_deleted = crate::preferences::display_prefs(cx).show_deleted_messages;
         let self_user = self.fixtures.self_user.clone();
         if let Some(msg) = self.find_message_mut(&ts) {
             actions::apply_edit(msg, &self_user, content.clone());
@@ -565,6 +645,9 @@ impl PopoutWindow {
             }
             .into(),
         );
+        if let Some(window) = window {
+            self.focus.focus(window, cx);
+        }
         cx.notify();
     }
 
@@ -1040,7 +1123,7 @@ impl PopoutWindow {
                             .is_some_and(|(_, root)| root.is_some()));
                 if can_broadcast {
                     let outgoing = Outgoing {
-                        content: crate::composer::content_of(&message.text, &self.fixtures),
+                        content: broadcast_content_for_reply(&message, &self.fixtures),
                         files: Vec::new(),
                         broadcast: true,
                     };
@@ -1345,13 +1428,24 @@ impl PopoutWindow {
             return;
         }
         self.last_staged_gif = None;
-        let Outgoing { content, files, .. } = outgoing;
+        let Outgoing {
+            content,
+            files,
+            broadcast,
+        } = outgoing;
+        let broadcast = broadcast
+            || (thread_ts.is_some()
+                && self
+                    .composer
+                    .as_ref()
+                    .is_some_and(|c| c.update(cx, |composer, cx| composer.take_also_send(cx))));
         (self.send)(
             CollabCommand::UploadFiles {
                 channel,
                 thread_ts,
                 content: (content != MessageContent::default()).then_some(content),
                 files,
+                broadcast,
             }
             .into(),
         );
@@ -1371,5 +1465,253 @@ impl PopoutWindow {
             | PopoutKind::Canvas { .. }
             | PopoutKind::Files { .. } => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::sync::Mutex;
+
+    use gpui_kit::gpui::{self, Entity, Modifiers, TestAppContext, px};
+    use slackless_core::Command;
+    use slackless_core::types::{RichTextContainer, RichTextElement};
+
+    use super::super::PopoutRequest;
+    use super::*;
+    use crate::composer::PendingAttachment;
+
+    #[gpui::test]
+    fn start_save_edit_preserves_underline_and_applies_outgoing_transforms_and_upload_broadcasts(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+            let settings = crate::preferences::Settings {
+                convert_emoticons: true,
+                ..Default::default()
+            };
+            crate::preferences::set_display_prefs(&settings, cx);
+            composer::set_outgoing_guard_prefs(true, true, cx);
+        });
+
+        let fixtures = Arc::new(crate::fixtures::load());
+        let channel = ChannelId::from("C0GENERAL");
+        let root_ts = Ts::from("1700010000.000100");
+        let sent: Arc<Mutex<Vec<Command>>> = Arc::new(Mutex::new(Vec::new()));
+        let sent_cb = sent.clone();
+        let slot: Rc<RefCell<Option<Entity<PopoutWindow>>>> = Rc::new(RefCell::new(None));
+        let slot_in = slot.clone();
+        let ch_in = channel.clone();
+        let root_in = root_ts.clone();
+        let fx_in = fixtures.clone();
+        let win = cx.open_window(gpui::size(px(760.), px(640.)), move |window, cx| {
+            let pop = cx.new(|cx| {
+                PopoutWindow::new(
+                    PopoutRequest {
+                        kind: PopoutKind::Thread {
+                            channel: ch_in,
+                            thread_ts: root_in,
+                            on_jump: Rc::new(|_, _, _, _| {}),
+                        },
+                        title: "Thread in #general".into(),
+                        fixtures: fx_in,
+                        store: None,
+                        team: None,
+                        send: Arc::new(move |cmd| sent_cb.lock().expect("lock").push(cmd)),
+                        later_sync: None,
+                        display_id: None,
+                    },
+                    window,
+                    cx,
+                )
+            });
+            *slot_in.borrow_mut() = Some(pop.clone());
+            gpui_kit::component::Root::new(pop, window, cx)
+        });
+        let pop = slot.borrow_mut().take().expect("thread popout");
+        let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+
+        // 1. start_edit seeds `<u>...</u>` via `to_draft()`, and save_edit preserves underline
+        //    in rich_text blocks while applying emoticon + tracking-param outgoing transforms.
+        let edit_ts = Ts::from("1700010001.000100");
+        let initial_content = composer::content_of("Keep <u>underlined</u> text", &fixtures);
+        let original = Message {
+            ts: edit_ts.clone(),
+            text: initial_content.text.clone(),
+            blocks: initial_content.blocks.clone(),
+            ..Default::default()
+        };
+        vcx.update(|window, cx| {
+            pop.update(cx, |w, cx| {
+                w.start_edit(channel.clone(), &original, window, cx);
+                let input = w.editing.as_ref().expect("editing state").2.clone();
+                assert_eq!(
+                    input.read(cx).value().to_string(),
+                    "Keep <u>underlined</u> text",
+                    "start_edit must seed underline markup via to_draft()"
+                );
+                input.update(cx, |ta, cx| {
+                    ta.set_value(
+                        "Keep <u>underlined</u> :) https://example.com/?utm_source=test&keep=1"
+                            .to_owned(),
+                        window,
+                        cx,
+                    );
+                });
+                w.save_edit(Some(window), cx);
+            });
+        });
+        let edited = sent
+            .lock()
+            .expect("lock")
+            .iter()
+            .rev()
+            .find_map(|c| match c {
+                Command::Messaging(MessagingCommand::EditMessage { ts, content, .. })
+                    if *ts == edit_ts =>
+                {
+                    Some(content.clone())
+                }
+                _ => None,
+            })
+            .expect("save_edit must emit EditMessage");
+        assert!(
+            edited.text.contains(":slightly_smiling_face:"),
+            "save_edit must apply convert_emoticons: {:?}",
+            edited.text
+        );
+        assert!(
+            !edited.text.contains("utm_source") && edited.text.contains("keep=1"),
+            "save_edit must strip tracking params: {:?}",
+            edited.text
+        );
+        let has_underline = edited.blocks.iter().any(|block| {
+            let Block::RichText(rt) = block else {
+                return false;
+            };
+            rt.elements.iter().any(|container| {
+                let RichTextContainer::Section(sec) = container else {
+                    return false;
+                };
+                sec.elements.iter().any(|el| {
+                    matches!(
+                        el,
+                        RichTextElement::Text(t)
+                            if t.text.contains("underlined")
+                                && t.style.is_some_and(|s| s.underline)
+                    )
+                })
+            })
+        });
+        assert!(
+            has_underline,
+            "save_edit must preserve rich_text underline style: {:?}",
+            edited.blocks
+        );
+
+        // 2. SendToChannel in PopoutWindow preserves reply.blocks and reply.attachments.
+        sent.lock().expect("lock").clear();
+        let reply_blocks = vec![Block::from_value(serde_json::json!({
+            "type": "section",
+            "text": { "type": "mrkdwn", "text": "Structured *summary*" }
+        }))];
+        let reply_attachments = vec![Attachment {
+            title: Some("Build artifact".to_owned()),
+            text: Some("Passed".to_owned()),
+            ..Default::default()
+        }];
+        let rich_reply = Message {
+            ts: Ts::from("1700010002.000100"),
+            text: "Fallback summary".to_owned(),
+            blocks: reply_blocks.clone(),
+            attachments: reply_attachments.clone(),
+            ..Default::default()
+        };
+        vcx.update(|window, cx| {
+            pop.update(cx, |w, cx| {
+                w.handle_message_action(
+                    channel.clone(),
+                    rich_reply,
+                    MessageAction::SendToChannel,
+                    window,
+                    cx,
+                );
+            });
+        });
+        let broadcast_content = sent
+            .lock()
+            .expect("lock")
+            .iter()
+            .rev()
+            .find_map(|c| match c {
+                Command::Messaging(MessagingCommand::SendMessage {
+                    content,
+                    broadcast: true,
+                    ..
+                }) => Some(content.clone()),
+                _ => None,
+            })
+            .expect("SendToChannel must emit broadcast SendMessage");
+        assert_eq!(broadcast_content.blocks, reply_blocks);
+        assert_eq!(broadcast_content.attachments, reply_attachments);
+
+        // 3. send_files in a Thread popout propagates composer's `also_send` as `broadcast`
+        //    and resets the checkbox for subsequent uploads.
+        sent.lock().expect("lock").clear();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let also_send_pt = vcx
+            .debug_bounds("also-send")
+            .expect("Thread popout must render Also send checkbox")
+            .center();
+        vcx.simulate_click(also_send_pt, Modifiers::default());
+        vcx.run_until_parked();
+
+        vcx.update(|window, cx| {
+            pop.update(cx, |w, cx| {
+                w.send_files(
+                    Some(MessageContent::plain("with broadcast")),
+                    vec![PendingAttachment::new(
+                        "a.txt".into(),
+                        b"alpha".to_vec(),
+                        None,
+                    )],
+                    Some(window),
+                    cx,
+                );
+            });
+        });
+        vcx.update(|window, cx| {
+            pop.update(cx, |w, cx| {
+                w.send_files(
+                    Some(MessageContent::plain("thread only")),
+                    vec![PendingAttachment::new(
+                        "b.txt".into(),
+                        b"beta".to_vec(),
+                        None,
+                    )],
+                    Some(window),
+                    cx,
+                );
+            });
+        });
+        let uploads: Vec<bool> = sent
+            .lock()
+            .expect("lock")
+            .iter()
+            .filter_map(|c| match c {
+                Command::Collab(CollabCommand::UploadFiles { broadcast, .. }) => Some(*broadcast),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            uploads,
+            vec![true, false],
+            "first upload with Also send checked must broadcast=true and reset to false"
+        );
     }
 }

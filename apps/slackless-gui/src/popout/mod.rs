@@ -286,6 +286,21 @@ pub(crate) fn resync_on_reconnect(workspace: usize, team: Option<&TeamId>, cx: &
     }
 }
 
+/// Reload all open workspace-pinned popout windows belonging to `(workspace, team)` from SQLite
+/// (or fixtures in sample mode) so failed optimistic edits, deletes, reactions, or pins roll back
+/// on `Event::Error`.
+pub(crate) fn reload_from_store_for_workspace(
+    workspace: usize,
+    team: Option<&TeamId>,
+    cx: &mut App,
+) {
+    for (_, popout) in live_popouts(cx) {
+        if popout.read(cx).belongs_to_workspace(workspace, team) {
+            popout.update(cx, |win, cx| win.reload_from_store(cx));
+        }
+    }
+}
+
 /// Close all workspace-pinned popout windows belonging to a signed-out workspace.
 pub(crate) fn close_popouts_for_workspace(workspace: usize, team: Option<&TeamId>, cx: &mut App) {
     let to_close: Vec<gpui_kit::gpui::AnyWindowHandle> = live_popouts(cx)
@@ -1993,7 +2008,7 @@ mod close_cleanup_tests {
                 input.update(cx, |s, cx| {
                     s.set_value("Edited virtualized row", window, cx)
                 });
-                w.save_edit(cx);
+                w.save_edit(Some(window), cx);
                 assert!(w.editing.is_none());
                 assert_eq!(w.list_state.item_count(), w.rows.len());
                 assert!(matches!(w.rows[118], PopoutRow::Message { index: 118, .. }));

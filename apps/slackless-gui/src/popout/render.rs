@@ -256,8 +256,8 @@ impl PopoutWindow {
                                             .primary()
                                             .with_size(Size::XSmall)
                                             .label("Save Changes")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.save_edit(cx);
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.save_edit(Some(window), cx);
                                             })),
                                     ),
                             ),
@@ -788,6 +788,7 @@ impl PopoutWindow {
                                             filename: filename.clone(),
                                             bytes: bytes.into(),
                                         }],
+                                        broadcast: false,
                                     }
                                     .into(),
                                 );

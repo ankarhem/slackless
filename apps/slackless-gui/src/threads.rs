@@ -126,12 +126,14 @@ pub enum ThreadPanelEvent {
         content: MessageContent,
         broadcast: bool,
     },
-    /// The user replied with attached files (and optional message text).
+    /// The user replied with attached files (and optional message text). `broadcast`: "Also
+    /// send to" was ticked, so the upload posts to the parent conversation too.
     ReplyWithFiles {
         channel: ChannelId,
         thread_ts: Ts,
         content: Option<MessageContent>,
         files: Vec<PendingAttachment>,
+        broadcast: bool,
     },
     /// An add-reaction control asked for the emoji picker at `position`; the root routes the
     /// pick back through [`ThreadPanel::add_reaction`].
@@ -264,6 +266,29 @@ pub struct ThreadBlockSuggestions {
 
 pub type ThreadSuggestHandler = Rc<dyn Fn(ThreadBlockSuggestions, &mut App)>;
 
+/// Build the [`MessageContent`] payload when broadcasting an existing thread reply back into its
+/// parent channel (`F-CORE-106`), preserving original `blocks` and `attachments` instead of
+/// rebuilding from plain `text` alone.
+pub(crate) fn broadcast_content_of(reply: &Message, fixtures: &Fixtures) -> MessageContent {
+    if !reply.blocks.is_empty() {
+        MessageContent {
+            text: reply.text.clone(),
+            blocks: reply.blocks.clone(),
+            attachments: reply.attachments.clone(),
+        }
+    } else if reply.text.is_empty() && !reply.attachments.is_empty() {
+        MessageContent {
+            text: String::new(),
+            blocks: Vec::new(),
+            attachments: reply.attachments.clone(),
+        }
+    } else {
+        let mut content = crate::composer::content_of(&reply.text, fixtures);
+        content.attachments = reply.attachments.clone();
+        content
+    }
+}
+
 pub struct ThreadPanel {
     fixtures: Arc<Fixtures>,
     /// `(channel, root ts)` of the open thread.
@@ -277,6 +302,9 @@ pub struct ThreadPanel {
     cache_lru: Vec<(ChannelId, Ts)>,
     /// Unsent per-thread reply drafts keyed by `(channel, thread_ts)`.
     drafts: std::collections::HashMap<(ChannelId, Ts), String>,
+    /// Staged file attachments preserved per thread when a guard-canceled upload happened while
+    /// another thread (or no thread) was open.
+    draft_attachments: std::collections::HashMap<(ChannelId, Ts), Vec<PendingAttachment>>,
     /// Last draft text synced to (or merged from) Slack cloud per `(channel, thread_ts)`, used to
     /// suppress redundant `ThreadPanelEvent::SyncDraft` emissions when a draft is unchanged.
     synced_drafts: std::collections::HashMap<(ChannelId, Ts), String>,
@@ -318,6 +346,9 @@ pub struct ThreadPanel {
     /// Synthetic `(channel, thread_ts, optimistic_ts)` replies pushed locally by `reply()`, so
     /// `rollback_pending_reply` only removes an optimistic echo that was actually inserted.
     pending_optimistic: Vec<(ChannelId, Ts, Ts)>,
+    /// Pre-edit snapshot captured in `save_edit` immediately before `actions::apply_edit`,
+    /// consumed by `App::post_change_in` so canceling a secret guard restores the exact original.
+    pre_edit_backup: Option<(ChannelId, Ts, Message)>,
     /// Optional Block Kit callback for live `external_select` suggestions in threads.
     on_block_suggestions: Option<ThreadSuggestHandler>,
     /// Optional Block Kit callback for opening the Workflow Details dialog from threads.
@@ -356,12 +387,18 @@ impl ThreadPanel {
                             if let Some((channel, thread_ts)) = this.thread.clone() {
                                 let key = (channel.clone(), thread_ts.clone());
                                 this.drafts.remove(&key);
+                                this.draft_attachments.remove(&key);
                                 this.emit_draft_sync(key, String::new(), cx);
+                                this.reply_hint = false;
+                                let broadcast = this
+                                    .composer
+                                    .update(cx, |composer, cx| composer.take_also_send(cx));
                                 cx.emit(ThreadPanelEvent::ReplyWithFiles {
                                     channel,
                                     thread_ts,
                                     content: content.clone(),
                                     files: files.clone(),
+                                    broadcast,
                                 });
                             }
                         }
@@ -436,6 +473,7 @@ impl ThreadPanel {
                 cache: std::collections::HashMap::new(),
                 cache_lru: Vec::new(),
                 drafts: std::collections::HashMap::new(),
+                draft_attachments: std::collections::HashMap::new(),
                 synced_drafts: std::collections::HashMap::new(),
                 reply_hint: false,
                 editing: None,
@@ -455,6 +493,7 @@ impl ThreadPanel {
                 outbox: Vec::new(),
                 offline: false,
                 pending_optimistic: Vec::new(),
+                pre_edit_backup: None,
                 on_block_suggestions: None,
                 on_workflow_details: None,
                 on_call_refresh: None,
@@ -675,8 +714,9 @@ impl ThreadPanel {
         });
     }
 
-    /// Save the open thread's reply composer text into `self.drafts` and return
-    /// `Some((channel, thread_ts, text))` if it changed since the last cloud sync.
+    /// Save the open thread's reply composer text and staged attachments into `self.drafts` /
+    /// `self.draft_attachments` and return `Some((channel, thread_ts, text))` if text changed
+    /// since the last cloud sync.
     pub fn save_draft(&mut self, cx: &mut Context<Self>) -> Option<(ChannelId, Ts, String)> {
         let key = self.thread.clone()?;
         let text = self.composer.read(cx).text();
@@ -684,6 +724,12 @@ impl ThreadPanel {
             self.drafts.remove(&key);
         } else {
             self.drafts.insert(key.clone(), text.clone());
+        }
+        let attachments = self.composer.read(cx).attachments().to_vec();
+        if attachments.is_empty() {
+            self.draft_attachments.remove(&key);
+        } else {
+            self.draft_attachments.insert(key.clone(), attachments);
         }
         self.take_draft_sync(key, text)
     }
@@ -732,6 +778,7 @@ impl ThreadPanel {
     pub fn clear_composer(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if let Some(key) = self.thread.clone() {
             self.drafts.remove(&key);
+            self.draft_attachments.remove(&key);
             if let Some((channel, thread_ts, text)) = self.take_draft_sync(key, String::new()) {
                 self.defer_draft_sync(channel, thread_ts, text, cx);
             }
@@ -858,8 +905,13 @@ impl ThreadPanel {
                 self.defer_draft_sync(prev_channel, prev_thread_ts, prev_text, cx);
             }
             let next_draft = self.drafts.get(&key).cloned().unwrap_or_default();
-            self.composer
-                .update(cx, |composer, cx| composer.load_draft(&next_draft, cx));
+            let next_files = self.draft_attachments.remove(&key).unwrap_or_default();
+            self.composer.update(cx, |composer, cx| {
+                composer.load_draft(&next_draft, cx);
+                if !next_files.is_empty() {
+                    composer.restore_attachments(next_files, cx);
+                }
+            });
         }
         let prev_root = self.root.clone();
         let cached = self.cache.get(&key).cloned();
@@ -989,6 +1041,21 @@ impl ThreadPanel {
         self.drafts
             .get(&(channel.clone(), thread_ts.clone()))
             .cloned()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn message_for_test(&self, ts: &Ts) -> Option<Message> {
+        self.message_at(ts).map(|m| Message::clone(m))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn composer_attachments_for_test(&self, cx: &App) -> Vec<PendingAttachment> {
+        self.composer.read(cx).attachments().to_vec()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn save_edit_for_test(&mut self, content: MessageContent, cx: &mut Context<Self>) {
+        self.save_edit(content, cx);
     }
 
     /// Replace the open thread's messages (live mode: re-read from the store after it
@@ -1339,8 +1406,9 @@ impl ThreadPanel {
         false
     }
 
-    /// Undo a synthetic optimistic reply and put `text` back in the reply composer when a send
-    /// guard (secret warning or `@channel` confirmation) was cancelled.
+    /// Undo a synthetic optimistic reply and put `text` back in the reply composer (or saved
+    /// per-thread draft if another thread or no thread is open) when a send guard (secret warning
+    /// or `@channel` confirmation) was cancelled.
     pub fn rollback_pending_reply(
         &mut self,
         channel: &ChannelId,
@@ -1354,6 +1422,11 @@ impl ThreadPanel {
             .iter()
             .rposition(|(c, t, _)| c == channel && t == thread_ts)
             .map(|ix| self.pending_optimistic.remove(ix).2);
+        if !text.trim().is_empty() {
+            self.drafts.insert(key.clone(), text.to_owned());
+        } else {
+            self.drafts.remove(&key);
+        }
         if self.thread.as_ref() == Some(&key) {
             if let Some(opt_ts) = optimistic_ts
                 && let Some(pos) = self.replies.iter().rposition(|m| m.ts == opt_ts)
@@ -1363,14 +1436,6 @@ impl ThreadPanel {
                 let show_deleted = crate::preferences::display_prefs(cx).show_deleted_messages;
                 self.sync_list(show_deleted, false);
             }
-            if !text.trim().is_empty() {
-                self.drafts.insert(key.clone(), text.to_owned());
-            } else {
-                self.drafts.remove(&key);
-            }
-            if let Some((ch, ts, sync_text)) = self.take_draft_sync(key, text.to_owned()) {
-                self.defer_draft_sync(ch, ts, sync_text, cx);
-            }
             self.composer
                 .update(cx, |composer, cx| composer.load_draft(text, cx));
             cx.notify();
@@ -1379,6 +1444,40 @@ impl ThreadPanel {
             && let Some(pos) = cached_replies.iter().rposition(|m| m.ts == opt_ts)
         {
             cached_replies.remove(pos);
+        }
+        if let Some((ch, ts, sync_text)) = self.take_draft_sync(key, text.to_owned()) {
+            self.defer_draft_sync(ch, ts, sync_text, cx);
+        }
+    }
+
+    /// Drop tracked optimistic replies for `(channel, thread_ts)` so the subsequent SQLite
+    /// `set_thread` reload removes permanently failed optimistic echoes instead of preserving them.
+    pub fn discard_pending_optimistic(&mut self, channel: &ChannelId, thread_ts: &Ts) {
+        self.pending_optimistic
+            .retain(|(c, t, _)| !(c == channel && t == thread_ts));
+    }
+
+    /// Restore staged file attachments back into `(channel, thread_ts)`'s reply composer (or its
+    /// saved per-thread attachments if another thread or no thread is open) after a canceled
+    /// send guard during a thread file upload.
+    pub fn restore_reply_attachments(
+        &mut self,
+        channel: &ChannelId,
+        thread_ts: &Ts,
+        files: Vec<PendingAttachment>,
+        cx: &mut Context<Self>,
+    ) {
+        if files.is_empty() {
+            return;
+        }
+        let key = (channel.clone(), thread_ts.clone());
+        if self.thread.as_ref() == Some(&key) {
+            self.composer.update(cx, |composer, cx| {
+                composer.restore_attachments(files, cx);
+            });
+            cx.notify();
+        } else {
+            self.draft_attachments.insert(key, files);
         }
     }
 
@@ -1609,7 +1708,7 @@ impl ThreadPanel {
                 if let Some((channel, thread_ts)) = self.thread.clone()
                     && let Some(reply) = self.replies.iter().find(|m| m.ts == *ts)
                 {
-                    let content = crate::composer::content_of(&reply.text, &self.fixtures);
+                    let content = broadcast_content_of(reply, &self.fixtures);
                     cx.emit(ThreadPanelEvent::SendToChannel {
                         channel,
                         thread_ts,
@@ -1688,8 +1787,11 @@ impl ThreadPanel {
             return;
         };
         let me = self.fixtures.self_user.clone();
+        let channel = self.thread.as_ref().map(|(ch, _)| ch.clone());
         if let Some(message) = self.message_at_mut(&ts) {
+            let previous = message.clone();
             actions::apply_edit(message, &me, content.clone());
+            self.pre_edit_backup = channel.map(|ch| (ch, ts.clone(), previous));
             self.sync_cache();
             self.post(
                 MessageChange::Edit {
@@ -1701,6 +1803,59 @@ impl ThreadPanel {
         }
         self.invalidate_item_for_ts(&ts);
         cx.notify();
+    }
+
+    /// Consume the pre-edit snapshot captured in `save_edit` for `(channel, ts)`.
+    pub fn take_pre_edit(&mut self, channel: &ChannelId, ts: &Ts) -> Option<Message> {
+        if self
+            .pre_edit_backup
+            .as_ref()
+            .is_some_and(|(ch, msg_ts, _)| ch == channel && msg_ts == ts)
+        {
+            self.pre_edit_backup.take().map(|(_, _, msg)| msg)
+        } else {
+            None
+        }
+    }
+
+    /// Restore a message in-place in the open thread (or cached thread) after canceling an inline
+    /// edit confirmation dialog.
+    pub fn restore_message(
+        &mut self,
+        channel: &ChannelId,
+        message: Message,
+        cx: &mut Context<Self>,
+    ) {
+        let ts = message.ts.clone();
+        if self.thread.as_ref().is_some_and(|(ch, _)| ch == channel) {
+            if self.root.as_ref().is_some_and(|r| r.ts == ts) {
+                self.root = Some(Rc::new(message));
+                self.sync_cache();
+                self.invalidate_item_for_ts(&ts);
+                cx.notify();
+                return;
+            }
+            if let Some(slot) = self.replies.iter_mut().find(|r| r.ts == ts) {
+                *slot = Rc::new(message);
+                self.sync_cache();
+                self.invalidate_item_for_ts(&ts);
+                cx.notify();
+                return;
+            }
+        }
+        for ((ch, _), (cached_root, cached_replies)) in &mut self.cache {
+            if ch != channel {
+                continue;
+            }
+            if cached_root.as_ref().is_some_and(|r| r.ts == ts) {
+                *cached_root = Some(Rc::new(message));
+                return;
+            }
+            if let Some(slot) = cached_replies.iter_mut().find(|r| r.ts == ts) {
+                *slot = Rc::new(message);
+                return;
+            }
+        }
     }
 
     fn cancel_edit(&mut self, cx: &mut Context<Self>) {
@@ -1774,6 +1929,7 @@ impl ThreadPanel {
                 self.cache.remove(&key);
                 self.cache_lru.retain(|k| k != &key);
                 self.drafts.remove(&key);
+                self.draft_attachments.remove(&key);
                 self.emit_draft_sync(key, String::new(), cx);
             }
             self.composer
@@ -5061,5 +5217,376 @@ mod tests {
             "stale deferred SyncDraft('v1') must be suppressed after newer synchronous save_draft('v2'): {:?}",
             synced.borrow()
         );
+    }
+
+    /// Regression (Wave 23-2): `rollback_pending_reply` preserves the canceled reply draft in
+    /// `self.drafts` and emits a deferred `SyncDraft` even when the user switched to another
+    /// thread or closed the panel while the guard dialog was open; reopening restores it.
+    #[gpui::test]
+    fn rollback_pending_reply_preserves_draft_after_switching_or_closing(cx: &mut TestAppContext) {
+        use gpui_kit::base::Root;
+        use gpui_kit::gpui::BorrowAppContext as _;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+            cx.update_default_global::<crate::preferences::DisplayPrefs, _>(|_, _| {});
+        });
+
+        let fixtures = Arc::new(crate::fixtures::load());
+        let ch = ChannelId::from("C0ROLLBACK");
+        let root_a_ts = Ts::from("1700010000.000100");
+        let root_b_ts = Ts::from("1700010001.000100");
+        let me = fixtures.self_user.clone();
+        let root_a = Message {
+            channel: Some(ch.clone()),
+            ts: root_a_ts.clone(),
+            user: Some(me.clone()),
+            text: "root A".into(),
+            ..Default::default()
+        };
+        let root_b = Message {
+            channel: Some(ch.clone()),
+            ts: root_b_ts.clone(),
+            user: Some(me.clone()),
+            text: "root B".into(),
+            ..Default::default()
+        };
+
+        let panel_slot: Rc<RefCell<Option<Entity<ThreadPanel>>>> = Rc::new(RefCell::new(None));
+        let slot_in = panel_slot.clone();
+        let fx_in = fixtures.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let panel = ThreadPanel::new(fx_in, window, cx);
+            *slot_in.borrow_mut() = Some(panel.clone());
+            Root::new(panel, window, cx)
+        });
+        let panel = panel_slot.borrow_mut().take().expect("mounted ThreadPanel");
+
+        let synced: Rc<RefCell<Vec<(ChannelId, Ts, String)>>> = Rc::new(RefCell::new(Vec::new()));
+        let synced_in = synced.clone();
+        let _sub = vcx.update(|_, cx| {
+            cx.subscribe(&panel, move |_, event, _| {
+                if let ThreadPanelEvent::SyncDraft {
+                    channel,
+                    thread_ts,
+                    text,
+                } = event
+                {
+                    synced_in
+                        .borrow_mut()
+                        .push((channel.clone(), thread_ts.clone(), text.clone()));
+                }
+            })
+        });
+
+        // 1. Send reply on thread A, switch to thread B before canceling guard -> rollback must
+        //    remove cached optimistic reply, save draft in `drafts`, and emit deferred `SyncDraft`.
+        vcx.update(|_, cx| {
+            panel.update(cx, |p, cx| {
+                p.open(ch.clone(), root_a_ts.clone(), Some(root_a.clone()), cx);
+                p.set_thread(ch.clone(), root_a_ts.clone(), vec![root_a.clone()], cx);
+                p.reply(MessageContent::plain("ghp_switched_secret"), cx);
+                p.open(ch.clone(), root_b_ts.clone(), Some(root_b.clone()), cx);
+                p.set_thread(ch.clone(), root_b_ts.clone(), vec![root_b.clone()], cx);
+            });
+        });
+        vcx.run_until_parked();
+        synced.borrow_mut().clear();
+
+        vcx.update(|_, cx| {
+            panel.update(cx, |p, cx| {
+                p.rollback_pending_reply(&ch, &root_a_ts, "ghp_switched_secret", cx);
+                assert_eq!(
+                    p.drafts
+                        .get(&(ch.clone(), root_a_ts.clone()))
+                        .map(String::as_str),
+                    Some("ghp_switched_secret"),
+                    "rollback_pending_reply must preserve draft in self.drafts after switching threads"
+                );
+                assert_eq!(
+                    p.composer.read(cx).text(),
+                    "",
+                    "rolling back thread A must not overwrite thread B's active composer"
+                );
+                // Reopening thread A restores the draft and has no phantom optimistic reply.
+                p.open(ch.clone(), root_a_ts.clone(), Some(root_a.clone()), cx);
+                assert_eq!(p.composer.read(cx).text(), "ghp_switched_secret");
+                assert!(
+                    p.replies.is_empty(),
+                    "cached optimistic reply must have been removed on rollback"
+                );
+            });
+        });
+        vcx.run_until_parked();
+        assert!(
+            synced.borrow().iter().any(|(c, ts, text)| {
+                c == &ch && ts == &root_a_ts && text == "ghp_switched_secret"
+            }),
+            "rollback_pending_reply after thread switch must emit deferred SyncDraft: {:?}",
+            synced.borrow()
+        );
+        synced.borrow_mut().clear();
+
+        // 2. Close the thread panel (`thread = None`) before rolling back -> draft still saved and
+        //    synced, and restored when reopening.
+        vcx.update(|_, cx| {
+            panel.update(cx, |p, cx| {
+                p.reply(MessageContent::plain("ghp_closed_secret"), cx);
+                p.thread = None;
+                p.composer.update(cx, |c, cx| c.load_draft("", cx));
+                p.rollback_pending_reply(&ch, &root_a_ts, "ghp_closed_secret", cx);
+                assert_eq!(
+                    p.drafts
+                        .get(&(ch.clone(), root_a_ts.clone()))
+                        .map(String::as_str),
+                    Some("ghp_closed_secret"),
+                    "rollback_pending_reply must preserve draft when thread panel is closed"
+                );
+                p.open(ch.clone(), root_a_ts.clone(), Some(root_a.clone()), cx);
+                assert_eq!(p.composer.read(cx).text(), "ghp_closed_secret");
+            });
+        });
+        vcx.run_until_parked();
+        assert!(
+            synced.borrow().iter().any(|(c, ts, text)| {
+                c == &ch && ts == &root_a_ts && text == "ghp_closed_secret"
+            }),
+            "rollback_pending_reply while closed must emit deferred SyncDraft: {:?}",
+            synced.borrow()
+        );
+    }
+
+    /// Regression (Wave 23-2): `ReplyWithFiles` forwards `also_send` (`broadcast: true`), resets
+    /// the checkbox after submit, and `SendToChannel` preserves rich-text `blocks` and
+    /// `attachments` instead of discarding them.
+    #[gpui::test]
+    fn reply_with_files_broadcast_and_send_to_channel_preserves_rich_content(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::base::Root;
+        use gpui_kit::gpui::{BorrowAppContext as _, Modifiers};
+        use slackless_core::types::{Attachment, Block};
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+            cx.update_default_global::<crate::preferences::DisplayPrefs, _>(|_, _| {});
+        });
+
+        let fixtures = Arc::new(crate::fixtures::load());
+        let ch = fixtures.channels[0].id.clone();
+        let root_ts = Ts::from("1700020000.000100");
+        let reply_ts = Ts::from("1700020000.000200");
+        let me = fixtures.self_user.clone();
+        let rich_content = crate::composer::content_of("<u>underlined</u> *bold*", &fixtures);
+        let gif_attachment = Attachment {
+            fallback: Some("party.gif".into()),
+            image_url: Some("https://example.com/party.gif".into()),
+            ..Default::default()
+        };
+        let root = Message {
+            channel: Some(ch.clone()),
+            ts: root_ts.clone(),
+            user: Some(me.clone()),
+            text: "root".into(),
+            ..Default::default()
+        };
+        let rich_reply = Message {
+            channel: Some(ch.clone()),
+            ts: reply_ts.clone(),
+            thread_ts: Some(root_ts.clone()),
+            user: Some(me),
+            text: rich_content.text.clone(),
+            blocks: rich_content.blocks.clone(),
+            attachments: vec![gif_attachment.clone()],
+            ..Default::default()
+        };
+
+        let panel_slot: Rc<RefCell<Option<Entity<ThreadPanel>>>> = Rc::new(RefCell::new(None));
+        let slot_in = panel_slot.clone();
+        let fx_in = fixtures.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let panel = ThreadPanel::new(fx_in, window, cx);
+            *slot_in.borrow_mut() = Some(panel.clone());
+            Root::new(panel, window, cx)
+        });
+        let panel = panel_slot.borrow_mut().take().expect("mounted ThreadPanel");
+
+        let broadcasts: Rc<RefCell<Vec<bool>>> = Rc::new(RefCell::new(Vec::new()));
+        let sent_to_ch: Rc<RefCell<Vec<MessageContent>>> = Rc::new(RefCell::new(Vec::new()));
+        let bc_in = broadcasts.clone();
+        let stc_in = sent_to_ch.clone();
+        let _sub = vcx.update(|_, cx| {
+            cx.subscribe(&panel, move |_, event, _| match event {
+                ThreadPanelEvent::ReplyWithFiles { broadcast, .. } => {
+                    bc_in.borrow_mut().push(*broadcast);
+                }
+                ThreadPanelEvent::SendToChannel { content, .. } => {
+                    stc_in.borrow_mut().push(content.clone());
+                }
+                _ => {}
+            })
+        });
+
+        vcx.update(|window, cx| {
+            panel.update(cx, |p, cx| {
+                p.open(ch.clone(), root_ts.clone(), Some(root.clone()), cx);
+                p.set_thread(
+                    ch.clone(),
+                    root_ts.clone(),
+                    vec![root.clone(), rich_reply.clone()],
+                    cx,
+                );
+            });
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+        });
+
+        // 1. Tick "Also send to" checkbox, then submit files -> emits broadcast=true and resets box.
+        let also_pt = vcx
+            .debug_bounds("also-send")
+            .expect("also-send checkbox rendered in ThreadPanel")
+            .center();
+        vcx.simulate_click(also_pt, Modifiers::default());
+        vcx.run_until_parked();
+
+        let att = PendingAttachment {
+            id: 77,
+            filename: "report.pdf".into(),
+            bytes: b"pdf".to_vec(),
+            preview: None,
+        };
+        vcx.update(|_, cx| {
+            let composer = panel.read(cx).composer.clone();
+            composer.update(cx, |_, cx| {
+                cx.emit(ComposerEvent::SubmitWithFiles {
+                    content: Some(MessageContent::plain("file caption")),
+                    files: vec![att.clone()],
+                });
+            });
+            // Checkbox must be unticked now; a second upload submits with broadcast=false.
+            composer.update(cx, |_, cx| {
+                cx.emit(ComposerEvent::SubmitWithFiles {
+                    content: Some(MessageContent::plain("second file")),
+                    files: vec![att.clone()],
+                });
+            });
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            broadcasts.borrow().as_slice(),
+            &[true, false],
+            "first ReplyWithFiles must forward broadcast=true and reset checkbox for the next"
+        );
+
+        // 2. SendToChannel preserves reply.blocks (including underline) and reply.attachments.
+        vcx.update(|window, cx| {
+            panel.update(cx, |p, cx| {
+                p.run_action(&reply_ts, MessageAction::SendToChannel, window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        let emitted = sent_to_ch.borrow();
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(
+            emitted[0].blocks, rich_content.blocks,
+            "SendToChannel must preserve original rich_text blocks (including underline)"
+        );
+        assert!(
+            matches!(emitted[0].blocks.first(), Some(Block::RichText(_))),
+            "SendToChannel blocks must retain RichText"
+        );
+        assert_eq!(
+            emitted[0].attachments,
+            vec![gif_attachment],
+            "SendToChannel must preserve original reply attachments"
+        );
+    }
+
+    /// Regression (Wave 23R-3): switching threads persists staged attachments per thread
+    /// (including after `restore_reply_attachments`) and drops them once cleared.
+    #[gpui::test]
+    fn switching_threads_persists_staged_attachments(cx: &mut TestAppContext) {
+        use gpui_kit::base::Root;
+
+        cx.update(|cx| {
+            cx.set_global(crate::zoom::Zoom::default());
+            gpui_kit::init(cx);
+            crate::theme::init(cx);
+        });
+
+        let fixtures = Arc::new(crate::fixtures::load());
+        let ch = fixtures.channels[0].id.clone();
+        let me = fixtures.self_user.clone();
+        let ts_a = Ts::from("1700030000.000100");
+        let ts_b = Ts::from("1700030000.000200");
+        let root_a = Message {
+            channel: Some(ch.clone()),
+            ts: ts_a.clone(),
+            user: Some(me.clone()),
+            text: "thread A".into(),
+            ..Default::default()
+        };
+        let root_b = Message {
+            channel: Some(ch.clone()),
+            ts: ts_b.clone(),
+            user: Some(me),
+            text: "thread B".into(),
+            ..Default::default()
+        };
+
+        let panel_slot: Rc<RefCell<Option<Entity<ThreadPanel>>>> = Rc::new(RefCell::new(None));
+        let slot_in = panel_slot.clone();
+        let fx_in = fixtures.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let panel = ThreadPanel::new(fx_in, window, cx);
+            *slot_in.borrow_mut() = Some(panel.clone());
+            Root::new(panel, window, cx)
+        });
+        let panel = panel_slot.borrow_mut().take().expect("mounted ThreadPanel");
+
+        let att = PendingAttachment {
+            id: 42,
+            filename: "diagram.png".into(),
+            bytes: b"png".to_vec(),
+            preview: None,
+        };
+
+        vcx.update(|window, cx| {
+            panel.update(cx, |p, cx| {
+                p.open(ch.clone(), ts_a.clone(), Some(root_a.clone()), cx);
+                p.composer.update(cx, |c, cx| c.load_draft("draft A", cx));
+                p.restore_reply_attachments(&ch, &ts_a, vec![att.clone()], cx);
+                assert_eq!(p.composer.read(cx).attachments().len(), 1);
+
+                // Switch to thread B -> B starts clean, A's staged file is saved.
+                p.open(ch.clone(), ts_b.clone(), Some(root_b.clone()), cx);
+                assert!(p.composer.read(cx).attachments().is_empty());
+                assert_eq!(p.composer.read(cx).text(), "");
+
+                // Switch back to thread A -> staged file and draft text both return.
+                p.open(ch.clone(), ts_a.clone(), Some(root_a.clone()), cx);
+                assert_eq!(p.composer.read(cx).text(), "draft A");
+                let restored = p.composer.read(cx).attachments();
+                assert_eq!(
+                    restored.len(),
+                    1,
+                    "returning to thread A must restore its staged file attachment"
+                );
+                assert_eq!(restored[0].filename, "diagram.png");
+
+                // Clearing the composer removes A's staged attachment across further switches.
+                p.clear_composer(window, cx);
+                p.open(ch.clone(), ts_b.clone(), Some(root_b), cx);
+                p.open(ch.clone(), ts_a.clone(), Some(root_a), cx);
+                assert!(
+                    p.composer.read(cx).attachments().is_empty(),
+                    "cleared staged attachments must stay empty after switching back"
+                );
+            });
+        });
     }
 }

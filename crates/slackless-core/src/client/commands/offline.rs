@@ -15,6 +15,19 @@ const OUTBOX_RETRY_INITIAL: Duration = Duration::from_secs(5);
 /// Ceiling of the automatic outbox re-flush backoff.
 const OUTBOX_RETRY_MAX: Duration = Duration::from_secs(5 * 60);
 
+/// Bounded backoff delays for automatic re-flush of online-parked `offline_queue` mutations.
+pub(in crate::client) const OFFLINE_RETRY_DELAYS: [Duration; 4] = [
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+    Duration::from_secs(30),
+];
+
+/// Returns the backoff delay for `attempt` (0-indexed), or `None` once max retries are exhausted.
+pub(in crate::client) fn offline_retry_delay(attempt: usize) -> Option<Duration> {
+    OFFLINE_RETRY_DELAYS.get(attempt).copied()
+}
+
 /// The next re-flush backoff: double the previous delay, capped at [`OUTBOX_RETRY_MAX`].
 pub(in crate::client) fn next_outbox_retry_delay(prev: Duration) -> Duration {
     prev.saturating_mul(2).min(OUTBOX_RETRY_MAX)
@@ -25,7 +38,11 @@ pub(in crate::client) fn next_outbox_retry_delay(prev: Duration) -> Duration {
 /// overlapping flushes never pile up retries. A timer that fires while offline still runs its
 /// pass: the HTTP API is independent of the websocket, and a failure just backs off further.
 #[derive(Clone, Default)]
-pub(in crate::client) struct OutboxRetry(Arc<Mutex<RetryState>>);
+pub(in crate::client) struct OutboxRetry {
+    inner: Arc<Mutex<RetryState>>,
+    /// Linked `offline_queue` retry scheduler reset alongside `OutboxRetry::reset` on reconnect.
+    offline_retry: Option<OfflineQueueRetry>,
+}
 
 struct RetryState {
     /// Backoff of the next retry; starts at [`OUTBOX_RETRY_INITIAL`].
@@ -55,6 +72,14 @@ impl Default for RetryState {
 }
 
 impl OutboxRetry {
+    /// Creates an [`OutboxRetry`] whose [`Self::reset`] also resets `offline_retry` on reconnect.
+    pub(in crate::client) fn with_offline_retry(offline_retry: OfflineQueueRetry) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(RetryState::default())),
+            offline_retry: Some(offline_retry),
+        }
+    }
+
     /// Current schedule generation, captured before a flush pass snapshots pending items.
     fn generation(&self) -> u64 {
         self.lock().generation
@@ -107,11 +132,16 @@ impl OutboxRetry {
     /// Cancels the pending re-flush and resets the backoff (a drained queue, or `Connected`,
     /// which flushes at once).
     pub(in crate::client) fn reset(&self) {
-        let mut state = self.lock();
-        state.generation = state.generation.wrapping_add(1);
-        state.timer_gen = state.timer_gen.wrapping_add(1);
-        state.delay = OUTBOX_RETRY_INITIAL;
-        state.abort_pending();
+        {
+            let mut state = self.lock();
+            state.generation = state.generation.wrapping_add(1);
+            state.timer_gen = state.timer_gen.wrapping_add(1);
+            state.delay = OUTBOX_RETRY_INITIAL;
+            state.abort_pending();
+        }
+        if let Some(ref offline_retry) = self.offline_retry {
+            offline_retry.on_connected();
+        }
     }
 
     /// Like [`Self::reset`], but keeps any retry timer armed *after* `expected_generation`
@@ -127,8 +157,383 @@ impl OutboxRetry {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, RetryState> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl OfflineQueueRetry {
+    /// Whether the workspace session is currently considered connected.
+    pub(in crate::client) fn is_connected(&self) -> bool {
+        self.lock().connected
+    }
+
+    /// Current schedule generation, captured before a flush or prune pass.
+    pub(super) fn generation(&self) -> u64 {
+        self.lock().generation
+    }
+
+    fn has_retries_remaining(&self) -> bool {
+        self.lock().attempt < OFFLINE_RETRY_DELAYS.len()
+    }
+
+    /// Updates connection state; going disconnected cancels any pending retry timer and resets
+    /// backoff attempts so retries wait for the next reconnect flush.
+    pub(in crate::client) fn set_connected(&self, connected: bool) {
+        let mut state = self.lock();
+        state.connected = connected;
+        if !connected {
+            state.generation = state.generation.wrapping_add(1);
+            state.timer_gen = state.timer_gen.wrapping_add(1);
+            state.attempt = 0;
+            state.abort_pending();
+        }
+    }
+
+    /// Called on RTM `Connected`: marks connected, cancels any stale retry timer (since reconnect
+    /// flushes `offline_queue` immediately), and resets the backoff budget.
+    pub(in crate::client) fn on_connected(&self) {
+        let mut state = self.lock();
+        state.connected = true;
+        state.generation = state.generation.wrapping_add(1);
+        state.timer_gen = state.timer_gen.wrapping_add(1);
+        state.attempt = 0;
+        state.abort_pending();
+    }
+
+    /// Cancels any pending retry timer and resets the backoff budget.
+    pub(in crate::client) fn reset(&self) {
+        let mut state = self.lock();
+        state.generation = state.generation.wrapping_add(1);
+        state.timer_gen = state.timer_gen.wrapping_add(1);
+        state.attempt = 0;
+        state.abort_pending();
+    }
+
+    /// Like [`Self::reset`], but keeps any retry timer armed *after* `expected_generation`.
+    pub(super) fn reset_if_unchanged(&self, expected_generation: u64) {
+        let mut state = self.lock();
+        if state.generation == expected_generation {
+            state.generation = state.generation.wrapping_add(1);
+            state.timer_gen = state.timer_gen.wrapping_add(1);
+            state.attempt = 0;
+            state.abort_pending();
+        }
+    }
+
+    /// Arms a re-flush timer when connected if one is not already pending (without extending or
+    /// superseding an already-armed timer). If a prior burst exhausted its retry budget, a newly
+    /// parked mutation starts a fresh retry cycle.
+    pub(super) fn ensure_scheduled<B: Backend>(&self, flush: OfflineQueueFlush<B>) {
+        let mut state = self.lock();
+        if !state.connected {
+            return;
+        }
+        if state.pending.is_some() {
+            state.generation = state.generation.wrapping_add(1);
+            return;
+        }
+        if state.attempt >= OFFLINE_RETRY_DELAYS.len() {
+            state.attempt = 0;
+        }
+        let _ = self.schedule_locked(&mut state, flush);
+    }
+
+    fn schedule<B: Backend>(&self, flush: OfflineQueueFlush<B>) -> bool {
+        let mut state = self.lock();
+        if !state.connected {
+            return false;
+        }
+        self.schedule_locked(&mut state, flush)
+    }
+
+    fn schedule_locked<B: Backend>(
+        &self,
+        state: &mut OfflineRetryState,
+        flush: OfflineQueueFlush<B>,
+    ) -> bool {
+        let Some(delay) = offline_retry_delay(state.attempt) else {
+            return false;
+        };
+        state.generation = state.generation.wrapping_add(1);
+        state.timer_gen = state.timer_gen.wrapping_add(1);
+        let my_timer_gen = state.timer_gen;
+        state.attempt += 1;
+        state.abort_pending();
+        let retry = self.clone();
+        let tasks = flush.tasks.clone();
+        state.pending = tasks.spawn(async move {
+            tokio::time::sleep(delay).await;
+            {
+                let mut st = retry.lock();
+                if st.timer_gen != my_timer_gen {
+                    return;
+                }
+                st.pending = None;
+                if !st.connected {
+                    return;
+                }
+            }
+            flush.run().await;
+        });
+        state.pending.is_some()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, OfflineRetryState> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    #[cfg(test)]
+    pub(in crate::client) fn has_pending(&self) -> bool {
+        self.lock().pending.is_some()
+    }
+}
+
+/// Serialized FIFO auto-retry flush pass for online-parked `offline_queue` mutations.
+#[derive(Clone)]
+pub(super) struct OfflineQueueFlush<B: Backend> {
+    pub ctx: TaskCtx<B>,
+    stealth_mode: Arc<AtomicBool>,
+    offline_flush_lock: Arc<tokio::sync::Mutex<()>>,
+    sections_order: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
+    pub retry: OfflineQueueRetry,
+    tasks: TaskTracker,
+}
+
+impl<B: Backend> OfflineQueueFlush<B> {
+    async fn run(&self) {
+        if !self.retry.is_connected() {
+            return;
+        }
+        let generation = self.retry.generation();
+        let outcome = {
+            let _guard = self.offline_flush_lock.lock().await;
+            if !self.retry.is_connected() {
+                return;
+            }
+            let ws = self.ctx.workspace.clone();
+            match with_store(&self.ctx.store, move |s| s.list_offline(&ws)).await {
+                Ok(rows) => {
+                    let pending: Vec<(i64, QueuedMutation)> = rows
+                        .into_iter()
+                        .filter_map(|(id, payload)| {
+                            serde_json::from_str::<QueuedMutation>(&payload)
+                                .ok()
+                                .map(|m| (id, m))
+                        })
+                        .collect();
+                    if pending.is_empty() {
+                        Flush::Proceed
+                    } else {
+                        let will_retry_transient = self.retry.has_retries_remaining();
+                        Self::run_auto_retry_batch(
+                            &self.ctx,
+                            &self.stealth_mode,
+                            &self.sections_order,
+                            pending,
+                            will_retry_transient,
+                        )
+                        .await
+                    }
+                }
+                Err(CoreError::Cancelled) => Flush::Stop,
+                Err(err) => {
+                    tracing::warn!(%err, "failed to load offline_queue for automatic retry");
+                    Flush::RetryLater
+                }
+            }
+        };
+        match outcome {
+            Flush::Proceed => self.retry.reset_if_unchanged(generation),
+            Flush::RetryLater => {
+                let _ = self.retry.schedule(self.clone());
+            }
+            Flush::Stop => {}
+        }
+    }
+
+    async fn run_auto_retry_batch(
+        ctx: &TaskCtx<B>,
+        stealth_mode: &AtomicBool,
+        sections_order: &Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+        pending: Vec<(i64, QueuedMutation)>,
+        will_retry_transient: bool,
+    ) -> Flush {
+        let mut outcome = Flush::Proceed;
+        let mut any_progressed = false;
+        for (id, mutation) in pending {
+            let summary = mutation.summary();
+            let _sections_done = if matches!(
+                mutation,
+                QueuedMutation::MarkRead { .. } | QueuedMutation::MarkUnread { .. }
+            ) {
+                let (done, finished) = tokio::sync::oneshot::channel::<()>();
+                let previous = {
+                    sections_order
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .replace(finished)
+                };
+                if let Some(previous) = previous {
+                    let _ = previous.await;
+                }
+                Some(done)
+            } else {
+                None
+            };
+            if id > 0 {
+                let ws = ctx.workspace.clone();
+                match with_store(&ctx.store, move |s| s.offline_exists(&ws, id)).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        any_progressed = true;
+                        continue;
+                    }
+                    Err(CoreError::Cancelled) => {
+                        outcome = Flush::Stop;
+                        break;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            id,
+                            %err,
+                            "failed to verify offline mutation existence before auto-retry"
+                        );
+                        outcome = Flush::RetryLater;
+                        break;
+                    }
+                }
+            }
+            match Core::execute_queued_mutation(ctx, stealth_mode, mutation).await {
+                Ok(()) => {
+                    if id > 0 {
+                        let ws = ctx.workspace.clone();
+                        match with_store(&ctx.store, move |s| s.delete_offline(&ws, id)).await {
+                            Ok(()) => any_progressed = true,
+                            Err(err) => {
+                                tracing::warn!(
+                                    id,
+                                    %err,
+                                    "failed to delete auto-flushed offline mutation"
+                                );
+                            }
+                        }
+                    } else {
+                        any_progressed = true;
+                    }
+                }
+                Err(CoreError::Api(ApiError::AuthExpired(code))) => {
+                    ctx.events.emit(Event::AuthExpired(code));
+                    outcome = Flush::Stop;
+                    break;
+                }
+                Err(CoreError::Cancelled) => {
+                    outcome = Flush::Stop;
+                    break;
+                }
+                Err(CoreError::Api(ref err)) if is_transient_send_error(err) => {
+                    if will_retry_transient {
+                        tracing::info!(
+                            id,
+                            %err,
+                            "offline_queue auto-retry failed transiently; backing off"
+                        );
+                        outcome = Flush::RetryLater;
+                    } else {
+                        tracing::warn!(
+                            id,
+                            %err,
+                            "offline_queue auto-retry exhausted max attempts"
+                        );
+                        ctx.events
+                            .emit(Event::OfflineMutationFailed(FailedMutation {
+                                id,
+                                summary,
+                                error: err.to_string(),
+                            }));
+                        outcome = Flush::Stop;
+                    }
+                    break;
+                }
+                Err(err) => {
+                    ctx.events
+                        .emit(Event::OfflineMutationFailed(FailedMutation {
+                            id,
+                            summary,
+                            error: err.to_string(),
+                        }));
+                }
+            }
+        }
+        let ws = ctx.workspace.clone();
+        if let Ok(remaining) =
+            with_store(&ctx.store, move |s| count_valid_offline_mutations(s, &ws)).await
+        {
+            if remaining == 0 {
+                ctx.events.emit(Event::OfflineQueueChanged(0));
+                if outcome == Flush::RetryLater {
+                    outcome = Flush::Proceed;
+                }
+            } else if any_progressed || outcome == Flush::Stop {
+                ctx.events.emit(Event::OfflineQueueChanged(remaining));
+            }
+        }
+        outcome
+    }
+}
+
+/// Counts valid persisted [`QueuedMutation`] rows in SQLite `offline_queue` for `ws` (ignoring
+/// corrupt or legacy non-mutation rows).
+pub(super) fn count_valid_offline_mutations(
+    store: &Store,
+    ws: &TeamId,
+) -> crate::store::Result<usize> {
+    Ok(store
+        .list_offline(ws)?
+        .into_iter()
+        .filter(|(_, payload)| serde_json::from_str::<QueuedMutation>(payload).is_ok())
+        .count())
+}
+
+const MESSAGE_MUTATION_LATEST_PRUNE_THRESHOLD: usize = 256;
+
+/// Advances the monotonic message-mutation sequence for every variant in `superseded_variants`
+/// targeting `(channel, ts)` so an older in-flight mutation that fails transiently never parks a
+/// stale overwrite behind a newer edit, pin change, or delete.
+pub(super) fn record_message_mutation_seq(
+    seq_counter: &AtomicU64,
+    latest: &Mutex<HashMap<MessageMutationKey, u64>>,
+    channel: &ChannelId,
+    ts: &Ts,
+    superseded_variants: &[&'static str],
+) -> u64 {
+    let seq = seq_counter.fetch_add(1, Ordering::AcqRel) + 1;
+    let mut map = latest.lock().unwrap_or_else(PoisonError::into_inner);
+    for &variant in superseded_variants {
+        map.insert((channel.clone(), ts.clone(), variant), seq);
+    }
+    if map.len() > MESSAGE_MUTATION_LATEST_PRUNE_THRESHOLD {
+        map.retain(|_, recorded| {
+            seq.saturating_sub(*recorded) < MESSAGE_MUTATION_LATEST_PRUNE_THRESHOLD as u64
+        });
+    }
+    seq
+}
+
+/// Returns `true` if a strictly newer mutation targeting `(channel, ts)` superseded `variant`
+/// after `my_seq` was issued.
+pub(super) fn is_message_mutation_superseded(
+    latest: &Mutex<HashMap<MessageMutationKey, u64>>,
+    channel: &ChannelId,
+    ts: &Ts,
+    variant: &'static str,
+    my_seq: u64,
+) -> bool {
+    latest
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&(channel.clone(), ts.clone(), variant))
+        .copied()
+        .is_some_and(|cur| cur > my_seq)
 }
 
 impl RetryState {
@@ -342,12 +747,32 @@ pub(super) fn has_active_outbox_reaction(
     }))
 }
 
-/// Read marker persisted in SQLite `offline_queue` until flushed on reconnect (sends and
-/// reactions queue in the outbox instead; see [`migrate_legacy_offline_sends`]).
+/// Offline mutations persisted in SQLite `offline_queue` until flushed on reconnect (sends and
+/// reactions queue in the durable outbox instead; see [`migrate_legacy_offline_sends`]).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(in crate::client) enum QueuedMutation {
-    MarkRead { channel: ChannelId, ts: Ts },
-    MarkUnread { channel: ChannelId, ts: Ts },
+    MarkRead {
+        channel: ChannelId,
+        ts: Ts,
+    },
+    MarkUnread {
+        channel: ChannelId,
+        ts: Ts,
+    },
+    EditMessage {
+        channel: ChannelId,
+        ts: Ts,
+        content: crate::api::MessageContent,
+    },
+    DeleteMessage {
+        channel: ChannelId,
+        ts: Ts,
+    },
+    SetPinned {
+        channel: ChannelId,
+        ts: Ts,
+        pinned: bool,
+    },
 }
 
 impl QueuedMutation {
@@ -364,7 +789,63 @@ impl QueuedMutation {
                 channel: channel.clone(),
                 ts: ts.clone(),
             }),
+            MessagingCommand::EditMessage {
+                channel,
+                ts,
+                content,
+            } => Some(Self::EditMessage {
+                channel: channel.clone(),
+                ts: ts.clone(),
+                content: content.clone(),
+            }),
+            MessagingCommand::DeleteMessage { channel, ts } => Some(Self::DeleteMessage {
+                channel: channel.clone(),
+                ts: ts.clone(),
+            }),
+            MessagingCommand::SetPinned {
+                channel,
+                ts,
+                pinned,
+            } => Some(Self::SetPinned {
+                channel: channel.clone(),
+                ts: ts.clone(),
+                pinned: *pinned,
+            }),
             _ => None,
+        }
+    }
+
+    /// Returns `(channel, ts, superseded_variant_names)` for message-targeted mutations so
+    /// enqueuing or completing a newer one prunes obsolete earlier entries for the same message.
+    pub(super) fn superseded_message_variants(
+        &self,
+    ) -> Option<(&ChannelId, &Ts, &'static [&'static str])> {
+        match self {
+            Self::EditMessage { channel, ts, .. } => Some((channel, ts, &["EditMessage"])),
+            Self::SetPinned { channel, ts, .. } => Some((channel, ts, &["SetPinned"])),
+            Self::DeleteMessage { channel, ts } => {
+                Some((channel, ts, &["EditMessage", "SetPinned", "DeleteMessage"]))
+            }
+            Self::MarkRead { .. } | Self::MarkUnread { .. } => None,
+        }
+    }
+
+    fn variant_name(&self) -> &'static str {
+        match self {
+            Self::MarkRead { .. } => "MarkRead",
+            Self::MarkUnread { .. } => "MarkUnread",
+            Self::EditMessage { .. } => "EditMessage",
+            Self::DeleteMessage { .. } => "DeleteMessage",
+            Self::SetPinned { .. } => "SetPinned",
+        }
+    }
+
+    fn message_target(&self) -> Option<(&ChannelId, &Ts)> {
+        match self {
+            Self::EditMessage { channel, ts, .. }
+            | Self::DeleteMessage { channel, ts }
+            | Self::SetPinned { channel, ts, .. } => Some((channel, ts)),
+            Self::MarkRead { .. } | Self::MarkUnread { .. } => None,
         }
     }
 
@@ -372,6 +853,17 @@ impl QueuedMutation {
         match self {
             Self::MarkRead { channel, .. } => format!("Mark read ({channel})"),
             Self::MarkUnread { channel, .. } => format!("Mark unread ({channel})"),
+            Self::EditMessage { channel, .. } => format!("Edit message ({channel})"),
+            Self::DeleteMessage { channel, .. } => format!("Delete message ({channel})"),
+            Self::SetPinned {
+                channel, pinned, ..
+            } => {
+                if *pinned {
+                    format!("Pin message ({channel})")
+                } else {
+                    format!("Unpin message ({channel})")
+                }
+            }
         }
     }
 }
@@ -779,6 +1271,7 @@ impl<B: Backend> Core<B> {
         if !self.is_offline {
             return false;
         }
+        self.offline_retry.set_connected(false);
         if let Some((channel, thread_ts, payload)) = outbox_entry_from_command(command) {
             let ctx = self.ctx();
             if let Err(err) = enqueue_outbox_with_ctx(&ctx, channel, thread_ts, payload, None).await
@@ -790,50 +1283,87 @@ impl<B: Backend> Core<B> {
             return true;
         }
         if let Some(mutation) = QueuedMutation::from_command(command) {
+            let read_marker_channel = match &mutation {
+                QueuedMutation::MarkRead { channel, .. }
+                | QueuedMutation::MarkUnread { channel, .. } => Some(channel.clone()),
+                QueuedMutation::EditMessage { .. }
+                | QueuedMutation::DeleteMessage { .. }
+                | QueuedMutation::SetPinned { .. } => None,
+            };
             // Defense-in-depth: never persist read receipts while Stealth Mode is enabled.
-            if self.stealth_mode.load(Ordering::Relaxed)
-                && matches!(
-                    mutation,
-                    QueuedMutation::MarkRead { .. } | QueuedMutation::MarkUnread { .. }
-                )
-            {
+            if read_marker_channel.is_some() && self.stealth_mode.load(Ordering::Relaxed) {
                 return true;
             }
-            let channel = match &mutation {
-                QueuedMutation::MarkRead { channel, .. }
-                | QueuedMutation::MarkUnread { channel, .. } => channel.clone(),
-            };
-            // Bump per-channel read-cursor sequence before writing to SQLite so any
-            // already-in-flight online `conversations.mark` sees `is_superseded` and does not
-            // overwrite or prune this newer offline read marker.
-            let seq = self.mark_read_seq.fetch_add(1, Ordering::AcqRel) + 1;
-            {
-                self.mark_read_latest
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(channel.clone(), seq);
+            if let Some(ref channel) = read_marker_channel {
+                // Bump per-channel read-cursor sequence before writing to SQLite so any
+                // already-in-flight online `conversations.mark` sees `is_superseded` and does not
+                // overwrite or prune this newer offline read marker.
+                let seq = self.mark_read_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                {
+                    self.mark_read_latest
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(channel.clone(), seq);
+                }
+                self.offline_queue.retain(|(_, existing)| match existing {
+                    QueuedMutation::MarkRead { channel: ch, .. }
+                    | QueuedMutation::MarkUnread { channel: ch, .. } => ch != channel,
+                    QueuedMutation::EditMessage { .. }
+                    | QueuedMutation::DeleteMessage { .. }
+                    | QueuedMutation::SetPinned { .. } => true,
+                });
             }
-            self.offline_queue.retain(|(_, existing)| match existing {
-                QueuedMutation::MarkRead { channel: ch, .. }
-                | QueuedMutation::MarkUnread { channel: ch, .. } => ch != &channel,
-            });
+            let message_prune_target =
+                mutation
+                    .superseded_message_variants()
+                    .map(|(ch, ts, variants)| {
+                        let _ = record_message_mutation_seq(
+                            &self.message_mutation_seq,
+                            &self.message_mutation_latest,
+                            ch,
+                            ts,
+                            variants,
+                        );
+                        self.offline_queue.retain(|(_, existing)| {
+                            !(existing.message_target() == Some((ch, ts))
+                                && variants.contains(&existing.variant_name()))
+                        });
+                        (ch.clone(), ts.clone(), variants)
+                    });
             let payload = serde_json::to_string(&mutation).unwrap_or_default();
             let ws = self.workspace.clone();
-            let ch_db = channel.clone();
-            let id = match with_store(&self.store, move |s| {
-                s.replace_offline_read_marker_for_channel(&ws, &ch_db, &payload)
+            let (id, live_ids, persisted_count) = match with_store(&self.store, move |s| {
+                let id = if let Some(ch_db) = read_marker_channel {
+                    s.replace_offline_read_marker_for_channel(&ws, &ch_db, &payload)?
+                } else if let Some((ch_db, ts_db, variants)) = message_prune_target {
+                    s.replace_offline_message_mutation(&ws, &ch_db, &ts_db, variants, &payload)?
+                } else {
+                    s.enqueue_offline(&ws, &payload)?
+                };
+                let rows = s.list_offline(&ws)?;
+                let live_ids: HashSet<i64> = rows.iter().map(|(row_id, _)| *row_id).collect();
+                let count = rows
+                    .into_iter()
+                    .filter(|(_, p)| serde_json::from_str::<QueuedMutation>(p).is_ok())
+                    .count();
+                Ok((id, Some(live_ids), count))
             })
             .await
             {
-                Ok(id) => id,
+                Ok(res) => res,
                 Err(err) => {
                     tracing::warn!(%err, "failed to persist offline mutation");
-                    0
+                    (0, None, 0)
                 }
             };
+            if let Some(live_ids) = live_ids {
+                self.offline_queue
+                    .retain(|(row_id, _)| *row_id <= 0 || live_ids.contains(row_id));
+            }
             self.offline_queue.push_back((id, mutation));
-            self.events
-                .emit(Event::OfflineQueueChanged(self.offline_queue.len()));
+            self.events.emit(Event::OfflineQueueChanged(
+                persisted_count.max(self.offline_queue.len()),
+            ));
             return true;
         }
         false
@@ -858,6 +1388,17 @@ impl<B: Backend> Core<B> {
             retry: self.outbox_retry.clone(),
             tasks: self.tasks.clone(),
             delivered_ids: Arc::clone(&self.outbox_delivered_ids),
+        }
+    }
+
+    pub(super) fn offline_queue_flush(&self) -> OfflineQueueFlush<B> {
+        OfflineQueueFlush {
+            ctx: self.ctx(),
+            stealth_mode: Arc::clone(&self.stealth_mode),
+            offline_flush_lock: Arc::clone(&self.offline_flush_lock),
+            sections_order: Arc::clone(&self.sections_order),
+            retry: self.offline_retry.clone(),
+            tasks: self.tasks.clone(),
         }
     }
 
@@ -991,23 +1532,35 @@ impl<B: Backend> Core<B> {
 
     pub(super) async fn retry_offline_mutation(&mut self, id: i64) {
         let ws = self.workspace.clone();
-        let rows = match with_store(&self.store, move |s| s.list_offline(&ws)).await {
-            Ok(rows) => rows,
+        let (found, persisted_count) = match with_store(&self.store, move |s| {
+            let rows = s.list_offline(&ws)?;
+            let mut found = None;
+            let mut persisted_count = 0usize;
+            for (row_id, payload) in rows {
+                if let Ok(mutation) = serde_json::from_str::<QueuedMutation>(&payload) {
+                    persisted_count += 1;
+                    if row_id == id {
+                        found = Some(mutation);
+                    }
+                }
+            }
+            Ok((found, persisted_count))
+        })
+        .await
+        {
+            Ok(res) => res,
             Err(err) => {
                 tracing::warn!(%err, "failed to read offline queue for retry");
                 return;
             }
         };
-        let found = rows
-            .into_iter()
-            .find(|(row_id, _)| *row_id == id)
-            .and_then(|(_, payload)| serde_json::from_str::<QueuedMutation>(&payload).ok());
         if let Some(mutation) = found {
             if self.is_offline {
                 if !self.offline_queue.iter().any(|(row_id, _)| *row_id == id) {
                     self.offline_queue.push_back((id, mutation));
-                    self.events
-                        .emit(Event::OfflineQueueChanged(self.offline_queue.len()));
+                    self.events.emit(Event::OfflineQueueChanged(
+                        persisted_count.max(self.offline_queue.len()),
+                    ));
                 }
             } else {
                 self.flush_queued_mutation(id, mutation);
@@ -1020,11 +1573,7 @@ impl<B: Backend> Core<B> {
         let ws = self.workspace.clone();
         let remaining = match with_store(&self.store, move |s| {
             s.delete_offline(&ws, id)?;
-            let rows = s.list_offline(&ws)?;
-            Ok(rows
-                .into_iter()
-                .filter(|(_, payload)| serde_json::from_str::<QueuedMutation>(payload).is_ok())
-                .count())
+            count_valid_offline_mutations(s, &ws)
         })
         .await
         {
@@ -1034,6 +1583,9 @@ impl<B: Backend> Core<B> {
                 self.offline_queue.len()
             }
         };
+        if remaining == 0 {
+            self.offline_retry.reset();
+        }
         self.events.emit(Event::OfflineQueueChanged(remaining));
     }
 
@@ -1192,32 +1744,89 @@ impl<B: Backend> Core<B> {
         stealth_mode: &AtomicBool,
         mutation: QueuedMutation,
     ) -> Result<(), CoreError> {
-        let (channel, ts, allow_rewind) = match mutation {
-            QueuedMutation::MarkRead { channel, ts } => (channel, ts, false),
-            QueuedMutation::MarkUnread { channel, ts } => (channel, ts, true),
-        };
-        // Never leak read receipts if Stealth Mode was enabled while queued.
-        if stealth_mode.load(Ordering::Relaxed) {
-            tracing::debug!(%channel, "suppressing queued MarkRead under Stealth Mode");
-            return Ok(());
-        }
-        if !allow_rewind {
-            // A newer cursor already in the store (another device read further while this one was
-            // offline) wins: replaying this older mark would make the conversation unread again
-            // everywhere.
-            let ws = ctx.workspace.clone();
-            let target = channel.clone();
-            let stored = with_store(&ctx.store, move |s| s.conversation(&ws, &target)).await?;
-            if stored
-                .and_then(|conv| conv.last_read)
-                .is_some_and(|last_read| last_read > ts)
-            {
-                tracing::debug!(%channel, %ts, "skipping stale queued MarkRead");
-                return Ok(());
+        match mutation {
+            QueuedMutation::MarkRead { channel, ts } => {
+                // Never leak read receipts if Stealth Mode was enabled while queued.
+                if stealth_mode.load(Ordering::Relaxed) {
+                    tracing::debug!(%channel, "suppressing queued MarkRead under Stealth Mode");
+                    return Ok(());
+                }
+                // A newer cursor already in the store (another device read further while this one was
+                // offline) wins: replaying this older mark would make the conversation unread again
+                // everywhere.
+                let ws = ctx.workspace.clone();
+                let target = channel.clone();
+                let stored = with_store(&ctx.store, move |s| s.conversation(&ws, &target)).await?;
+                if stored
+                    .and_then(|conv| conv.last_read)
+                    .is_some_and(|last_read| last_read > ts)
+                {
+                    tracing::debug!(%channel, %ts, "skipping stale queued MarkRead");
+                    return Ok(());
+                }
+                mark_read_and_store(ctx, channel, ts, false).await?;
+                Ok(())
+            }
+            QueuedMutation::MarkUnread { channel, ts } => {
+                // Never leak read receipts if Stealth Mode was enabled while queued.
+                if stealth_mode.load(Ordering::Relaxed) {
+                    tracing::debug!(%channel, "suppressing queued MarkUnread under Stealth Mode");
+                    return Ok(());
+                }
+                mark_read_and_store(ctx, channel, ts, true).await?;
+                Ok(())
+            }
+            QueuedMutation::EditMessage {
+                channel,
+                ts,
+                content,
+            } => {
+                ctx.backend.update_message(channel, ts, content).await?;
+                Ok(())
+            }
+            QueuedMutation::DeleteMessage { channel, ts } => {
+                match ctx.backend.delete_message(channel, ts).await {
+                    Ok(()) => Ok(()),
+                    // Idempotent retry: Slack returns `message_not_found` if an earlier attempt
+                    // already deleted the message before the connection dropped.
+                    Err(ApiError::Slack(ref code)) if code == "message_not_found" => Ok(()),
+                    Err(err) => Err(err.into()),
+                }
+            }
+            QueuedMutation::SetPinned {
+                channel,
+                ts,
+                pinned,
+            } => {
+                match ctx.backend.set_pinned(channel.clone(), ts, pinned).await {
+                    Ok(()) => {}
+                    // Idempotent retry: Slack returns `already_pinned` / `no_pin` if an earlier
+                    // attempt already applied the change.
+                    Err(ApiError::Slack(ref code)) if pinned && code == "already_pinned" => {}
+                    Err(ApiError::Slack(ref code)) if !pinned && code == "no_pin" => {}
+                    Err(err) => return Err(err.into()),
+                }
+                match ctx.backend.pins(channel.clone()).await {
+                    Ok(pins) => {
+                        ctx.events.emit(Event::PinsLoaded {
+                            channel,
+                            pins: Ok(pins),
+                        });
+                    }
+                    Err(ApiError::AuthExpired(code)) => {
+                        ctx.events.emit(Event::AuthExpired(code));
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            %channel,
+                            %err,
+                            "pins.list refresh after flushed SetPinned failed"
+                        );
+                    }
+                }
+                Ok(())
             }
         }
-        mark_read_and_store(ctx, channel, ts, allow_rewind).await?;
-        Ok(())
     }
 }
 

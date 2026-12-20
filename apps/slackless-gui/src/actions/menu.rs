@@ -280,7 +280,7 @@ fn menu_rows(set: ActionSet, origin: MenuOrigin) -> Vec<MenuRow> {
         add_to_list,
         history,
     ]);
-    if set.in_thread {
+    if set.in_thread && set.own {
         rows.push(MenuRow::Item {
             label: "Also send to channel",
             icon: IconName::Send,
@@ -517,6 +517,30 @@ mod tests {
         no_replies.reply = false;
         assert!(labels(set(false), MenuOrigin::Context).contains(&"Reply in thread"));
         assert!(!labels(no_replies, MenuOrigin::Context).contains(&"Reply in thread"));
+    }
+
+    #[test]
+    fn send_to_channel_applies_to_own_thread_replies_only() {
+        let mut own_reply = set(true);
+        own_reply.in_thread = true;
+        let mut other_reply = set(false);
+        other_reply.in_thread = true;
+        let own_channel_msg = set(true);
+
+        for origin in [MenuOrigin::Context, MenuOrigin::More] {
+            assert!(
+                labels(own_reply, origin).contains(&"Also send to channel"),
+                "own thread reply must offer Also send to channel"
+            );
+            assert!(
+                !labels(other_reply, origin).contains(&"Also send to channel"),
+                "another user's thread reply must not offer Also send to channel"
+            );
+            assert!(
+                !labels(own_channel_msg, origin).contains(&"Also send to channel"),
+                "non-thread message must not offer Also send to channel"
+            );
+        }
     }
 
     #[gpui::test]

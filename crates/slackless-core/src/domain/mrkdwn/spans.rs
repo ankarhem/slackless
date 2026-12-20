@@ -181,12 +181,78 @@ pub fn mrkdwn_to_plain(text: &str) -> String {
     mrkdwn_to_plain_with(text, &PlainDirectory)
 }
 
+/// Whether `after` (the text following an opening ```` ``` ```` before `\n`) is a single-word
+/// language tag such as `rust`, `c++`, `c#`, or `objective-c`, rather than inline code text.
+fn is_fence_language_tag(after: &str) -> bool {
+    if after.starts_with(char::is_whitespace) {
+        return false;
+    }
+    let tag = after.trim_end();
+    let Some(&first) = tag.as_bytes().first() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+' | b'#' | b'.'))
+}
+
+/// Extract the language tag from a parsed [`LineKind::Fence`] line (e.g. `"```rust"` -> `Some("rust")`).
+pub(super) fn fence_language(raw: &str) -> Option<&str> {
+    let rest = raw.strip_prefix(FENCE)?.trim();
+    (!rest.is_empty() && !rest.contains('`') && !rest.contains(char::is_whitespace)).then_some(rest)
+}
+
+/// Strip the optional leading language-tag line and surrounding fence newlines from the raw text
+/// inside a ```` ```...``` ```` block.
+fn strip_fence_body(inner: &str, closed: bool) -> &str {
+    let body = if let Some(rest) = inner
+        .strip_prefix("\r\n")
+        .or_else(|| inner.strip_prefix('\n'))
+    {
+        rest
+    } else if let Some((first_line, rest)) = inner.split_once('\n')
+        && is_fence_language_tag(first_line.strip_suffix('\r').unwrap_or(first_line))
+    {
+        rest
+    } else {
+        inner
+    };
+    if closed {
+        body.strip_suffix("\r\n")
+            .or_else(|| body.strip_suffix('\n'))
+            .unwrap_or(body)
+    } else {
+        body
+    }
+}
+
 /// [`mrkdwn_to_plain`] with `@mentions`, `#channels` and `@usergroups` named through `names`.
 ///
 /// A directory echoes a reference's id for one it does not know (as [`PlainDirectory`] does);
 /// such a reference shows the label the text carries instead, else its id. `:shortcode:` emoji
 /// stay literal (a front-end with a glyph table expands them afterwards).
 pub fn mrkdwn_to_plain_with(text: &str, names: &dyn Directory) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find(FENCE) {
+        append_plain_spans(&rest[..open], names, &mut out);
+        let after_open = &rest[open + FENCE.len()..];
+        if let Some(close) = after_open.find(FENCE) {
+            let body = strip_fence_body(&after_open[..close], true);
+            out.push_str(&unescape_mrkdwn(body));
+            rest = &after_open[close + FENCE.len()..];
+        } else {
+            let body = strip_fence_body(after_open, false);
+            out.push_str(&unescape_mrkdwn(body));
+            return out;
+        }
+    }
+    append_plain_spans(rest, names, &mut out);
+    out
+}
+
+fn append_plain_spans(text: &str, names: &dyn Directory, out: &mut String) {
     /// What a reference shows as: the name `resolved` through the directory, else the text's own
     /// non-empty `label`, else `id`.
     fn shown<'a>(resolved: &'a str, label: Option<&'a str>, id: &'a str) -> &'a str {
@@ -196,7 +262,6 @@ pub fn mrkdwn_to_plain_with(text: &str, names: &dyn Directory) -> String {
         label.filter(|label| !label.is_empty()).unwrap_or(id)
     }
 
-    let mut out = String::with_capacity(text.len());
     for span in parse_mrkdwn_spans(text) {
         match span {
             MrkdwnSpan::Text { text, .. } => out.push_str(&text),
@@ -235,7 +300,6 @@ pub fn mrkdwn_to_plain_with(text: &str, names: &dyn Directory) -> String {
             MrkdwnSpan::Date { fallback, .. } => out.push_str(&fallback),
         }
     }
-    out
 }
 
 fn push_span_text(out: &mut Vec<MrkdwnSpan>, chunk: &str, style: Style) {
@@ -453,6 +517,13 @@ fn parse_span_emoji(rest: &str, active: Style, out: &mut Vec<MrkdwnSpan>) -> Opt
 }
 
 fn parse_span_code(rest: &str, active: Style, out: &mut Vec<MrkdwnSpan>) -> Option<usize> {
+    if let Some(after_open) = rest.strip_prefix(FENCE) {
+        let close = after_open.find(FENCE)?;
+        let body = strip_fence_body(&after_open[..close], true);
+        let decoded = unescape_mrkdwn(body);
+        push_span_text(out, &decoded, active.with(Style::CODE));
+        return Some(FENCE.len() + close + FENCE.len());
+    }
     let close = rest[1..].find('`').filter(|len| *len > 0)? + 1;
     let decoded = unescape_mrkdwn(&rest[1..close]);
     push_span_text(out, &decoded, active.with(Style::CODE));
@@ -566,25 +637,56 @@ impl Doc {
     fn write_mrkdwn(&self, keep_underline: bool) -> String {
         let parsed = self.parse();
         let mut out = String::with_capacity(self.text().len() + 16);
+        let mut in_fence = false;
         let mut in_code = false;
+        let mut code_multiline_fence = false;
+        let mut pending_lang: Option<&str> = None;
         let mut emitted = 0usize;
-        for line in &parsed.lines {
+        for (idx, line) in parsed.lines.iter().enumerate() {
             if line.kind == Some(LineKind::Fence) {
+                in_fence = !in_fence;
                 if in_code {
+                    if code_multiline_fence {
+                        out.push('\n');
+                    }
                     out.push_str(FENCE);
                     in_code = false;
+                    code_multiline_fence = false;
                 }
+                pending_lang = if in_fence {
+                    fence_language(&self.text()[line.start..line.end])
+                } else {
+                    None
+                };
                 continue;
             }
             let is_code = line.kind == Some(LineKind::Code);
             if in_code && !is_code {
+                if code_multiline_fence {
+                    out.push('\n');
+                }
                 out.push_str(FENCE);
+                code_multiline_fence = false;
             }
             if emitted > 0 {
                 out.push('\n');
             }
             if is_code && !in_code {
+                let lang = pending_lang.take();
+                let needs_newline = lang.is_some()
+                    || (parsed
+                        .lines
+                        .get(idx + 1)
+                        .is_some_and(|next| next.kind == Some(LineKind::Code))
+                        && is_fence_language_tag(&self.text()[line.content.clone()]));
                 out.push_str(FENCE);
+                if let Some(lang) = lang {
+                    out.push_str(lang);
+                }
+                if needs_newline {
+                    out.push('\n');
+                }
+                code_multiline_fence = needs_newline;
             }
             in_code = is_code;
             emitted += 1;
@@ -620,6 +722,9 @@ impl Doc {
             );
         }
         if in_code {
+            if code_multiline_fence {
+                out.push('\n');
+            }
             out.push_str(FENCE);
         }
         out
@@ -888,14 +993,21 @@ pub fn from_mrkdwn(text: &str, names: &dyn Directory) -> Doc {
         };
         match kind {
             Some((LineKind::Code, prefix)) => {
-                reader.begin_line("```");
-                let (continues, tail) = reader.code_line(&raw[prefix..], true);
-                in_code = continues;
-                if !in_code {
+                let after = &raw[prefix..];
+                if is_fence_language_tag(after) {
+                    let lang = after.trim_end();
+                    reader.begin_line(&format!("{FENCE}{lang}"));
+                    in_code = true;
+                } else {
                     reader.begin_line("```");
-                    if let Some(tail) = tail.filter(|t| !t.is_empty()) {
-                        reader.begin_line("");
-                        reader.inline(tail, 0..tail.len(), Style::NONE);
+                    let (continues, tail) = reader.code_line(after, true);
+                    in_code = continues;
+                    if !in_code {
+                        reader.begin_line("```");
+                        if let Some(tail) = tail.filter(|t| !t.is_empty()) {
+                            reader.begin_line("");
+                            reader.inline(tail, 0..tail.len(), Style::NONE);
+                        }
                     }
                 }
             }
@@ -1401,5 +1513,105 @@ mod tests {
             mixed_doc.to_mrkdwn(),
             "<https://example.com|ship :rocket: with @Alice>"
         );
+    }
+
+    #[test]
+    fn mrkdwn_to_plain_strips_triple_backtick_fences_and_preserves_code_verbatim() {
+        struct AliceDir;
+        impl Directory for AliceDir {
+            fn mention(&self, id: &UserId) -> String {
+                match id.as_str() {
+                    "U1" => "alice".into(),
+                    other => other.into(),
+                }
+            }
+            fn channel_name(&self, id: &ChannelId) -> String {
+                id.as_str().to_owned()
+            }
+            fn emoji_text(&self, _shortcode: &str) -> Option<String> {
+                None
+            }
+        }
+
+        // Fenced code block with language tag strips the fence & language line, keeps mrkdwn literal.
+        let with_lang = "Check *this*:\n```rust\nlet x = *not bold*;\n// ping <@U1> &amp; a &lt; b\n```\nThanks <@U1>!";
+        assert_eq!(
+            mrkdwn_to_plain_with(with_lang, &AliceDir),
+            "Check this:\nlet x = *not bold*;\n// ping <@U1> & a < b\nThanks @alice!"
+        );
+        assert_eq!(
+            mrkdwn_to_plain("```rust\n*not bold* <@U1>\n```"),
+            "*not bold* <@U1>"
+        );
+
+        // Fenced code block without language tag.
+        assert_eq!(
+            mrkdwn_to_plain("```\n*not bold* and <@U1> and `inner`\n```"),
+            "*not bold* and <@U1> and `inner`"
+        );
+
+        // Inline triple-backtick code block.
+        assert_eq!(
+            mrkdwn_to_plain("Run ```*not bold* <@U1>``` now"),
+            "Run *not bold* <@U1> now"
+        );
+        assert_eq!(mrkdwn_to_plain("```rust```"), "rust");
+
+        // Unclosed fences (with and without language tag, and inline).
+        assert_eq!(
+            mrkdwn_to_plain("Before *bold*\n```rust\n*not bold* <@U1>"),
+            "Before bold\n*not bold* <@U1>"
+        );
+        assert_eq!(mrkdwn_to_plain("```\n*not bold* <@U1>"), "*not bold* <@U1>");
+        assert_eq!(mrkdwn_to_plain("```*not bold* <@U1>"), "*not bold* <@U1>");
+
+        // Empty fences produce empty output without stray backticks.
+        assert_eq!(mrkdwn_to_plain("``````"), "");
+        assert_eq!(mrkdwn_to_plain("```\n```"), "");
+        assert_eq!(mrkdwn_to_plain("```rust\n```"), "");
+
+        // Single-backtick spans inside fenced blocks do not break the fence.
+        assert_eq!(
+            mrkdwn_to_plain("```js\nconst s = `hi *not bold* <@U1>`;\n```"),
+            "const s = `hi *not bold* <@U1>`;"
+        );
+    }
+
+    #[test]
+    fn from_mrkdwn_preserves_fenced_code_language_tags_and_roundtrips() {
+        let input = "```rust\nfn main() {}\n```";
+        let doc = from_mrkdwn(input, &PlainDirectory);
+        assert_eq!(doc.text(), input);
+        let parsed = doc.parse();
+        assert_eq!(parsed.lines.len(), 3);
+        assert_eq!(parsed.lines[0].kind, Some(LineKind::Fence));
+        assert_eq!(
+            &doc.text()[parsed.lines[0].start..parsed.lines[0].end],
+            "```rust"
+        );
+        assert_eq!(parsed.lines[1].kind, Some(LineKind::Code));
+        assert_eq!(&doc.text()[parsed.lines[1].content.clone()], "fn main() {}");
+        assert_eq!(parsed.lines[2].kind, Some(LineKind::Fence));
+        assert_eq!(doc.to_mrkdwn(), input);
+        assert_eq!(doc.to_draft(), input);
+
+        // Language tags with punctuation like `c++` or `objective-c` are also preserved.
+        let cpp = "```c++\nint main() { return 0; }\n```";
+        let cpp_doc = from_mrkdwn(cpp, &PlainDirectory);
+        assert_eq!(cpp_doc.text(), cpp);
+        assert_eq!(cpp_doc.to_mrkdwn(), cpp);
+
+        // Code starting immediately on the opening fence line (not a language tag) is kept as code.
+        let no_lang = "```code &lt;T&gt;\nsecond```";
+        let no_lang_doc = from_mrkdwn(no_lang, &PlainDirectory);
+        assert_eq!(no_lang_doc.text(), "```\ncode <T>\nsecond\n```");
+        assert_eq!(no_lang_doc.to_mrkdwn(), no_lang);
+
+        // Multi-line plain code block whose first line looks like a single word still round-trips.
+        let single_word_first = Doc::from("```\nalpha\nbeta\n```");
+        let mrkdwn = single_word_first.to_mrkdwn();
+        assert_eq!(mrkdwn, "```\nalpha\nbeta\n```");
+        let restored = from_mrkdwn(&mrkdwn, &PlainDirectory);
+        assert_eq!(restored.text(), "```\nalpha\nbeta\n```");
     }
 }
