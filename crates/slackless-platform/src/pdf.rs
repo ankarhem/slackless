@@ -416,7 +416,7 @@ mod tests {
             "got: {hardened_upper}"
         );
 
-        // Commented `<head>` must not trap the CSP inside an HTML comment.
+        // Commented `<head>` at both offset 0 and non-zero offset (and adjacent `<!-- --><head>`).
         let commented = "<!-- <head> --><html><head><title>x</title></head><body>ok</body></html>";
         let hardened_commented = harden_html_for_pdf(commented);
         let comment_end = hardened_commented.find("-->").expect("comment terminator");
@@ -426,6 +426,43 @@ mod tests {
         assert!(
             real_csp > comment_end,
             "CSP must be injected after HTML comment: {hardened_commented}"
+        );
+        let offset_comment = "  <!-- <head> --><html><!-- --><head></head><body>ok</body></html>";
+        assert_eq!(
+            harden_html_for_pdf(offset_comment),
+            format!(
+                "  <!-- <head> --><html><!-- --><head>\n{PDF_CSP_META}</head><body>ok</body></html>"
+            )
+        );
+        let short_comment = "  <!--a--><head></head>";
+        assert_eq!(
+            harden_html_for_pdf(short_comment),
+            format!("  <!--a--><head>\n{PDF_CSP_META}</head>")
+        );
+        let tight_comment = "<!--<head>--><head></head>";
+        assert_eq!(
+            harden_html_for_pdf(tight_comment),
+            format!("<!--<head>--><head>\n{PDF_CSP_META}</head>")
+        );
+
+        // Tag-name prefix collisions (`<header>` before `<head>`, `<bodyguard>` before `<head>`).
+        let header_before_head =
+            "<html><header>H</header><bodyguard></bodyguard><head></head></html>";
+        assert_eq!(
+            harden_html_for_pdf(header_before_head),
+            format!(
+                "<html><header>H</header><bodyguard></bodyguard><head>\n{PDF_CSP_META}</head></html>"
+            )
+        );
+
+        // Unclosed tag at EOF does not panic and falls back to prepending `<head>`.
+        assert_eq!(
+            harden_html_for_pdf("<head"),
+            format!("<head>{PDF_CSP_META}</head><head")
+        );
+        assert_eq!(
+            harden_html_for_pdf("<html><head attr=\"unterminated"),
+            format!("<html><head>{PDF_CSP_META}</head><head attr=\"unterminated")
         );
 
         // Document without `<head>` gets a synthesized `<head>` right after `<html>`.
