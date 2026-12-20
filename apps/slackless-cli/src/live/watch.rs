@@ -13,7 +13,7 @@ use tokio::task::JoinHandle;
 
 use crate::archive::Archive;
 use crate::output;
-use crate::session::resolve_session_from;
+use crate::session::resolve_session;
 use crate::{Ctx, fail};
 
 use super::session::resolve_channel_with;
@@ -49,9 +49,9 @@ pub(crate) async fn run_watch_on(
     count: Option<NonZeroUsize>,
     base_url: Option<&str>,
 ) -> Result<ExitCode> {
-    let session = match resolve_session_from(flag, ctx.sessions()) {
+    let session = match resolve_session(ctx, flag) {
         Ok(session) => session,
-        Err(not_signed_in) => return Ok(fail(ctx, "not_signed_in", &not_signed_in.to_string())),
+        Err(err) => return Ok(fail(ctx, err.code(), &err.to_string())),
     };
     let archive = Archive::open_rw_or_report(&session.team_id);
     let filter_ch =

@@ -66,7 +66,7 @@ mod platform_install {
         if !is_slackless_app_running() {
             return Ok(());
         }
-        let status = Command::new("osascript")
+        let status = Command::new("/usr/bin/osascript")
             .args(["-e", "tell application \"Slackless\" to quit"])
             .status()
             .context("requesting Slackless.app to quit")?;
@@ -140,7 +140,7 @@ mod platform_install {
         if !new_app.is_dir() {
             anyhow::bail!("archive did not contain Slackless.app");
         }
-        let _ = Command::new("xattr")
+        let _ = Command::new("/usr/bin/xattr")
             .args(["-dr", "com.apple.quarantine"])
             .arg(&new_app)
             .status();
@@ -169,7 +169,7 @@ mod platform_install {
         .status();
 
         if restart {
-            let open_status = Command::new("open")
+            let open_status = Command::new("/usr/bin/open")
                 .arg(target_app)
                 .status()
                 .context("relaunching Slackless.app")?;

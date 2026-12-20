@@ -2,8 +2,12 @@
 //! online backups (`VACUUM INTO`).
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
+
+/// Monotonic per-process counter for unique private backup staging directories.
+static BACKUP_STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Maximum number of problem rows collected from `PRAGMA quick_check` / `integrity_check`.
 const MAX_INTEGRITY_MESSAGES: u32 = 100;
@@ -135,26 +139,19 @@ impl Store {
     /// `VACUUM INTO`, returning the backup file size in bytes.
     ///
     /// Safe while other connections read and write (it reads one WAL snapshot). The snapshot is
-    /// first written to a sibling temp file and atomically renamed over `dest`, so a failed or
-    /// interrupted backup never leaves a truncated file behind. Rejects destinations that are
-    /// the live database (or its `-wal` / `-shm` / `-journal` sidecars), directories, or paths
-    /// whose parent directory does not exist.
+    /// first written inside a private (`0700`) sibling staging directory, locked down to `0600`,
+    /// and atomically renamed over `dest`, so a failed or interrupted backup never leaves a
+    /// truncated or world-readable file behind. Rejects destinations that are the live database
+    /// (or its `-wal` / `-shm` / `-journal` sidecars), directories, or paths whose parent
+    /// directory does not exist.
     pub fn backup_to(&self, dest: &Path) -> Result<u64> {
         let dest = validate_backup_dest(dest, self.db_file_path().as_deref())?;
         let parent = dest
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-        let file_name = dest
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "backup.sqlite".to_owned());
-        let tmp = parent.join(format!(
-            ".{file_name}.partial-{}-{}",
-            std::process::id(),
-            now_nanos()
-        ));
-        let _ = std::fs::remove_file(&tmp);
+        let stage = TempStageDir::create_in(&parent)?;
+        let tmp = stage.path().join("backup.sqlite");
         let tmp_str = tmp.to_str().ok_or_else(|| {
             StoreError::InvalidBackupPath(format!("path is not valid UTF-8: {}", dest.display()))
         })?;
@@ -168,15 +165,12 @@ impl Store {
         if self.read_only {
             let _ = self.conn.pragma_update(None, "query_only", true);
         }
-        if let Err(err) = vacuumed {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(err.into());
-        }
-        if let Err(err) = std::fs::rename(&tmp, &dest) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(err.into());
-        }
-        Ok(std::fs::metadata(&dest)?.len())
+        vacuumed?;
+        set_private_file_permissions(&tmp)?;
+        std::fs::rename(&tmp, &dest)?;
+        let len = std::fs::metadata(&dest)?.len();
+        drop(stage);
+        Ok(len)
     }
 
     /// Summary statistics for `workspace` and overall SQLite database footprint.
@@ -378,11 +372,51 @@ impl Store {
     }
 }
 
-/// `db` with `suffix` appended to its file name (`T1.sqlite` + `-wal` -> `T1.sqlite-wal`).
-fn sidecar_path(db: &Path, suffix: &str) -> PathBuf {
-    let mut raw = db.as_os_str().to_owned();
-    raw.push(suffix);
-    PathBuf::from(raw)
+/// Private `0700` temporary staging directory inside the backup destination's parent directory.
+/// Removed automatically on drop (both success and error paths) so no staging directory or
+/// partial snapshot is ever left behind.
+struct TempStageDir(PathBuf);
+
+impl TempStageDir {
+    fn create_in(parent: &Path) -> Result<Self> {
+        let pid = std::process::id();
+        #[cfg(unix)]
+        let builder = {
+            use std::os::unix::fs::DirBuilderExt as _;
+            let mut b = std::fs::DirBuilder::new();
+            b.mode(0o700);
+            b
+        };
+        #[cfg(not(unix))]
+        let builder = std::fs::DirBuilder::new();
+
+        for attempt in 0..16 {
+            let seq = BACKUP_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = parent.join(format!(".slackless-backup-{pid}-{seq}-{}", now_nanos()));
+            match builder.create(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && attempt < 15 => {
+                    continue;
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to allocate unique backup staging directory",
+        )
+        .into())
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempStageDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 fn now_nanos() -> u128 {
@@ -471,6 +505,110 @@ mod tests {
         assert!(
             now_nanos() > 1_000_000_000_000_000_000,
             "expected post-2001 epoch nanoseconds"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_to_writes_0600_snapshot_via_private_staging_dir_without_leftovers() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use super::*;
+
+        struct TempDir(PathBuf);
+        impl TempDir {
+            fn new(label: &str) -> Self {
+                static SEQ: AtomicU64 = AtomicU64::new(0);
+                let dir = std::env::temp_dir().join(format!(
+                    "slackless-backup-perms-{label}-{}-{}-{}",
+                    std::process::id(),
+                    SEQ.fetch_add(1, Ordering::Relaxed),
+                    now_nanos()
+                ));
+                std::fs::create_dir_all(&dir).expect("create test temp dir");
+                Self(dir)
+            }
+        }
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let root = TempDir::new("staging");
+        let src_path = root.0.join("source.sqlite");
+        let mut store = Store::open(&src_path).expect("open source store");
+        let ws = TeamId::from("T1");
+        let ch = ChannelId::from("C_ENG");
+        let seeded = Conversation {
+            id: ch.clone(),
+            name: Some("engineering".to_owned()),
+            is_channel: true,
+            is_member: true,
+            ..Conversation::default()
+        };
+        store
+            .upsert_conversation(&ws, &seeded)
+            .expect("seed conversation");
+
+        let backup_dir = root.0.join("shared-backups");
+        std::fs::create_dir_all(&backup_dir).expect("create backup dir");
+        std::fs::set_permissions(&backup_dir, std::fs::Permissions::from_mode(0o755))
+            .expect("set backup dir to 0755");
+        let dest = backup_dir.join("archive-backup.sqlite");
+
+        let bytes = store.backup_to(&dest).expect("backup_to");
+        assert!(bytes > 0);
+        let dest_mode = std::fs::metadata(&dest)
+            .expect("dest metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dest_mode, 0o600, "backup file must have exact 0600 mode");
+
+        // Verify backed-up contents are intact and readable.
+        {
+            let copy = Store::open_read_only(&dest).expect("open backup read-only");
+            let conv = copy
+                .conversation(&ws, &ch)
+                .expect("read backed-up conversation")
+                .expect("backed-up conversation exists");
+            assert_eq!(conv.name.as_deref(), Some("engineering"));
+            assert!(copy.integrity_check().expect("integrity check").ok);
+        }
+
+        // Verify zero leftover staging directories or temp files remain in `backup_dir`.
+        let entries: Vec<_> = std::fs::read_dir(&backup_dir)
+            .expect("read backup dir")
+            .map(|e| e.expect("dir entry").file_name())
+            .collect();
+        assert_eq!(
+            entries,
+            vec![std::ffi::OsString::from("archive-backup.sqlite")],
+            "no leftover temp staging directory may remain"
+        );
+
+        // Overwriting a previously world-readable file at `dest` must also result in 0600.
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o644))
+            .expect("loosen dest perms");
+        store.backup_to(&dest).expect("overwrite backup");
+        let replaced_mode = std::fs::metadata(&dest)
+            .expect("replaced dest metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            replaced_mode, 0o600,
+            "overwritten backup file must have exact 0600 mode"
+        );
+        let entries_after: Vec<_> = std::fs::read_dir(&backup_dir)
+            .expect("read backup dir after overwrite")
+            .map(|e| e.expect("dir entry").file_name())
+            .collect();
+        assert_eq!(
+            entries_after,
+            vec![std::ffi::OsString::from("archive-backup.sqlite")],
+            "no leftover temp staging directory after overwrite"
         );
     }
 }

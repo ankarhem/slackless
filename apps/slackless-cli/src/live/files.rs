@@ -325,11 +325,55 @@ pub(crate) fn format_transcribe_result(
     (json, human)
 }
 
-struct TempFileGuard(PathBuf);
+/// Private (`0700` on Unix) temporary directory removed recursively when dropped.
+pub(crate) struct PrivateTempDir {
+    path: PathBuf,
+}
 
-impl Drop for TempFileGuard {
+impl PrivateTempDir {
+    /// Creates a uniquely named private subdirectory inside `parent` using atomic `mkdir`
+    /// (`0700` on Unix) so downloaded media never lands directly in shared `/tmp`.
+    pub(crate) fn create_in(parent: &Path, prefix: &str) -> std::io::Result<Self> {
+        const MAX_ATTEMPTS: u32 = 32;
+        #[cfg(unix)]
+        let builder = {
+            use std::os::unix::fs::DirBuilderExt as _;
+            let mut b = std::fs::DirBuilder::new();
+            b.mode(0o700);
+            b
+        };
+        #[cfg(not(unix))]
+        let builder = std::fs::DirBuilder::new();
+        let pid = std::process::id();
+        for _ in 0..MAX_ATTEMPTS {
+            let seq = TRANSCRIBE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let path = parent.join(format!("{prefix}-{pid}-{nanos}-{seq}"));
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(std::io::Error::new(
+            ErrorKind::AlreadyExists,
+            format!(
+                "could not create private temporary directory in {} after {MAX_ATTEMPTS} attempts",
+                parent.display()
+            ),
+        ))
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for PrivateTempDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_dir_all(&self.path);
     }
 }
 
@@ -347,7 +391,7 @@ pub async fn run_transcribe(
         return Ok(fail(ctx, "invalid_args", "file_id cannot be empty"));
     }
 
-    let (target_workspace, media_path, _temp_guard): (TeamId, PathBuf, Option<TempFileGuard>) =
+    let (target_workspace, media_path, _temp_guard): (TeamId, PathBuf, Option<PrivateTempDir>) =
         if let Some(local_path) = local_file {
             if !local_path.is_file() {
                 return Ok(fail(
@@ -392,20 +436,25 @@ pub async fn run_transcribe(
                 .chars()
                 .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
                 .collect();
-            let seq = TRANSCRIBE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let tmp_path = std::env::temp_dir().join(format!(
-                "slackless-transcribe-{}-{}-{seq}.{ext}",
-                std::process::id(),
+            let temp_dir =
+                match PrivateTempDir::create_in(&std::env::temp_dir(), "slackless-transcribe") {
+                    Ok(dir) => dir,
+                    Err(err) => {
+                        return Ok(fail(
+                            ctx,
+                            "write_failed",
+                            &format!("creating private temp directory: {err}"),
+                        ));
+                    }
+                };
+            let tmp_path = temp_dir.path().join(format!(
+                "{}.{ext}",
                 if safe_id.is_empty() { "file" } else { &safe_id },
             ));
             if let Err(err) = session.api.download_file_to_path(url, &tmp_path).await {
                 return Ok(download_fail(ctx, &err, &tmp_path));
             }
-            (
-                session.workspace,
-                tmp_path.clone(),
-                Some(TempFileGuard(tmp_path)),
-            )
+            (session.workspace, tmp_path, Some(temp_dir))
         };
 
     let mut archive = Archive::open_or_create_rw(&target_workspace)?;
@@ -424,4 +473,41 @@ pub async fn run_transcribe(
     let (json, human) = format_transcribe_result(file_id, used_provider, indexed_messages, &text);
     output::emit(ctx.json, &json, &human);
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn private_temp_dir_creates_0700_dir_and_cleans_up_on_drop() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let guard = PrivateTempDir::create_in(&std::env::temp_dir(), "slackless-transcribe-test")
+            .expect("create private temp dir");
+        let dir_path = guard.path().to_path_buf();
+        assert!(dir_path.is_dir(), "private temp dir must exist");
+        let mode = std::fs::metadata(&dir_path)
+            .expect("temp dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700, "private temp dir must have 0700 permissions");
+
+        let media_file = dir_path.join("F01.mp4");
+        std::fs::write(&media_file, b"media-bytes").expect("write media inside private temp dir");
+        assert!(media_file.is_file());
+
+        drop(guard);
+
+        assert!(
+            !media_file.exists(),
+            "dropping PrivateTempDir must remove files inside it"
+        );
+        assert!(
+            !dir_path.exists(),
+            "dropping PrivateTempDir must remove the directory itself"
+        );
+    }
 }

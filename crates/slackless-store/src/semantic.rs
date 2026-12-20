@@ -14,7 +14,10 @@ use slackless_types::TeamId;
 use slackless_types::time::now_epoch_secs;
 
 use crate::Result;
-use crate::store::{BUSY_TIMEOUT, enable_wal};
+use crate::store::{
+    BUSY_TIMEOUT, enable_wal, ensure_private_parent_dir, precreate_private_db_file,
+    set_private_db_permissions,
+};
 
 /// Local search ranking strategy.
 #[derive(
@@ -384,24 +387,35 @@ impl SemanticIndex {
     /// Open or create the sidecar semantic index at `path` (WAL mode).
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            let _ = std::fs::create_dir_all(parent);
-        }
+        ensure_private_parent_dir(path)?;
+        precreate_private_db_file(path)?;
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(path, flags)?;
+        let db_path = conn
+            .path()
+            .filter(|p| !p.is_empty())
+            .map(std::path::PathBuf::from);
+        if let Some(db_path) = db_path.as_deref() {
+            set_private_db_permissions(db_path)?;
+        }
         conn.busy_timeout(BUSY_TIMEOUT)?;
         enable_wal(&conn)?;
+        if let Some(db_path) = db_path.as_deref() {
+            set_private_db_permissions(db_path)?;
+        }
         let _ = conn.execute_batch(
             "PRAGMA synchronous = NORMAL;
              PRAGMA temp_store = MEMORY;
              PRAGMA cache_size = -4000;
              PRAGMA mmap_size = 16777216;",
         );
-        Self::init(conn)
+        let index = Self::init(conn)?;
+        if let Some(db_path) = db_path.as_deref() {
+            set_private_db_permissions(db_path)?;
+        }
+        Ok(index)
     }
 
     /// Open an existing sidecar index read-only (falls back cleanly when caller needs writes).
@@ -1731,5 +1745,78 @@ mod tests {
             .expect("inverted bounds")
             .is_empty()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn semantic_index_open_enforces_0600_on_db_and_sidecars_and_0700_on_new_parent() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use crate::store::sidecar_path;
+
+        let mode = |path: &Path| -> u32 {
+            std::fs::metadata(path)
+                .expect("read file metadata")
+                .permissions()
+                .mode()
+                & 0o777
+        };
+
+        let dir = TempDir::new("unix-perms");
+        let parent = dir.0.join("private-semantic");
+        let path = parent.join("semantic_index.sqlite");
+        let wal_path = sidecar_path(&path, "-wal");
+        let shm_path = sidecar_path(&path, "-shm");
+
+        {
+            let mut idx = SemanticIndex::open(&path).expect("open semantic index");
+            assert_eq!(
+                mode(&parent),
+                0o700,
+                "newly created semantic parent dir must be 0700"
+            );
+
+            idx.ensure_model("bge-small", 2).expect("ensure_model");
+            idx.upsert_batch(&[SemanticDocInput {
+                workspace: TeamId::from("T1"),
+                kind: SemanticDocKind::Message,
+                doc_id: "C1:1700000001.000000".into(),
+                channel_id: "C1".into(),
+                ts: "1700000001.000000".into(),
+                content_hash: "h1".into(),
+                embedding: vec![1.0, 0.0],
+            }])
+            .expect("upsert embedding");
+
+            assert_eq!(mode(&path), 0o600, "semantic_index.sqlite must be 0600");
+            assert!(wal_path.exists(), "expected -wal sidecar after write");
+            assert_eq!(mode(&wal_path), 0o600, "-wal sidecar must be 0600");
+            if shm_path.exists() {
+                assert_eq!(mode(&shm_path), 0o600, "-shm sidecar must be 0600");
+            }
+
+            // Reopening after loosening permissions must restore 0600 on DB and sidecars.
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+                .expect("loosen semantic db perms");
+            std::fs::set_permissions(&wal_path, std::fs::Permissions::from_mode(0o644))
+                .expect("loosen semantic wal perms");
+            if shm_path.exists() {
+                std::fs::set_permissions(&shm_path, std::fs::Permissions::from_mode(0o644))
+                    .expect("loosen semantic shm perms");
+            }
+
+            let _reopened = SemanticIndex::open(&path).expect("reopen semantic index");
+            assert_eq!(
+                mode(&path),
+                0o600,
+                "reopened semantic_index.sqlite must be 0600"
+            );
+            if wal_path.exists() {
+                assert_eq!(mode(&wal_path), 0o600, "reopened -wal sidecar must be 0600");
+            }
+            if shm_path.exists() {
+                assert_eq!(mode(&shm_path), 0o600, "reopened -shm sidecar must be 0600");
+            }
+        }
     }
 }

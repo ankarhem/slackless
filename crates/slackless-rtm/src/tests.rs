@@ -2311,39 +2311,53 @@ async fn wake_during_fresh_dial_is_ignored_while_stale_dial_and_reconnect_now_ca
 }
 
 #[tokio::test]
-async fn hello_timeout_reconnects_even_when_server_answers_pings_with_pongs() {
+async fn hello_timeout_reconnects_even_when_server_sends_non_hello_frames_and_client_defers_pings()
+{
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind listener");
     let addr = listener.local_addr().expect("local addr");
 
     let server = tokio::spawn(async move {
-        // Session 1: accept, answer every ping with a matching pong, never send `hello`.
+        // Session 1: accept, periodically send non-`hello` pong frames while never sending `hello`,
+        // and verify the client never sends an unsolicited app-level ping before `hello`.
         let (s1, _) = listener.accept().await.expect("accept s1");
         let mut ws1 = tokio_tungstenite::accept_async(s1)
             .await
             .expect("ws accept s1");
         let s1_task = tokio::spawn(async move {
             let mut pongs_sent = 0usize;
-            while let Some(Ok(msg)) = ws1.next().await {
-                if let Ok(text) = msg.into_text()
-                    && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
-                    && val["type"] == "ping"
-                    && let Some(id) = val["id"].as_u64()
-                {
-                    if ws1
-                        .send(Message::text(format!(
-                            r#"{{"type":"pong","reply_to":{id}}}"#
-                        )))
-                        .await
-                        .is_err()
-                    {
-                        break;
+            let mut pings_received = 0usize;
+            let mut ticker = tokio::time::interval(Duration::from_millis(25));
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        let id = pongs_sent as u64 + 1;
+                        if ws1
+                            .send(Message::text(format!(
+                                r#"{{"type":"pong","reply_to":{id}}}"#
+                            )))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        pongs_sent += 1;
                     }
-                    pongs_sent += 1;
+                    incoming = ws1.next() => match incoming {
+                        Some(Ok(msg)) => {
+                            if let Ok(text) = msg.into_text()
+                                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
+                                && val["type"] == "ping"
+                            {
+                                pings_received += 1;
+                            }
+                        }
+                        _ => break,
+                    }
                 }
             }
-            pongs_sent
+            (pongs_sent, pings_received)
         });
 
         // Session 2: accept reconnect after hello_timeout and complete handshake with `hello`.
@@ -2400,8 +2414,12 @@ async fn hello_timeout_reconnects_even_when_server_answers_pings_with_pongs() {
 
     client.close();
     let _ = tokio::time::timeout(Duration::from_secs(2), drv).await;
-    let pongs_sent = server.await.expect("server join");
+    let (pongs_sent, pings_received) = server.await.expect("server join");
     assert!(pongs_sent >= 2, "server sent {pongs_sent} pongs");
+    assert_eq!(
+        pings_received, 0,
+        "client must not send keepalive pings before hello"
+    );
 }
 
 #[tokio::test]

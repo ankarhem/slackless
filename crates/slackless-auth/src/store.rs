@@ -6,6 +6,7 @@
 //! ([`crate::keychain`]). On every other platform (and whenever the Keychain is disabled) the
 //! full record, secrets included, is written to disk.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -100,25 +101,61 @@ impl SessionStore {
     }
 
     /// Replaces the stored set with `sessions`, writing atomically. On macOS the secrets go to
-    /// the Keychain (skipping workspaces whose Keychain entry is already identical) and are
-    /// blanked on disk.
+    /// the Keychain (skipping workspaces whose Keychain entry is already identical), are blanked
+    /// on disk, and Keychain entries for workspaces no longer in `sessions` are deleted.
     pub fn save(&self, sessions: &[Session]) -> Result<()> {
         let _lock = lock_private_file(&self.path)?;
+        let removed_teams: BTreeSet<TeamId> = if self.use_keychain {
+            let previous = match self.read_file() {
+                Ok(prev) => prev,
+                Err(err) => {
+                    tracing::warn!(
+                        path = %self.path.display(),
+                        error = %err,
+                        "ignoring unreadable previous sessions file during save"
+                    );
+                    Vec::new()
+                }
+            };
+            let next_teams: BTreeSet<&TeamId> = sessions.iter().map(|s| &s.team_id).collect();
+            previous
+                .into_iter()
+                .map(|s| s.team_id)
+                .filter(|team_id| !next_teams.contains(team_id))
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+
         if self.use_keychain {
             for s in sessions {
                 if !s.has_secrets() {
                     continue;
                 }
+                let encoded = encode_secret(s);
                 let unchanged = self
                     .keychain
                     .get(s.team_id.as_str())?
-                    .is_some_and(|blob| blob == encode_secret(s));
+                    .is_some_and(|blob| blob == encoded);
                 if !unchanged {
-                    self.keychain.set(s.team_id.as_str(), &encode_secret(s))?;
+                    self.keychain.set(s.team_id.as_str(), &encoded)?;
                 }
             }
         }
-        self.write_sessions_file(sessions)
+
+        self.write_sessions_file(sessions)?;
+
+        for team_id in removed_teams {
+            if let Err(err) = self.keychain.delete(team_id.as_str()) {
+                tracing::warn!(
+                    team_id = %team_id,
+                    error = %err,
+                    "failed to delete removed workspace secret from keychain"
+                );
+            }
+        }
+
+        Ok(())
     }
 
     fn write_sessions_file(&self, sessions: &[Session]) -> Result<()> {
@@ -778,5 +815,129 @@ mod tests {
             "xoxc_token wiped on disk: {raw}"
         );
         assert!(raw.contains("xoxd-secret"), "d_cookie wiped on disk: {raw}");
+    }
+
+    #[test]
+    fn save_deletes_orphaned_keychain_secrets_for_removed_workspaces() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mock = Arc::new(MockKeychain::default());
+        let store = SessionStore::with_keychain(dir.path().join("sessions.json"), mock.clone());
+
+        let ws_a = Session::new("https://a.slack.com/", "TA", "xoxc-a", "xoxd-a", "UA");
+        let ws_b = Session::new("https://b.slack.com/", "TB", "xoxc-b", "xoxd-b", "UB");
+        store
+            .save(&[ws_a.clone(), ws_b.clone()])
+            .expect("initial save");
+        assert!(mock.contains("TA"));
+        assert!(mock.contains("TB"));
+
+        // Reordering still-present workspaces must not delete any secrets.
+        mock.clear_ops();
+        store
+            .save(&[ws_b.clone(), ws_a.clone()])
+            .expect("reorder save");
+        let reorder_ops = mock.ops();
+        assert!(
+            !reorder_ops.iter().any(|o| o.starts_with("del:")),
+            "reordering must not delete secrets: {reorder_ops:?}"
+        );
+        assert!(mock.contains("TA"));
+        assert!(mock.contains("TB"));
+
+        // Removing ws_b deletes its keychain secret while keeping ws_a intact and loadable.
+        mock.clear_ops();
+        store
+            .save(std::slice::from_ref(&ws_a))
+            .expect("save removing TB");
+        let remove_b_ops = mock.ops();
+        assert!(
+            remove_b_ops.iter().any(|o| o == "del:TB"),
+            "removed TB should be deleted from keychain: {remove_b_ops:?}"
+        );
+        assert!(
+            !remove_b_ops.iter().any(|o| o == "del:TA"),
+            "retained TA must not be deleted: {remove_b_ops:?}"
+        );
+        assert!(!mock.contains("TB"));
+        assert!(mock.contains("TA"));
+        assert_eq!(store.load().expect("load remaining"), vec![ws_a]);
+
+        // Saving an empty slice deletes ws_a's secret too, leaving zero orphaned secrets.
+        mock.clear_ops();
+        store.save(&[]).expect("save empty");
+        let empty_ops = mock.ops();
+        assert!(
+            empty_ops.iter().any(|o| o == "del:TA"),
+            "removed TA should be deleted from keychain: {empty_ops:?}"
+        );
+        assert!(!mock.contains("TA"));
+        assert!(!mock.contains("TB"));
+        assert!(store.load().expect("load empty").is_empty());
+    }
+
+    #[test]
+    fn save_cold_start_and_corrupt_previous_file_succeed_cleanly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mock = Arc::new(MockKeychain::default());
+        let store = SessionStore::with_keychain(dir.path().join("sessions.json"), mock.clone());
+        assert!(!store.path().exists());
+
+        let ws_a = Session::new("https://a.slack.com/", "TA", "xoxc-a", "xoxd-a", "UA");
+        store
+            .save(std::slice::from_ref(&ws_a))
+            .expect("cold-start save");
+        assert!(mock.contains("TA"));
+        assert!(
+            !mock.ops().iter().any(|o| o.starts_with("del:")),
+            "cold-start save must not issue deletes: {:?}",
+            mock.ops()
+        );
+        assert_eq!(store.load().expect("load after cold start"), vec![ws_a]);
+
+        // Corrupt previous sessions.json must not prevent save() from replacing it cleanly.
+        std::fs::write(store.path(), "{corrupt json").expect("write corrupt sessions file");
+        mock.clear_ops();
+        let ws_b = Session::new("https://b.slack.com/", "TB", "xoxc-b", "xoxd-b", "UB");
+        store
+            .save(std::slice::from_ref(&ws_b))
+            .expect("save over corrupt file");
+        assert!(mock.contains("TB"));
+        assert_eq!(store.load().expect("load after repair"), vec![ws_b]);
+    }
+
+    #[test]
+    fn save_continues_cleanup_when_keychain_delete_fails() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mock = Arc::new(MockKeychain::default());
+        let store = SessionStore::with_keychain(dir.path().join("sessions.json"), mock.clone());
+
+        let ws_a = Session::new("https://a.slack.com/", "TA", "xoxc-a", "xoxd-a", "UA");
+        let ws_b = Session::new("https://b.slack.com/", "TB", "xoxc-b", "xoxd-b", "UB");
+        let ws_c = Session::new("https://c.slack.com/", "TC", "xoxc-c", "xoxd-c", "UC");
+        store
+            .save(&[ws_a.clone(), ws_b, ws_c])
+            .expect("initial save");
+
+        mock.fail_delete
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        mock.clear_ops();
+        store
+            .save(std::slice::from_ref(&ws_a))
+            .expect("save should succeed even if orphan cleanup delete fails");
+
+        let ops = mock.ops();
+        assert!(
+            ops.iter().any(|o| o == "del:TB"),
+            "cleanup should attempt del:TB: {ops:?}"
+        );
+        assert!(
+            ops.iter().any(|o| o == "del:TC"),
+            "cleanup should continue to del:TC after del:TB fails: {ops:?}"
+        );
+        assert!(
+            !ops.iter().any(|o| o == "del:TA"),
+            "retained TA must not be deleted: {ops:?}"
+        );
+        assert_eq!(store.load().expect("load retained"), vec![ws_a]);
     }
 }

@@ -452,6 +452,8 @@ impl Driver {
                             let now = Instant::now();
                             hello_at = Some(now);
                             last_rx = Some(now);
+                            unanswered = 0;
+                            ping.reset();
                             tracing::info!(
                                 fast_reconnect = hello.fast_reconnect,
                                 used_reconnect_url,
@@ -543,7 +545,7 @@ impl Driver {
                         lost_is_healthy(wake_probing, hello_at, last_rx, unanswered),
                     );
                 }
-                _ = ping.tick() => {
+                _ = ping.tick(), if hello_at.is_some() => {
                     if unanswered >= max_missed_pongs {
                         let reason = if wake_probing {
                             "no pong after system wake".into()
@@ -1460,5 +1462,122 @@ mod tests {
         client.close();
         let _ = tokio::time::timeout(Duration::from_secs(2), drv).await;
         server.await.expect("server join");
+    }
+
+    #[tokio::test]
+    async fn ping_does_not_fire_before_hello_and_starts_after_hello() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind listener");
+        let addr = listener.local_addr().expect("local addr");
+
+        let ping_interval = Duration::from_millis(30);
+        let hello_delay = Duration::from_millis(90);
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let mut ws = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("ws accept");
+
+            // Delay `hello` for 3x `ping_interval` and count any unsolicited pre-hello pings.
+            let mut pre_hello_pings = 0usize;
+            let hello_at = Instant::now() + hello_delay;
+            while let Some(rem) = hello_at.checked_duration_since(Instant::now()) {
+                match tokio::time::timeout(rem, ws.next()).await {
+                    Ok(Some(Ok(msg))) => {
+                        if let Ok(text) = msg.into_text()
+                            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
+                            && val["type"] == "ping"
+                        {
+                            pre_hello_pings += 1;
+                        }
+                    }
+                    Ok(Some(Err(err))) => panic!("unexpected ws error before hello: {err}"),
+                    Ok(None) => panic!("client disconnected before hello"),
+                    Err(_) => break,
+                }
+            }
+
+            // Send `hello` and verify keepalive pings begin firing normally afterward.
+            let hello_sent_at = Instant::now();
+            ws.send(Message::text(r#"{"type":"hello"}"#))
+                .await
+                .expect("send hello");
+
+            let mut post_hello_pings = 0usize;
+            let mut first_ping_delay = None;
+            while post_hello_pings < 2 {
+                let msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+                    .await
+                    .expect("timed out waiting for post-hello ping")
+                    .expect("client closed before sending post-hello pings")
+                    .expect("post-hello frame ok");
+                if let Ok(text) = msg.into_text()
+                    && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
+                    && val["type"] == "ping"
+                {
+                    if first_ping_delay.is_none() {
+                        first_ping_delay = Some(hello_sent_at.elapsed());
+                    }
+                    let id = val["id"].as_u64().expect("ping id");
+                    ws.send(Message::text(format!(
+                        r#"{{"type":"pong","reply_to":{id}}}"#
+                    )))
+                    .await
+                    .expect("send pong");
+                    post_hello_pings += 1;
+                }
+            }
+
+            // Drain any trailing text frames until client closes.
+            while let Some(Ok(Message::Text(_))) = ws.next().await {}
+            (pre_hello_pings, post_hello_pings, first_ping_delay)
+        });
+
+        let mut cfg = RtmConfig::new(ConnectParams::new("xoxc-no-pre-hello-ping"));
+        cfg.base_url = format!("ws://{addr}/link/");
+        cfg.ping_interval = ping_interval;
+        cfg.hello_timeout = Duration::from_millis(300);
+        cfg.max_missed_pongs = 2;
+        let (client, mut rx, driver) = RtmClient::new(cfg).expect("rtm client");
+        let drv = tokio::spawn(driver);
+
+        let mut connected = false;
+        let mut pongs_seen = 0usize;
+        for _ in 0..10 {
+            match next_ev(&mut rx).await {
+                RtmEvent::State(ConnectionState::Connected { .. }) => {
+                    connected = true;
+                }
+                RtmEvent::State(ConnectionState::Reconnecting { reason, .. }) => {
+                    panic!("unexpected reconnect during delayed hello: {reason}");
+                }
+                RtmEvent::Event(SlackEvent::Pong(_)) => {
+                    pongs_seen += 1;
+                    if connected && pongs_seen >= 2 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(connected, "expected clean transition to Connected");
+        assert!(pongs_seen >= 2, "expected normal post-hello ping/pong loop");
+
+        client.close();
+        let _ = tokio::time::timeout(Duration::from_secs(2), drv).await;
+        let (pre_hello_pings, post_hello_pings, first_ping_delay) =
+            server.await.expect("server join");
+        assert_eq!(
+            pre_hello_pings, 0,
+            "client must not send keepalive pings before hello"
+        );
+        assert_eq!(post_hello_pings, 2);
+        let delay = first_ping_delay.expect("first post-hello ping delay");
+        assert!(
+            delay >= Duration::from_millis(20),
+            "first ping should wait ~ping_interval after hello (got {delay:?})"
+        );
     }
 }

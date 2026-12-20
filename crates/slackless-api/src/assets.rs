@@ -32,6 +32,11 @@ const MAX_ASSET_RATE_LIMIT_RETRIES: u32 = 2;
 const ASSET_RETRY_AFTER_MIN: Duration = Duration::from_secs(1);
 /// Cap on a single asset 429 retry wait.
 const ASSET_RETRY_AFTER_MAX: Duration = Duration::from_secs(10);
+/// Maximum attempts to create an exclusive `.part` file when an existing entry (or symlink)
+/// collides with a candidate name.
+const MAX_PART_CREATE_ATTEMPTS: u32 = 64;
+
+static PART_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Cheap to clone: the inner `reqwest::Client` is reference-counted.
 #[derive(Clone, Debug)]
@@ -221,6 +226,52 @@ pub(crate) async fn stream_to_path(
     stream_to_path_checked(response, dest, max_bytes, 0, |_| Ok(()), on_progress).await
 }
 
+/// Candidate `.part` file path beside `dest` for a given PID and sequence number.
+fn part_path_for(dest: &Path, pid: u32, seq: u64) -> PathBuf {
+    let mut path = dest.as_os_str().to_owned();
+    path.push(format!(".{pid}-{seq}.part"));
+    PathBuf::from(path)
+}
+
+/// Opens a brand-new `.part` file beside `dest` with `O_CREAT | O_EXCL` (`0600` on Unix),
+/// skipping any colliding file or symlink so an attacker cannot pre-create a symlink to redirect
+/// or clobber a downloaded file.
+async fn open_part_file(dest: &Path, part: &mut PartFile) -> std::io::Result<tokio::fs::File> {
+    open_part_file_with(dest, part, || PART_SEQ.fetch_add(1, Ordering::Relaxed)).await
+}
+
+async fn open_part_file_with(
+    dest: &Path,
+    part: &mut PartFile,
+    mut next_seq: impl FnMut() -> u64,
+) -> std::io::Result<tokio::fs::File> {
+    let pid = std::process::id();
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+
+    for _ in 0..MAX_PART_CREATE_ATTEMPTS {
+        let candidate = part_path_for(dest, pid, next_seq());
+        match opts.open(&candidate).await {
+            Ok(file) => {
+                part.path = candidate;
+                part.kept = false;
+                return Ok(file);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!(
+            "could not create an exclusive partial download file beside {} after {MAX_PART_CREATE_ATTEMPTS} attempts",
+            dest.display()
+        ),
+    ))
+}
+
 /// As [`stream_to_path`], but when `sniff_limit > 0` buffers leading chunks up to at least
 /// `sniff_limit` bytes (or EOF) and validates them with `check_prefix` before creating any file on
 /// disk.
@@ -232,7 +283,6 @@ pub(crate) async fn stream_to_path_checked(
     check_prefix: impl FnOnce(&[u8]) -> Result<()>,
     mut on_progress: impl FnMut(u64, Option<u64>),
 ) -> Result<u64, DownloadError> {
-    static PART_SEQ: AtomicU64 = AtomicU64::new(0);
     let mut body = CappedBody::new(response, max_bytes)?;
     let mut prefix = Vec::new();
     if sniff_limit > 0 {
@@ -244,20 +294,15 @@ pub(crate) async fn stream_to_path_checked(
         }
         check_prefix(&prefix)?;
     }
-    let mut path = dest.as_os_str().to_owned();
-    path.push(format!(
-        ".{}-{}.part",
-        std::process::id(),
-        PART_SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let path = PathBuf::from(path);
     // Declare `part` before `file` so on error/cancellation `file` drops (closing the OS handle)
     // before `PartFile::drop` removes the `.part` file (required on Windows).
-    let mut part = PartFile { path, kept: true };
-    let mut file = tokio::fs::File::create(&part.path)
+    let mut part = PartFile {
+        path: PathBuf::new(),
+        kept: true,
+    };
+    let mut file = open_part_file(dest, &mut part)
         .await
         .map_err(DownloadError::Write)?;
-    part.kept = false;
     on_progress(0, body.announced);
     let mut reported = 0;
     if !prefix.is_empty() {
@@ -584,5 +629,146 @@ mod tests {
             ),
             "expected RateLimited with floor wait, got {exhausted:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn download_file_to_path_creates_0600_file_and_avoids_part_symlink_overwrite() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        struct CleanupDir(PathBuf);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("slackless-api-part-excl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create test temp dir");
+        let _cleanup = CleanupDir(dir.clone());
+
+        let sentinel = dir.join("sentinel.txt");
+        std::fs::write(&sentinel, b"untouched-sentinel").expect("write sentinel");
+
+        // 1. Deterministic check: colliding symlinks (both live and dangling) at `.part` paths are
+        // skipped via `O_CREAT | O_EXCL` with `0600` permissions, and exhausting all attempts
+        // returns `AlreadyExists` without touching or unlinking the pre-existing symlinks.
+        let pid = std::process::id();
+        let unit_dest = dir.join("unit.bin");
+        let live_link = part_path_for(&unit_dest, pid, 1000);
+        let dangling_link = part_path_for(&unit_dest, pid, 1001);
+        symlink(&sentinel, &live_link).expect("create live symlink");
+        symlink(dir.join("nonexistent-target"), &dangling_link).expect("create dangling symlink");
+
+        let mut next = 1000u64;
+        let mut part = PartFile {
+            path: PathBuf::new(),
+            kept: true,
+        };
+        let file = open_part_file_with(&unit_dest, &mut part, || {
+            let seq = next;
+            next += 1;
+            seq
+        })
+        .await
+        .expect("should skip colliding symlinks and open exclusive part file");
+        assert_eq!(part.path, part_path_for(&unit_dest, pid, 1002));
+        assert!(!part.kept);
+        let part_mode = std::fs::metadata(&part.path)
+            .expect("part metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(part_mode, 0o600, "part file must be created 0600");
+        drop(file);
+        drop(part);
+        assert!(
+            !part_path_for(&unit_dest, pid, 1002).exists(),
+            "dropping PartFile must remove the created part file"
+        );
+        assert_eq!(
+            std::fs::read(&sentinel).expect("sentinel after unit check"),
+            b"untouched-sentinel"
+        );
+        assert!(std::fs::symlink_metadata(&live_link).is_ok());
+        assert!(std::fs::symlink_metadata(&dangling_link).is_ok());
+
+        let mut exhausted_part = PartFile {
+            path: PathBuf::new(),
+            kept: true,
+        };
+        let err = open_part_file_with(&unit_dest, &mut exhausted_part, || 1000)
+            .await
+            .expect_err("all colliding attempts must fail with AlreadyExists");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(
+            exhausted_part.kept,
+            "failed open must not arm PartFile drop against pre-existing symlink"
+        );
+        drop(exhausted_part);
+        assert!(
+            std::fs::symlink_metadata(&live_link).is_ok(),
+            "pre-existing symlink must remain untouched after failed open"
+        );
+
+        // 2. End-to-end check through `SlackApi::download_file_to_path`: pre-create symlinks
+        // across upcoming sequence numbers, verify output is `0600` and sentinel is untouched.
+        crate::install_default_crypto_provider();
+        let server = MockServer::start().await;
+        Mock::given(path("/files-pri/T1-F1/secret.txt"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_bytes(b"private-slack-payload".to_vec()),
+            )
+            .mount(&server)
+            .await;
+
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("http client");
+        let api = crate::SlackApi::with_http_client(http, &server.uri(), "xoxc-test", "xoxd-test")
+            .expect("slack api");
+        let dest = dir.join("secret.txt");
+        let start_seq = PART_SEQ.load(Ordering::Relaxed);
+        let precreated: Vec<PathBuf> = (start_seq..start_seq + 16)
+            .map(|seq| {
+                let link = part_path_for(&dest, pid, seq);
+                symlink(&sentinel, &link).expect("precreate part symlink");
+                link
+            })
+            .collect();
+
+        let written = api
+            .download_file_to_path(
+                &format!("{}/files-pri/T1-F1/secret.txt", server.uri()),
+                &dest,
+            )
+            .await
+            .expect("download_file_to_path must succeed past colliding symlinks");
+        assert_eq!(written, b"private-slack-payload".len() as u64);
+        assert_eq!(
+            std::fs::read(&dest).expect("downloaded file"),
+            b"private-slack-payload"
+        );
+        let dest_mode = std::fs::metadata(&dest)
+            .expect("dest metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dest_mode, 0o600, "downloaded file must have 0600 mode");
+        assert_eq!(
+            std::fs::read(&sentinel).expect("sentinel after download"),
+            b"untouched-sentinel",
+            "download_file_to_path must never write through a pre-existing .part symlink"
+        );
+        for link in &precreated {
+            assert!(
+                std::fs::symlink_metadata(link).is_ok(),
+                "pre-existing symlink {} must not be overwritten or unlinked",
+                link.display()
+            );
+        }
     }
 }

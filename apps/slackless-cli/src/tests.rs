@@ -4132,3 +4132,35 @@ async fn isolated_cli_guards_huddle_formatters_and_missing_archive_fallbacks_wor
     );
     assert!(crate::live::huddle::fallback_huddle_link(&ws, &ch, Some("   ".into())).contains("T1"));
 }
+
+#[tokio::test]
+async fn dispatch_auth_status_and_watch_fail_on_session_store_error() {
+    use std::process::ExitCode;
+
+    let err_msg = "could not read stored sessions (keychain error: locked)";
+    for json in [false, true] {
+        let ctx = crate::Ctx::with_session_load_error(json, None, err_msg);
+        for argv in [
+            vec!["slackless", "auth", "status"],
+            vec!["slackless", "watch"],
+        ] {
+            let cli = Cli::try_parse_from(&argv).expect("parse cli args");
+            let code = crate::dispatch(cli, &ctx).await.expect("dispatch command");
+            assert_eq!(
+                code,
+                ExitCode::FAILURE,
+                "expected failure exit code for {argv:?} (json={json})"
+            );
+        }
+    }
+
+    // Contrast: healthy empty store still succeeds for `auth status`.
+    let ok_ctx = crate::Ctx::with_sessions(true, None, Vec::new());
+    let cli = Cli::try_parse_from(["slackless", "auth", "status"]).expect("parse auth status");
+    assert_eq!(
+        crate::dispatch(cli, &ok_ctx)
+            .await
+            .expect("dispatch auth status"),
+        ExitCode::SUCCESS
+    );
+}

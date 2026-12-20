@@ -3,10 +3,14 @@ use std::process::ExitCode;
 use anyhow::{Context, Result};
 use slackless_core::auth::{Session, SessionStore};
 
-use crate::{Ctx, output, session};
+use crate::{Ctx, fail, output, session};
 
 pub(crate) fn cmd_auth_status(ctx: &Ctx) -> Result<ExitCode> {
-    emit_auth_status(ctx, ctx.sessions())
+    let sessions = match ctx.try_sessions() {
+        Ok(sessions) => sessions,
+        Err(err) => return Ok(fail(ctx, "session_store_error", &err)),
+    };
+    emit_auth_status(ctx, sessions)
 }
 
 fn emit_auth_status(ctx: &Ctx, sessions: &[Session]) -> Result<ExitCode> {

@@ -34,7 +34,7 @@ pub(crate) use messages::decode_json_value;
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read as _, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -76,6 +76,100 @@ pub(crate) fn enable_wal(conn: &Connection) -> Result<()> {
             result => return Ok(result?),
         }
     }
+}
+
+fn is_sqlite_uri_or_memory(path: &Path) -> bool {
+    path.to_str()
+        .is_some_and(|s| s == ":memory:" || s.starts_with("file:"))
+}
+
+/// `db` with `suffix` appended to its file name (`T1.sqlite` + `-wal` -> `T1.sqlite-wal`).
+pub(crate) fn sidecar_path(db: &Path, suffix: &str) -> PathBuf {
+    let mut raw = db.as_os_str().to_owned();
+    raw.push(suffix);
+    PathBuf::from(raw)
+}
+
+/// Creates missing parent directories of `path` with owner-only (`0700`) permissions on Unix.
+/// Existing directories (including shared system dirs like `/tmp`) are left untouched, and
+/// SQLite URIs / `:memory:` paths are skipped.
+pub(crate) fn ensure_private_parent_dir(path: &Path) -> std::io::Result<()> {
+    if is_sqlite_uri_or_memory(path) {
+        return Ok(());
+    }
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    if parent.exists() {
+        return Ok(());
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(parent)
+}
+
+/// Pre-creates a brand-new SQLite file with owner-only (`0600`) permissions on Unix so it is
+/// never momentarily world-readable before `set_private_db_permissions` runs. Existing files,
+/// directories, symlinks, SQLite URIs, and `:memory:` paths are left untouched.
+#[cfg(unix)]
+pub(crate) fn precreate_private_db_file(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    if is_sqlite_uri_or_memory(path) {
+        return Ok(());
+    }
+    match std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+    {
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn precreate_private_db_file(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Locks a single file down to owner-only (`0600`) permissions on Unix.
+pub(crate) fn set_private_file_permissions(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+/// Locks a SQLite database file and any existing `-wal` / `-shm` sidecars down to owner-only
+/// (`0600`) permissions on Unix. Missing sidecars (`ErrorKind::NotFound`) are ignored.
+pub(crate) fn set_private_db_permissions(db_path: &Path) -> std::io::Result<()> {
+    set_private_file_permissions(db_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = sidecar_path(db_path, suffix);
+            match std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o600)) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A message as the store currently renders it.
@@ -211,6 +305,9 @@ impl Store {
 
     /// Opens (creating if needed) the database at `path` and migrates it.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        ensure_private_parent_dir(path)?;
+        precreate_private_db_file(path)?;
         // `Store` is `!Sync` and always externally synchronized, so disable SQLite's internal
         // per-statement mutex to avoid double locking.
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -218,18 +315,29 @@ impl Store {
             | OpenFlags::SQLITE_OPEN_URI
             | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(path, flags)?;
+        let db_path = conn.path().filter(|p| !p.is_empty()).map(PathBuf::from);
+        if let Some(db_path) = db_path.as_deref() {
+            set_private_db_permissions(db_path)?;
+        }
         // Configure busy_timeout BEFORE any PRAGMA that requires a database lock (such as
         // `journal_mode = WAL`) so concurrent CLI/GUI opens wait instead of failing with SQLITE_BUSY;
         // `enable_wal` retries the one switch the busy handler cannot cover.
         conn.busy_timeout(BUSY_TIMEOUT)?;
         enable_wal(&conn)?;
+        if let Some(db_path) = db_path.as_deref() {
+            set_private_db_permissions(db_path)?;
+        }
         let _ = conn.execute_batch(
             "PRAGMA synchronous = NORMAL;
              PRAGMA temp_store = MEMORY;
              PRAGMA cache_size = -4000;
              PRAGMA mmap_size = 16777216;",
         );
-        Self::init(conn)
+        let store = Self::init(conn)?;
+        if let Some(db_path) = db_path.as_deref() {
+            set_private_db_permissions(db_path)?;
+        }
+        Ok(store)
     }
 
     /// Opens an existing archive for reading: read-only when possible, falling back to read-write
@@ -1179,5 +1287,116 @@ mod conversation_last_read_tests {
             updated.topic.as_ref().map(|t| t.value.as_str()),
             Some("Release train")
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unix_permissions_tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let dir = std::env::temp_dir().join(format!(
+                "slackless-store-perms-{label}-{}-{}-{nanos}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed),
+            ));
+            std::fs::create_dir_all(&dir).expect("create test temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path)
+            .expect("read file metadata")
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
+    #[test]
+    fn store_open_enforces_0600_on_db_and_wal_shm_and_0700_on_created_parent_dirs() {
+        let root = TempDir::new("store-open");
+        let created_parent = root.0.join("private-archive");
+        let db_path = created_parent.join("T1.sqlite");
+        let wal_path = sidecar_path(&db_path, "-wal");
+        let shm_path = sidecar_path(&db_path, "-shm");
+
+        {
+            let mut store = Store::open(&db_path).expect("open file-backed store");
+            assert_eq!(
+                mode(&created_parent),
+                0o700,
+                "newly created archive parent directory must be 0700"
+            );
+
+            // Write a row so SQLite materializes active `-wal` and `-shm` sidecars.
+            let ws = TeamId::from("T1");
+            let conv = Conversation {
+                id: ChannelId::from("C1"),
+                name: Some("general".to_owned()),
+                is_channel: true,
+                is_member: true,
+                ..Conversation::default()
+            };
+            store
+                .upsert_conversation(&ws, &conv)
+                .expect("write conversation row");
+
+            assert_eq!(mode(&db_path), 0o600, "SQLite DB must be 0600");
+            assert!(wal_path.exists(), "expected -wal sidecar after write");
+            assert_eq!(mode(&wal_path), 0o600, "-wal sidecar must be 0600");
+            if shm_path.exists() {
+                assert_eq!(mode(&shm_path), 0o600, "-shm sidecar must be 0600");
+            }
+
+            // Simulate a pre-existing world-readable DB and sidecars, then reopen to verify
+            // `Store::open` tightens all of them back to 0600.
+            std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o644))
+                .expect("loosen db perms");
+            std::fs::set_permissions(&wal_path, std::fs::Permissions::from_mode(0o644))
+                .expect("loosen wal perms");
+            if shm_path.exists() {
+                std::fs::set_permissions(&shm_path, std::fs::Permissions::from_mode(0o644))
+                    .expect("loosen shm perms");
+            }
+
+            let _reopened = Store::open(&db_path).expect("reopen file-backed store");
+            assert_eq!(mode(&db_path), 0o600, "reopened SQLite DB must be 0600");
+            if wal_path.exists() {
+                assert_eq!(mode(&wal_path), 0o600, "reopened -wal sidecar must be 0600");
+            }
+            if shm_path.exists() {
+                assert_eq!(mode(&shm_path), 0o600, "reopened -shm sidecar must be 0600");
+            }
+        }
+
+        // Opening inside an already-existing directory must not alter that directory's mode.
+        let existing_dir = root.0.join("shared-existing");
+        std::fs::create_dir_all(&existing_dir).expect("create existing dir");
+        std::fs::set_permissions(&existing_dir, std::fs::Permissions::from_mode(0o755))
+            .expect("set existing dir to 0755");
+        let existing_db = existing_dir.join("T2.sqlite");
+        let _store = Store::open(&existing_db).expect("open in existing dir");
+        assert_eq!(
+            mode(&existing_dir),
+            0o755,
+            "existing parent directory permissions must not be modified"
+        );
+        assert_eq!(mode(&existing_db), 0o600, "DB in existing dir must be 0600");
     }
 }

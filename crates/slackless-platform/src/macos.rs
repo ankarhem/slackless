@@ -6,9 +6,10 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::ptr::NonNull;
 use std::sync::{Arc, LazyLock, Mutex, Once, PoisonError};
+use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
@@ -730,7 +731,7 @@ impl ShellOpener for MacPlatform {
         if crate::TEST_BUILD {
             return Err(crate::off_limits("opening a file"));
         }
-        let mut cmd = Command::new("open");
+        let mut cmd = Command::new("/usr/bin/open");
         cmd.arg("--").arg(path);
         spawn_detached(cmd)
     }
@@ -743,7 +744,7 @@ impl ShellOpener for MacPlatform {
         if crate::TEST_BUILD {
             return Err(crate::off_limits("revealing a file"));
         }
-        let mut cmd = Command::new("open");
+        let mut cmd = Command::new("/usr/bin/open");
         cmd.arg("-R").arg("--").arg(path);
         spawn_detached(cmd)
     }
@@ -752,7 +753,7 @@ impl ShellOpener for MacPlatform {
         if crate::TEST_BUILD || !is_bundle_installed(browser_bundle_id(browser)) {
             return false;
         }
-        let mut cmd = Command::new("open");
+        let mut cmd = Command::new("/usr/bin/open");
         cmd.args(["-a", macos_browser_app_name(browser), "--", url]);
         spawn_detached(cmd).is_ok()
     }
@@ -842,6 +843,75 @@ impl SpeechAnnouncer for MacPlatform {
     }
 }
 
+fn spawn_pipe_reader(
+    pipe: Option<impl std::io::Read + Send + 'static>,
+) -> Option<std::thread::JoinHandle<Vec<u8>>> {
+    let mut pipe = pipe?;
+    Some(std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = pipe.read_to_end(&mut buf);
+        buf
+    }))
+}
+
+/// Run `cmd` with null stdin and piped stdout/stderr, draining both pipes concurrently to avoid
+/// pipe-buffer deadlocks. Returns `Ok(Some(output))` when the child exits before `timeout`, or
+/// kills and reaps the child and returns `Ok(None)` if `timeout` elapses first.
+fn run_command_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+) -> std::io::Result<Option<Output>> {
+    const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let stdout_reader = spawn_pipe_reader(child.stdout.take());
+    let stderr_reader = spawn_pipe_reader(child.stderr.take());
+
+    let deadline = Instant::now().checked_add(timeout);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stdout = stdout_reader
+                    .and_then(|handle| handle.join().ok())
+                    .unwrap_or_default();
+                let stderr = stderr_reader
+                    .and_then(|handle| handle.join().ok())
+                    .unwrap_or_default();
+                return Ok(Some(Output {
+                    status,
+                    stdout,
+                    stderr,
+                }));
+            }
+            Ok(None) => {
+                if let Some(deadline) = deadline {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        stop_and_reap(&mut child);
+                        return Ok(None);
+                    }
+                    std::thread::sleep(POLL_INTERVAL.min(deadline.saturating_duration_since(now)));
+                } else {
+                    std::thread::sleep(POLL_INTERVAL);
+                }
+            }
+            Err(err) => {
+                stop_and_reap(&mut child);
+                return Err(err);
+            }
+        }
+    }
+}
+
+/// Upper bound on waiting for `osascript` to query Calendar.app so a TCC Automation prompt or
+/// unresponsive Calendar.app never stalls the calling thread indefinitely.
+const CALENDAR_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
 impl CalendarProvider for MacPlatform {
     fn is_calendar_supported(&self) -> bool {
         true
@@ -870,11 +940,19 @@ tell application "Calendar"
 end tell
 return "FREE"
 "#;
-        let output = Command::new("osascript")
-            .arg("-e")
-            .arg(SCRIPT)
-            .output()
-            .ok()?;
+        let mut cmd = Command::new("/usr/bin/osascript");
+        cmd.arg("-e").arg(SCRIPT);
+        let output = match run_command_with_timeout(&mut cmd, CALENDAR_PROBE_TIMEOUT) {
+            Ok(Some(output)) => output,
+            Ok(None) => {
+                tracing::warn!("Calendar busy probe timed out; skipping");
+                return None;
+            }
+            Err(error) => {
+                tracing::debug!(%error, "Calendar busy probe failed to run");
+                return None;
+            }
+        };
         if !output.status.success() {
             return None;
         }
@@ -1105,6 +1183,38 @@ mod tests {
         assert!(
             !is_bundle_installed("dev.slackless.nonexistent.browser.bundle"),
             "non-existent bundle id must not be reported installed"
+        );
+    }
+
+    #[test]
+    fn run_command_with_timeout_returns_output_for_fast_command() {
+        let mut cmd = Command::new("/bin/echo");
+        cmd.arg("calendar-free");
+        let output = run_command_with_timeout(&mut cmd, Duration::from_secs(2))
+            .expect("echo must spawn cleanly")
+            .expect("fast command must finish before timeout");
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "calendar-free"
+        );
+    }
+
+    #[test]
+    fn run_command_with_timeout_kills_slow_command_promptly() {
+        let mut cmd = Command::new("/bin/sleep");
+        cmd.arg("5");
+        let started = Instant::now();
+        let result = run_command_with_timeout(&mut cmd, Duration::from_millis(100))
+            .expect("sleep must spawn cleanly");
+        assert!(
+            result.is_none(),
+            "slow command must time out and return None"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "slow command was not killed promptly: {:?}",
+            started.elapsed()
         );
     }
 }

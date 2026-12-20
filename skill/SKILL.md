@@ -75,7 +75,15 @@ JSON output (`--all-workspaces` adds `workspace` to each `MessageRow`):
   "workspaces": [{ "id": "T0123ABC", "name": "Acme" }],
   "sort": "recent",
   "count": 1,
-  "messages": [{ "workspace": "T0123ABC", "workspace_name": "Acme", "channel": "C0123ABC", "ts": "...", "kind": "message" }]
+  "messages": [
+    {
+      "workspace": "T0123ABC",
+      "workspace_name": "Acme",
+      "channel": "C0123ABC",
+      "ts": "...",
+      "kind": "message"
+    }
+  ]
 }
 ```
 
@@ -257,7 +265,9 @@ JSON output:
   "generated_at_secs": 1739280000,
   "window": { "kind": "custom", "since_secs": 1739193600 },
   "cutoff_secs": 1739193600,
-  "workspaces": [{ "team_id": "T0123ABC", "name": "Acme", "cutoff_secs": 1739193600 }],
+  "workspaces": [
+    { "team_id": "T0123ABC", "name": "Acme", "cutoff_secs": 1739193600 }
+  ],
   "mentions": [],
   "unread_channels": [],
   "active_threads": [],
@@ -1032,7 +1042,7 @@ Tool arguments are validated against each tool's `inputSchema` before the tool r
 | `get_transcript`      | Offline      | Fetch stored audio/video file transcript by `file_id` (with timed cues and duration when available)                                                                                                                  |
 | `list_transcripts`    | Offline      | List stored audio/video file transcripts and huddle transcript sessions (`kind`: `all`/`file`/`huddle`, excerpts, durations, cue counts)                                                                             |
 | `export_conversation` | Offline      | Export a channel (`include_threads`, `include_deleted`, `limit`), thread (`thread_ts`), file transcript (`file_id`), or huddle transcript (`huddle_id`) as Markdown (`md`) or JSON (`json`) returned as tool content |
-| `get_catchup_summary` | Offline      | The `catchup --json` briefing over `since_hours` (default `24`): mentions, unread channels, active threads, and new transcripts (single or all-workspace)                                                           |
+| `get_catchup_summary` | Offline      | The `catchup --json` briefing over `since_hours` (default `24`): mentions, unread channels, active threads, and new transcripts (single or all-workspace)                                                            |
 | `send_message`        | Live         | Post a message (`chat.postMessage`) with pre-send secret detection and local archive echo                                                                                                                            |
 | `reply_thread`        | Live         | Reply in a thread (`chat.postMessage` + `thread_ts`, optional `reply_broadcast`)                                                                                                                                     |
 | `add_reaction`        | Live         | Add an emoji reaction (`reactions.add`)                                                                                                                                                                              |
@@ -1168,6 +1178,7 @@ Human mode prints `slackless: <message>` on stderr instead. A usage error (an un
 | Code                     | When it happens                                                                                                            |
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------------- |
 | `not_signed_in`          | a live command ran with no stored session holding credentials                                                              |
+| `session_store_error`    | loading stored sessions failed (e.g. locked OS keychain or corrupt `sessions.json`)                                        |
 | `session_rejected`       | Slack rejected the stored session; ask the user to run `slackless auth login`, then retry                                  |
 | `client_error`           | building the Slack API/RTM client failed                                                                                   |
 | `request_failed`         | the Slack API call failed for another reason                                                                               |

@@ -110,11 +110,16 @@ const MAX_EXCERPT_CHARS: usize = 200;
 /// `read_only` (`--read-only`) withholds the tools that change Slack. Stored sessions are read
 /// once, before serving. Serves MCP over stdin/stdout until the client closes the connection.
 pub async fn run_mcp(ctx: &Ctx, read_only: bool) -> Result<ExitCode> {
-    let server = McpServer::new(
-        ctx.flag().map(str::to_owned),
-        read_only,
-        ctx.sessions().to_vec(),
-    );
+    let (sessions, session_load_error) = match ctx.try_sessions() {
+        Ok(sessions) => (sessions.to_vec(), None),
+        Err(err) => {
+            // stderr: stdout carries the MCP protocol.
+            eprintln!("slackless: {err}");
+            (Vec::new(), Some(err))
+        }
+    };
+    let server = McpServer::new(ctx.flag().map(str::to_owned), read_only, sessions)
+        .with_session_load_error(session_load_error);
     let running = server.serve(rmcp::transport::stdio()).await?;
     running.waiting().await?;
     Ok(ExitCode::SUCCESS)
@@ -131,6 +136,9 @@ pub(crate) struct McpServer {
     /// Stored sessions, read once at startup: a read spawns `/usr/bin/security` per session,
     /// which must not block a request. Tests pass their own.
     sessions: Vec<Session>,
+    /// Preserved startup session-load failure (e.g., locked Keychain or corrupt `sessions.json`)
+    /// so live tools report the underlying store error rather than misleading `not_signed_in`.
+    session_load_error: Option<String>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -225,6 +233,11 @@ impl McpServer {
         Self::with_archives(default_workspace, read_only, Some(archive_dir), sessions)
     }
 
+    pub(crate) fn with_session_load_error(mut self, error: Option<String>) -> Self {
+        self.session_load_error = error;
+        self
+    }
+
     fn with_archives(
         default_workspace: Option<String>,
         read_only: bool,
@@ -236,6 +249,7 @@ impl McpServer {
             read_only,
             archive_dir,
             sessions,
+            session_load_error: None,
             tool_router: Self::tool_router(),
         }
     }
@@ -311,6 +325,9 @@ impl McpServer {
         let flag = self
             .effective_workspace_flag(explicit_workspace)
             .map_err(|msg| ("invalid_args", msg))?;
+        if let Some(err) = &self.session_load_error {
+            return Err(("session_store_error", err.clone()));
+        }
         let session = resolve_session_from(flag, &self.sessions)
             .map_err(|not_signed_in| ("not_signed_in", not_signed_in.to_string()))?;
         let api = SlackApi::new(
@@ -322,8 +339,14 @@ impl McpServer {
         Ok((api, session.team_id))
     }
 
-    fn record_echo(&self, workspace: &TeamId, channel: &ChannelId, message: Option<&Message>) {
-        let Some(message) = message else {
+    fn record_echo(
+        &self,
+        workspace: &TeamId,
+        channel: &ChannelId,
+        message: Option<Message>,
+        fallback_ts: &Ts,
+    ) {
+        let Some(message) = normalized_echo_message(message, fallback_ts) else {
             return;
         };
         if message.ts.as_str().is_empty() {
@@ -332,7 +355,7 @@ impl McpServer {
         let recorded = self.open_archive_rw(workspace).and_then(|mut archive| {
             archive
                 .store_mut()
-                .upsert_message(workspace, channel, message)
+                .upsert_message(workspace, channel, &message)
                 .map_err(|err| format!("recording the sent message: {err}"))
         });
         // stderr: stdout carries the MCP protocol.
@@ -1644,7 +1667,7 @@ impl McpServer {
             }
         };
         let canonical = canonical_posted_channel(&channel_id, &posted.channel);
-        self.record_echo(&workspace, canonical, posted.message.as_ref());
+        self.record_echo(&workspace, canonical, posted.message, &posted.ts);
 
         Ok(tool_ok(&json!({
             "ok": true,
@@ -1703,7 +1726,7 @@ impl McpServer {
             }
         };
         let canonical = canonical_posted_channel(&channel_id, &posted.channel);
-        self.record_echo(&workspace, canonical, posted.message.as_ref());
+        self.record_echo(&workspace, canonical, posted.message, &posted.ts);
 
         Ok(tool_ok(&json!({
             "ok": true,
@@ -1765,6 +1788,16 @@ impl McpServer {
 // -----------------------------------------------------------------------------
 // MCP protocol surface: capabilities, tool routing, resources, prompts
 // -----------------------------------------------------------------------------
+
+/// Backfills `message.ts` from `fallback_ts` when a Slack write response carries `ts` at the
+/// top level and omits or leaves it empty inside the nested `message` object.
+fn normalized_echo_message(message: Option<Message>, fallback_ts: &Ts) -> Option<Message> {
+    let mut message = message?;
+    if message.ts.as_str().is_empty() && !fallback_ts.as_str().is_empty() {
+        message.ts = fallback_ts.clone();
+    }
+    Some(message)
+}
 
 /// Whether `tool` may change Slack, i.e. is not annotated `readOnlyHint: true`; `--read-only`
 /// neither lists nor runs these.
@@ -5880,5 +5913,194 @@ mod tests {
             "has:link: {has_link}"
         );
         assert!(!has_link.contains("F_ENG_DEPLOY"), "has:link: {has_link}");
+    }
+
+    #[tokio::test]
+    async fn send_message_and_reply_thread_backfill_empty_or_omitted_message_ts_for_echo() {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Direct unit checks for `normalized_echo_message`.
+        let filled = normalized_echo_message(
+            Some(msg("", Some("U1"), "hello")),
+            &Ts::from("1700000400.000100"),
+        )
+        .expect("echo should be backfilled");
+        assert_eq!(filled.ts, Ts::from("1700000400.000100"));
+
+        let preserved = normalized_echo_message(
+            Some(msg("1700000399.000050", Some("U1"), "hello")),
+            &Ts::from("1700000400.000100"),
+        )
+        .expect("existing ts should be preserved");
+        assert_eq!(preserved.ts, Ts::from("1700000399.000050"));
+
+        assert!(normalized_echo_message(None, &Ts::from("1700000400.000100")).is_none());
+
+        let server = MockServer::start().await;
+        // `send_message`: top-level `ts` present, nested `message.ts` is empty string.
+        Mock::given(method("POST"))
+            .and(path("/api/chat.postMessage"))
+            .and(body_string_contains("hello+empty+ts"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "ok": true,
+                "channel": "C0ECHO1",
+                "ts": "1700000400.000100",
+                "message": {
+                    "ts": "",
+                    "user": "U1",
+                    "text": "hello empty ts"
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        // `reply_thread`: top-level `ts` present, nested `message.ts` is omitted entirely.
+        Mock::given(method("POST"))
+            .and(path("/api/chat.postMessage"))
+            .and(body_string_contains("thread_ts=1700000400.000100"))
+            .and(body_string_contains("reply+omitted+ts"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "ok": true,
+                "channel": "C0ECHO1",
+                "ts": "1700000401.000200",
+                "message": {
+                    "thread_ts": "1700000400.000100",
+                    "user": "U1",
+                    "text": "reply omitted ts"
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let dir = TempDir::new("mcp-echo-backfill");
+        let ws = TeamId::from("T1");
+        let db = dir.path().join("T1.sqlite");
+        let live_session = Session {
+            team_id: ws.clone(),
+            user_id: UserId::from("U1"),
+            workspace_url: server.uri(),
+            xoxc_token: "xoxc-test".into(),
+            d_cookie: "xoxd-test".into(),
+        };
+        let mcp = McpServer::for_test(
+            dir.path().to_path_buf(),
+            vec![live_session],
+            Some("T1".into()),
+            false,
+        );
+
+        let send_args: Args<SendMessageArgs> = serde_json::from_value(json!({
+            "channel": "C0ECHO1",
+            "text": "hello empty ts"
+        }))
+        .expect("send args");
+        match mcp.send_message(Parameters(send_args)).await {
+            Ok(_) => {}
+            Err(err) => panic!("send_message failed: {:?}", err.0),
+        }
+
+        let reply_args: Args<ReplyThreadArgs> = serde_json::from_value(json!({
+            "channel": "C0ECHO1",
+            "thread_ts": "1700000400.000100",
+            "text": "reply omitted ts"
+        }))
+        .expect("reply args");
+        match mcp.reply_thread(Parameters(reply_args)).await {
+            Ok(_) => {}
+            Err(err) => panic!("reply_thread failed: {:?}", err.0),
+        }
+
+        // Also test direct `record_echo` backfill when `message.ts` is empty and fallback is set,
+        // and no-op when both are empty.
+        let ch = ChannelId::from("C0ECHO1");
+        mcp.record_echo(
+            &ws,
+            &ch,
+            Some(msg("", Some("U1"), "direct backfill")),
+            &Ts::from("1700000402.000300"),
+        );
+        mcp.record_echo(
+            &ws,
+            &ch,
+            Some(msg("", Some("U1"), "should not persist")),
+            &Ts::from(""),
+        );
+
+        let store = Store::open(&db).expect("open store");
+        let sent_row = store
+            .message(&ws, &ch, &Ts::from("1700000400.000100"))
+            .expect("lookup sent")
+            .expect("send_message echo must be persisted when nested message.ts is empty");
+        assert_eq!(sent_row.message.text, "hello empty ts");
+
+        let reply_row = store
+            .message(&ws, &ch, &Ts::from("1700000401.000200"))
+            .expect("lookup reply")
+            .expect("reply_thread echo must be persisted when nested message.ts is omitted");
+        assert_eq!(reply_row.message.text, "reply omitted ts");
+        assert_eq!(
+            reply_row.message.thread_ts,
+            Some(Ts::from("1700000400.000100"))
+        );
+
+        let direct_row = store
+            .message(&ws, &ch, &Ts::from("1700000402.000300"))
+            .expect("lookup direct")
+            .expect("record_echo must backfill empty message.ts from fallback_ts");
+        assert_eq!(direct_row.message.text, "direct backfill");
+
+        assert!(
+            store
+                .message(&ws, &ch, &Ts::from(""))
+                .expect("lookup empty ts")
+                .is_none(),
+            "empty ts must never be inserted into SQLite"
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_live_tools_surface_session_load_error_instead_of_not_signed_in() {
+        let dir = TempDir::new("mcp-session-load-err");
+        let load_err = "could not read stored sessions (keychain error: locked)";
+        let mcp = McpServer::for_test(
+            dir.path().to_path_buf(),
+            Vec::new(),
+            Some("T1".into()),
+            false,
+        )
+        .with_session_load_error(Some(load_err.to_owned()));
+
+        let api_err = match mcp.resolve_live_api(None) {
+            Ok(_) => panic!("resolve_live_api must fail when session load failed"),
+            Err(err) => err,
+        };
+        assert_eq!(api_err.0, "session_store_error");
+        assert_eq!(api_err.1, load_err);
+
+        let send_args: Args<SendMessageArgs> = serde_json::from_value(json!({
+            "channel": "C0ECHO1",
+            "text": "hello"
+        }))
+        .expect("send args");
+        let tool_err = match mcp.send_message(Parameters(send_args)).await {
+            Ok(_) => panic!("send_message must fail on session load error"),
+            Err(err) => err,
+        };
+        let err_json: Value = serde_json::from_str(
+            tool_err.0.content[0]
+                .as_text()
+                .expect("error text content")
+                .text
+                .as_str(),
+        )
+        .expect("error json");
+        assert_eq!(err_json["error"], "session_store_error");
+        assert_eq!(err_json["message"], load_err);
+
+        // Offline archive tooling remains usable even when Keychain is locked.
+        let ws_payload = mcp.list_workspaces_payload();
+        assert!(ws_payload["workspaces"].is_array());
     }
 }
